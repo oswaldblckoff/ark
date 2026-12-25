@@ -69,6 +69,14 @@ npm run tauri dev
 
 ---
 
+## Disclaimer & Third-Party Content
+
+- **Independent Software & Trademarks:** ARK is an independent open-format reader and knowledge management engine. It does not bundle third-party encyclopaedias or map databases inside its source repository or application binary, and it is not affiliated with or endorsed by the Wikimedia Foundation, OpenZIM, Kiwix, OpenStreetMap, Protomaps, iFixit, or DevDocs. All referenced knowledge packages remain the property of their respective authors and communities under their published licenses (such as `CC-BY-SA-4.0`, `ODbL-1.0`, `MPL-2.0`, etc.).
+- **User-Managed Sources:** Mirror catalog entries are provided strictly as convenience pointers to publicly licensed open-knowledge archives. Users are solely responsible for verifying licensing compliance in their jurisdiction (including non-commercial restrictions such as `CC-BY-NC-SA` where applicable) and for any local archives, custom mirror feeds, or web pages imported via ARK's readers or Web Clipper.
+- **Informational & Medical Notice:** All software, built-in engineering/field reference tables, and third-party medical, survival, or technical datasets accessed through ARK are provided strictly **"AS IS"** for general informational and educational purposes only. Nothing displayed by ARK constitutes professional medical, clinical, legal, engineering, or emergency-response advice, nor is it a substitute for qualified healthcare professionals or certified emergency systems.
+
+---
+
 ## License
 
-Licensed under the [MIT License](./LICENSE). Imported knowledge packages retain their respective publisher licenses and attribution metadata.
+Licensed under the [MIT License](./LICENSE). Imported knowledge packages and adapted UI icon glyphs retain their respective licenses and attribution notices (see [assets/RULES.md](./assets/RULES.md)).
