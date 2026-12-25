@@ -15,8 +15,9 @@ use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
 };
 use ark_porter::{
-    BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, PortableBundleManifest,
-    PorterBudgetPreview, PorterSelection,
+    BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, MicroCompileConfig,
+    MicroCompileReport, MicroScreenPreview, PortableBundleManifest, PorterBudgetPreview,
+    PorterSelection,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
@@ -587,6 +588,74 @@ fn probe_storage_directory_cmd(
     Ok(guard.probe_storage_root(path))
 }
 
+#[tauri::command]
+fn compile_esp32_arkmicro(
+    package_ids: Vec<String>,
+    include_vault: bool,
+    sd_budget_bytes: u64,
+    max_entry_bytes: Option<usize>,
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<MicroCompileReport, String> {
+    let mut parsed_ids = Vec::with_capacity(package_ids.len());
+    for raw in package_ids {
+        parsed_ids.push(PackageId::parse(raw).map_err(|e| e.to_string())?);
+    }
+    let cfg = MicroCompileConfig {
+        sd_budget_bytes,
+        max_entry_uncompressed_bytes: max_entry_bytes.unwrap_or(16 * 1024),
+        max_entries: 25_000,
+    };
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .compile_arkmicro_package(&parsed_ids, include_vault, &cfg, output_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn preview_esp32_portal_html(
+    arkmicro_path: String,
+    request_uri: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let uri = request_uri.unwrap_or_else(|| "/".to_owned());
+    let (_, html) = guard
+        .preview_arkmicro_wifi_portal(arkmicro_path, &uri)
+        .map_err(|e| e.to_string())?;
+    Ok(html)
+}
+
+#[tauri::command]
+fn preview_esp32_eink_page(
+    arkmicro_path: String,
+    key: String,
+    cols: Option<usize>,
+    rows: Option<usize>,
+    page_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<MicroScreenPreview, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .preview_arkmicro_eink_page(
+            arkmicro_path,
+            &key,
+            cols.unwrap_or(36),
+            rows.unwrap_or(10),
+            page_index.unwrap_or(0),
+        )
+        .map_err(|e| e.to_string())
+}
+
 // --- Vault & Document Commands ---
 
 #[tauri::command]
@@ -1044,6 +1113,9 @@ pub fn run() {
             pull_porter_lan_bundle,
             update_mobile_runtime_state,
             probe_storage_directory_cmd,
+            compile_esp32_arkmicro,
+            preview_esp32_portal_html,
+            preview_esp32_eink_page,
             save_vault_note,
             clip_web_url,
             list_vault_notes,

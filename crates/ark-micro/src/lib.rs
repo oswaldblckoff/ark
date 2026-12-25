@@ -1,12 +1,28 @@
 #![no_std]
 
-//! Compact `#![no_std]` binary container specification for `.arkmicro` packages,
-//! designed for SD-card knowledge vaults on ESP32-class microcontrollers (<64 KiB RAM).
+//! Compact `#![no_std]` binary container & dual-mode runtime for `.arkmicro` packages,
+//! designed for SD-card knowledge vaults on ESP32-class microcontrollers (< 48 KiB SRAM).
+
+pub mod container;
+pub mod lzss;
+pub mod portal;
+
+pub use container::{
+    DecodedMicroArticle, MicroBlockDevice, MicroCatalogHit, MicroVaultReader, contains_folded,
+    decode_article_frame,
+};
+pub use lzss::{LZSS_MAX_MATCH, LZSS_MIN_MATCH, LZSS_WINDOW_SIZE, lzss_compress, lzss_decompress};
+pub use portal::{MicroDisplayPage, paginate_for_screen, render_portal_html_into};
 
 pub const MICRO_MAGIC: [u8; 4] = *b"ARKM";
 pub const MICRO_FORMAT_VERSION: u16 = 1;
 pub const HEADER_SIZE: usize = 32;
 pub const INDEX_RECORD_SIZE: usize = 24;
+
+/// Header flag bit 0: payloads with `compressed_len < uncompressed_len` are LZSS-compressed.
+pub const MICRO_FLAG_LZSS: u16 = 0x0001;
+/// Header flag bit 1: sequential title/slug catalog table sits between index records and payloads.
+pub const MICRO_FLAG_CATALOG: u16 = 0x0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MicroError {
@@ -14,6 +30,8 @@ pub enum MicroError {
     InvalidMagic,
     UnsupportedVersion(u16),
     InvalidOffsets,
+    CorruptPayload,
+    InvalidUtf8,
 }
 
 /// Fixed 32-byte little-endian header placed at offset 0 of every `.arkmicro` file.
@@ -147,6 +165,40 @@ pub fn hash_lookup_key(key: &str) -> u64 {
     hash
 }
 
+/// Compact `#![no_std]` IEEE 802.3 CRC-32 incremental update (4-bit Sarwate nibble table = 64 B flash).
+pub const fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    const NIBBLE_TABLE: [u32; 16] = [
+        0x0000_0000,
+        0x1DB7_1064,
+        0x3B6E_20C8,
+        0x26D9_30AC,
+        0x76DC_4190,
+        0x6B6B_51F4,
+        0x4DB2_6158,
+        0x5005_713C,
+        0xEDB8_8320,
+        0xF00F_9344,
+        0xD6D6_A3E8,
+        0xCB61_B38C,
+        0x9B64_C2B0,
+        0x86D3_D2D4,
+        0xA00A_E278,
+        0xBDBDF21C,
+    ];
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        crc = (crc >> 4) ^ NIBBLE_TABLE[((crc as u8 ^ b) & 0x0F) as usize];
+        crc = (crc >> 4) ^ NIBBLE_TABLE[((crc as u8 ^ (b >> 4)) & 0x0F) as usize];
+        i += 1;
+    }
+    crc
+}
+
+pub const fn crc32_compute(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
 /// Zero-allocation binary search across a contiguous slice of encoded 24-byte records.
 pub fn find_record_by_hash(
     index_table_bytes: &[u8],
@@ -234,5 +286,26 @@ mod tests {
             find_record_by_hash(&table, hash_lookup_key("nonexistent")),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn lzss_roundtrip_and_cyrillic_eink_paginator_work_in_no_std() {
+        let sample = b"ARK Offline Knowledge Ecosystem! Water filtration and boiling: boil water for 60 seconds. Water filtration removes sediment; boiling water neutralizes pathogens.";
+        let mut comp = [0u8; 256];
+        let clen = lzss_compress(sample, &mut comp).expect("compress");
+        assert!(clen < sample.len());
+
+        let mut decomp = [0u8; 256];
+        let dlen = lzss_decompress(&comp[..clen], &mut decomp).expect("decompress");
+        assert_eq!(&decomp[..dlen], sample);
+        assert_eq!(crc32_compute(b"123456789"), 0xCBF4_3926);
+
+        let ru_text = "Очистка воды в полевых условиях: фильтрация через уголь и кипячение не менее одной минуты для полной безопасности.";
+        assert!(contains_folded(ru_text, "ФИЛЬТРАЦИЯ"));
+
+        let p0 = paginate_for_screen(ru_text, 24, 2, 0);
+        assert!(p0.total_pages >= 2);
+        let slice0 = &ru_text[p0.byte_start..p0.byte_end];
+        assert!(slice0.starts_with("Очистка"));
     }
 }

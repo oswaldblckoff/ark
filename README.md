@@ -26,7 +26,7 @@ ark/
 ├── catalogs/               # External JSON mirror feeds imported into SQLite
 ├── crates/
 │   ├── ark-types/          # Stable ark: identifiers, resource models, and errors
-│   ├── ark-micro/          # #![no_std] binary specification for .arkmicro targets
+│   ├── ark-micro/          # #![no_std] .arkmicro LZSS runtime, Wi-Fi portal, and e-ink paginator
 │   ├── ark-vfs/            # Zero-copy virtual filesystem and offset readers
 │   ├── ark-formats/        # Zero-copy ZIM, EPUB, PDF, Markdown, and HTML sanitizer adapters
 │   ├── ark-packages/       # JSON+SQLite mirror registry, resumable downloader, and budget planner
