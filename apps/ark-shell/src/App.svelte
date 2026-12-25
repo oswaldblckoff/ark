@@ -31,6 +31,9 @@
     engine_version: string;
     active_mode: WorkspaceMode;
     resource_mode: ResourceMode;
+    form_factor: "desktop" | "phone" | "tablet" | "embedded";
+    motion_tier: "off" | "essential" | "full_tactile";
+    porter_lan_active: boolean;
     installed_package_count: number;
     mounted_reader_count: number;
     mounted_map_count: number;
@@ -42,6 +45,18 @@
     flashcard_due_count: number;
     micro_format_version: number;
     budget_report: BudgetReport;
+  }
+
+  type TargetDeviceClass = "desktop" | "mobile_android" | "mobile_ios" | "usb_portable" | "esp32_micro";
+
+  interface PorterBudgetPreview {
+    total_bundle_bytes: number;
+    estimated_target_ram_bytes: number;
+    recommended_mode: ResourceMode;
+    storage_meter: BudgetMeter;
+    ram_meter: BudgetMeter;
+    fits_target: boolean;
+    warnings: string[];
   }
 
   interface HardwareTelemetry {
@@ -144,6 +159,15 @@
   let calcOut = $state<string>("");
   let cyberInput = $state<string>("ARK Offline Civilization Vault");
   let cyberOut = $state<string>("");
+
+  let porterTarget = $state<TargetDeviceClass>("mobile_android");
+  let porterLimitGib = $state<number>(8);
+  let porterIncludeApp = $state<boolean>(true);
+  let porterIncludeVault = $state<boolean>(true);
+  let porterBundleDir = $state<string>("");
+  let porterPairUrl = $state<string>("");
+  let porterPreview = $state<PorterBudgetPreview | null>(null);
+  let porterStatus = $state<string>("");
 
   function fmtBytes(bytes: number): string {
     if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
@@ -376,6 +400,79 @@
     }
   }
 
+  async function previewPorter() {
+    try {
+      const selectedCatalogPkgs = catalog
+        .filter((c) => selectedPkgIds.includes(c.package_id))
+        .map((c) => ({
+          package_id: c.package_id,
+          name: c.name,
+          version: c.version,
+          format: "zim",
+          license_spdx: c.license_spdx,
+          archive_bytes: c.download_bytes,
+          index_bytes: c.estimated_index_bytes,
+          archive_source_path: null,
+          index_source_dir: null,
+        }));
+      porterPreview = await invoke<PorterBudgetPreview>("preview_porter_budget", {
+        selection: {
+          profile_id: "ark:profile:porter.custom",
+          profile_name: "Custom Device Bundle",
+          target_device: porterTarget,
+          target_storage_limit_bytes: Math.round(porterLimitGib * 1024 * 1024 * 1024),
+          target_ram_limit_bytes: porterTarget === "esp32_micro" ? 64 * 1024 : 384 * 1024 * 1024,
+          app_installer: porterIncludeApp
+            ? {
+                target_class: porterTarget,
+                file_name: porterTarget === "mobile_android" ? "ark-android-arm64.apk" : "ark-portable.bin",
+                version: "0.1.0",
+                size_bytes: 10 * 1024 * 1024,
+                source_path: null,
+              }
+            : null,
+          enabled_modules: selectedModules,
+          packages: selectedCatalogPkgs,
+          include_prebuilt_indexes: true,
+          include_personal_vault: porterIncludeVault,
+          estimated_vault_bytes: 4 * 1024 * 1024,
+          include_learn_progress: true,
+          estimated_learn_bytes: 1024 * 1024,
+        },
+      });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function pullLanBundle() {
+    if (!porterPairUrl.trim()) return;
+    try {
+      const rep = await invoke<{ copied_files: number; skipped_identical_files: number }>(
+        "pull_porter_lan_bundle",
+        { pairingUrl: porterPairUrl.trim() },
+      );
+      porterStatus = `Pulled ${rep.copied_files} files (${rep.skipped_identical_files} deduplicated)`;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function importFolderBundle() {
+    if (!porterBundleDir.trim()) return;
+    try {
+      const rep = await invoke<{ copied_files: number; skipped_identical_files: number }>(
+        "import_porter_bundle",
+        { bundleDir: porterBundleDir.trim() },
+      );
+      porterStatus = `Imported ${rep.copied_files} files (${rep.skipped_identical_files} deduplicated)`;
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   function handleReaderClick(event: MouseEvent) {
     const target = (event.target as HTMLElement | null)?.closest("a[data-ark-entry]");
     if (target) {
@@ -386,20 +483,33 @@
   }
 
   $effect(() => {
-    void refreshAll();
+    void refreshAll().then(() => previewPorter());
     fetch("http://ark.localhost/system/probe.txt")
       .then((r) => (r.ok ? r.text() : `HTTP ${r.status}`))
       .then((t) => (protocolProbe = t))
       .catch(() => (protocolProbe = "browser-preview (Tauri custom protocol inactive)"));
+
+    const syncVisibility = () => {
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+      const lifecycle = document.hidden ? "background" : "foreground";
+      void invoke<EngineSnapshot>("update_mobile_runtime_state", {
+        formFactor: null,
+        lifecycle,
+        thermal: "nominal",
+        prefersReducedMotion: reduced,
+      }).then((snap) => (snapshot = snap)).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
   });
 </script>
 
 <!-- Neutral foundation harness: visual design system is deferred until author sign-off -->
 <main style="padding: 1.75rem; max-width: 940px; margin: 0 auto; display: grid; gap: 1.15rem;">
   <header>
-    <h1 style="font-size: 1.45rem; font-weight: 600;">ARK Core Foundation Harness (Milestone 3)</h1>
+    <h1 style="font-size: 1.45rem; font-weight: 600;">ARK Core Foundation Harness (Milestone 7)</h1>
     <p style="opacity: 0.7; font-size: 0.88rem; margin-top: 0.2rem;">
-      Hardware Telemetry · Graphics-Style Resource Budget Configurator · Mirrors · Tantivy Search · Zero-Copy Reader
+      Hardware Telemetry · Resource Configurator · ARK Porter (USB &amp; Wi-Fi QR) · Atlas · Vault · Learn · Toolbox
     </p>
   </header>
 
@@ -587,6 +697,48 @@
           </li>
         {/each}
       </ul>
+    {/if}
+  </section>
+
+  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.6rem;">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+      <strong style="font-size: 0.92rem;">ARK Porter (App + Modules + Data Transfer) &amp; Mobile Runtime</strong>
+      {#if snapshot}
+        <span style="font-size: 0.78rem; opacity: 0.75;">
+          Form Factor: <code>{snapshot.form_factor}</code> · Motion Tier: <code>{snapshot.motion_tier}</code>
+        </span>
+      {/if}
+    </div>
+    <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center;">
+      <select bind:value={porterTarget} onchange={previewPorter} style="padding: 0.38rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;">
+        <option value="mobile_android">Android Phone (.apk + Data)</option>
+        <option value="mobile_ios">iOS Phone / Tablet</option>
+        <option value="usb_portable">USB / SD Portable Stick</option>
+        <option value="desktop">Desktop PC</option>
+        <option value="esp32_micro">ESP32 Micro (.arkmicro)</option>
+      </select>
+      <label style="font-size: 0.82rem;">
+        Target Limit: <b>{porterLimitGib} GiB</b>
+        <input type="range" min="1" max="128" bind:value={porterLimitGib} oninput={previewPorter} />
+      </label>
+      <label style="font-size: 0.82rem;"><input type="checkbox" bind:checked={porterIncludeApp} onchange={previewPorter} /> Bundle ARK App</label>
+      <label style="font-size: 0.82rem;"><input type="checkbox" bind:checked={porterIncludeVault} onchange={previewPorter} /> Include Vault &amp; FSRS</label>
+    </div>
+    {#if porterPreview}
+      <div style="font-size: 0.8rem; opacity: 0.85;">
+        Projected Bundle: <b>{fmtBytes(porterPreview.total_bundle_bytes)}</b> ({(porterPreview.storage_meter.utilization_permille / 10).toFixed(1)}% of target bar) ·
+        Target RAM: <b>{fmtBytes(porterPreview.estimated_target_ram_bytes)}</b> ·
+        Fits Target: <b style="color: {porterPreview.fits_target ? '#56d364' : '#ff7b72'};">{porterPreview.fits_target ? "YES" : "OVER LIMIT"}</b>
+      </div>
+    {/if}
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr auto 1fr auto;">
+      <input bind:value={porterBundleDir} placeholder="USB / Folder path to import" style="padding: 0.38rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={importFolderBundle} style="padding: 0.38rem 0.75rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">Import USB</button>
+      <input bind:value={porterPairUrl} placeholder="http://192.168.x.x:port/pair/token" style="padding: 0.38rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={pullLanBundle} style="padding: 0.38rem 0.75rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">Pull Wi-Fi</button>
+    </div>
+    {#if porterStatus}
+      <small style="color: #7ee787;">{porterStatus}</small>
     {/if}
   </section>
 

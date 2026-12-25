@@ -1,7 +1,8 @@
 use std::sync::Mutex;
 
 use ark_core::{
-    ArkEngine, EngineSnapshot, HardwareTelemetry, InstalledPackageRecord, WorkspaceMode,
+    AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
+    InstalledPackageRecord, StorageRootProbe, ThermalState, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphSubgraph, PathStep};
@@ -13,13 +14,17 @@ use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
 };
+use ark_porter::{
+    BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, PortableBundleManifest,
+    PorterBudgetPreview, PorterSelection,
+};
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
 };
 use ark_toolbox::{
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
 };
-use ark_types::{PackageId, ResourceBudget, ResourceMode};
+use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
 };
@@ -455,6 +460,131 @@ fn lookup_quick_reference(
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
     Ok(guard.lookup_quick_reference(&query))
+}
+
+// --- ARK Porter & Mobile Runtime Commands ---
+
+#[tauri::command]
+fn preview_porter_budget(
+    selection: PorterSelection,
+    state: State<'_, AppState>,
+) -> Result<PorterBudgetPreview, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.preview_porter_budget(&selection))
+}
+
+#[tauri::command]
+fn export_porter_bundle(
+    selection: PorterSelection,
+    dest_dir: String,
+    enforce_budget: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<PortableBundleManifest, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .export_porter_bundle(&selection, dest_dir, enforce_budget.unwrap_or(true))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_porter_bundle(
+    bundle_dir: String,
+    state: State<'_, AppState>,
+) -> Result<BundleImportReport, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .import_porter_bundle(bundle_dir)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_porter_lan_server(
+    bundle_dir: String,
+    bind_addr: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<LocalTransferSessionInfo, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let addr = bind_addr.unwrap_or_else(|| "0.0.0.0:0".to_owned());
+    guard
+        .start_porter_lan_server(bundle_dir, &addr)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_porter_lan_stats(state: State<'_, AppState>) -> Result<Option<LocalTransferStats>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.porter_lan_server_stats())
+}
+
+#[tauri::command]
+fn stop_porter_lan_server(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.stop_porter_lan_server();
+    Ok(())
+}
+
+#[tauri::command]
+fn pull_porter_lan_bundle(
+    pairing_url: String,
+    state: State<'_, AppState>,
+) -> Result<BundleImportReport, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .pull_porter_lan_bundle(&pairing_url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_mobile_runtime_state(
+    form_factor: Option<FormFactor>,
+    lifecycle: AppLifecycleState,
+    thermal: ThermalState,
+    prefers_reduced_motion: bool,
+    power: Option<DevicePowerState>,
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.update_mobile_runtime(form_factor, lifecycle, thermal, prefers_reduced_motion);
+    if let Some(power_state) = power {
+        guard.set_power_state(power_state);
+    }
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn probe_storage_directory_cmd(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<StorageRootProbe, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.probe_storage_root(path))
 }
 
 // --- Vault & Document Commands ---
@@ -905,6 +1035,15 @@ pub fn run() {
             convert_units_tool,
             execute_cyber_tool,
             lookup_quick_reference,
+            preview_porter_budget,
+            export_porter_bundle,
+            import_porter_bundle,
+            start_porter_lan_server,
+            get_porter_lan_stats,
+            stop_porter_lan_server,
+            pull_porter_lan_bundle,
+            update_mobile_runtime_state,
+            probe_storage_directory_cmd,
             save_vault_note,
             clip_web_url,
             list_vault_notes,

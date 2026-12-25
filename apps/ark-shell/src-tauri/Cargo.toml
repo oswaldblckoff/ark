@@ -20,6 +20,7 @@ ark-graph.workspace = true
 ark-learn.workspace = true
 ark-maps.workspace = true
 ark-packages.workspace = true
+ark-porter.workspace = true
 ark-search.workspace = true
 ark-toolbox.workspace = true
 ark-types.workspace = true

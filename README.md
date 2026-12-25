@@ -36,7 +36,8 @@ ark/
 │   ├── ark-vault/          # Personal Markdown vault, backlinks, annotations, and Web Clipper
 │   ├── ark-learn/          # FSRS spaced-repetition flashcards and offline courses/quizzes
 │   ├── ark-toolbox/        # Offline scientific calculator, unit converter, and CyberChef tools
-│   └── ark-core/           # Engine lifecycle, package registry, and resource governor
+│   ├── ark-porter/         # Reproducible USB & LAN Wi-Fi transfer ("App + Modules + Data")
+│   └── ark-core/           # Engine lifecycle, package registry, and mobile resource governor
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
 ├── SECURITY.md

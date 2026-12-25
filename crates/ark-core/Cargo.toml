@@ -12,12 +12,14 @@ ark-learn.workspace = true
 ark-maps.workspace = true
 ark-micro.workspace = true
 ark-packages.workspace = true
+ark-porter.workspace = true
 ark-search.workspace = true
 ark-toolbox.workspace = true
 ark-types.workspace = true
 ark-vault.workspace = true
 ark-vfs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sysinfo.workspace = true
 
 [lints]

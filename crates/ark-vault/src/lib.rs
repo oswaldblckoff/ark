@@ -58,6 +58,17 @@ impl PersonalVault {
         &self.content_dir
     }
 
+    /// Flushes any pending SQLite WAL frames into `vault.sqlite` before portable bundle export.
+    pub fn flush_wal(&self) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        guard
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| ArkError::CatalogFailure(format!("vault wal checkpoint failed: {e}")))
+    }
+
     fn init_schema(&self) -> Result<(), ArkError> {
         let guard = self
             .conn
