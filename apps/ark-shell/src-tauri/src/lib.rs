@@ -1,10 +1,11 @@
 use std::sync::Mutex;
 
-use ark_core::{ArkEngine, EngineSnapshot, WorkspaceMode};
-use ark_types::{ResourceBudget, ResourceMode};
+use ark_core::{ArkEngine, EngineSnapshot, InstalledPackageRecord, WorkspaceMode};
+use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
+use ark_types::{PackageId, ResourceBudget, ResourceMode};
 use ark_vfs::VirtualPath;
-use tauri::State;
 use tauri::http::{Response, StatusCode};
+use tauri::{Manager, State};
 
 const DEFAULT_STORAGE_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
@@ -58,31 +59,72 @@ fn set_resource_mode(
     Ok(guard.snapshot())
 }
 
-fn build_ark_vfs_response(raw_path: &str) -> Response<Vec<u8>> {
-    let parsed = match VirtualPath::parse(raw_path) {
-        Ok(p) => p,
-        Err(err) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header("Content-Type", "text/plain; charset=utf-8")
-                .header("Access-Control-Allow-Origin", "*")
-                .body(err.to_string().into_bytes())
-                .unwrap_or_else(|_| Response::new(Vec::new()));
-        }
-    };
+#[tauri::command]
+fn mount_local_package(
+    package_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<PackageMetadata, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.mount_local_path(id, path).map_err(|e| e.to_string())
+}
 
-    let (status, body) = if parsed.as_str() == "system/probe.txt" {
-        (StatusCode::OK, b"ark-vfs zero-copy stream active".to_vec())
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            format!("virtual path '{}' not mounted", parsed.as_str()).into_bytes(),
-        )
-    };
+#[tauri::command]
+fn list_installed_packages(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledPackageRecord>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.list_packages())
+}
 
+#[tauri::command]
+fn list_package_entries(
+    package_id: String,
+    offset: u32,
+    limit: u32,
+    state: State<'_, AppState>,
+) -> Result<Vec<EntrySummary>, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let reader = {
+        let guard = state
+            .engine
+            .lock()
+            .map_err(|_| "engine state mutex poisoned".to_owned())?;
+        guard.reader_handle(&id).map_err(|e| e.to_string())?
+    };
+    reader
+        .list_entries(offset, limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_package_document(
+    package_id: String,
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<NormalizedDocument, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let reader = {
+        let guard = state
+            .engine
+            .lock()
+            .map_err(|_| "engine state mutex poisoned".to_owned())?;
+        guard.reader_handle(&id).map_err(|e| e.to_string())?
+    };
+    reader.read_document(&entry_path).map_err(|e| e.to_string())
+}
+
+fn plain_response(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
-        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Content-Type", mime)
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", "default-src 'none'")
         .header("Access-Control-Allow-Origin", "*")
@@ -90,18 +132,94 @@ fn build_ark_vfs_response(raw_path: &str) -> Response<Vec<u8>> {
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
+    let parsed = match VirtualPath::parse(raw_path) {
+        Ok(p) => p,
+        Err(err) => {
+            return plain_response(
+                StatusCode::BAD_REQUEST,
+                "text/plain; charset=utf-8",
+                err.to_string().into_bytes(),
+            );
+        }
+    };
+
+    if parsed.as_str() == "system/probe.txt" {
+        return plain_response(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            b"ark-vfs zero-copy stream active".to_vec(),
+        );
+    }
+
+    // Route `pkg/<package_slug>/asset/<virtual_asset_path>` lock-free after cloning the Arc handle.
+    if let Some(after_pkg) = parsed.as_str().strip_prefix("pkg/")
+        && let Some((pkg_slug, asset_rel)) = after_pkg.split_once("/asset/")
+    {
+        let pkg_id = match PackageId::parse(pkg_slug) {
+            Ok(id) => id,
+            Err(err) => {
+                return plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain; charset=utf-8",
+                    err.to_string().into_bytes(),
+                );
+            }
+        };
+
+        let reader = {
+            let Ok(guard) = state.engine.lock() else {
+                return plain_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain; charset=utf-8",
+                    b"engine state mutex poisoned".to_vec(),
+                );
+            };
+            match guard.reader_handle(&pkg_id) {
+                Ok(r) => r,
+                Err(err) => {
+                    return plain_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        err.to_string().into_bytes(),
+                    );
+                }
+            }
+        };
+
+        return match reader.read_raw_asset(asset_rel) {
+            Ok(asset) => plain_response(StatusCode::OK, &asset.mime_type, asset.bytes),
+            Err(err) => plain_response(
+                StatusCode::NOT_FOUND,
+                "text/plain; charset=utf-8",
+                err.to_string().into_bytes(),
+            ),
+        };
+    }
+
+    plain_response(
+        StatusCode::NOT_FOUND,
+        "text/plain; charset=utf-8",
+        format!("virtual path '{}' not mounted", parsed.as_str()).into_bytes(),
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(AppState::default())
-        .register_uri_scheme_protocol("ark", |_ctx, request| {
-            let path = request.uri().path();
-            build_ark_vfs_response(path)
+        .register_uri_scheme_protocol("ark", |ctx, request| {
+            let state = ctx.app_handle().state::<AppState>();
+            serve_ark_uri(&state, request.uri().path())
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_snapshot,
             set_workspace_mode,
             set_resource_mode,
+            mount_local_package,
+            list_installed_packages,
+            list_package_entries,
+            open_package_document,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -111,15 +229,46 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
-    fn custom_ark_protocol_blocks_traversal_and_serves_probe() {
-        let ok_res = build_ark_vfs_response("/system/probe.txt");
+    fn custom_ark_protocol_blocks_traversal_and_streams_mounted_assets() {
+        let state = AppState::default();
+
+        let ok_res = serve_ark_uri(&state, "/system/probe.txt");
         assert_eq!(ok_res.status(), StatusCode::OK);
         assert_eq!(ok_res.body(), b"ark-vfs zero-copy stream active");
 
-        let blocked = build_ark_vfs_response("/../../Windows/win.ini");
+        let blocked = serve_ark_uri(&state, "/../../Windows/win.ini");
         assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+
+        let tmp = std::env::temp_dir().join("ark_shell_protocol_asset_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("img")).expect("create test asset dir");
+        fs::write(tmp.join("README.md"), "# Test").expect("write md");
+        fs::write(tmp.join("img/diagram.svg"), b"<svg></svg>").expect("write svg");
+
+        {
+            let mut guard = state.engine.lock().expect("lock engine");
+            let id = PackageId::parse("demo.pack").expect("valid id");
+            guard
+                .mount_local_path(id, &tmp)
+                .expect("mount demo markdown pack");
+        }
+
+        let streamed = serve_ark_uri(&state, "/pkg/demo.pack/asset/img/diagram.svg");
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert_eq!(streamed.body(), b"<svg></svg>");
+        assert_eq!(
+            streamed
+                .headers()
+                .get("Content-Type")
+                .and_then(|h| h.to_str().ok()),
+            Some("image/svg+xml")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

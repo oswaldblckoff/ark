@@ -10,7 +10,12 @@ pub enum ErrorCode {
     ReadLimitExceeded,
     IoFailure,
     CorruptHeader,
+    CorruptArchive,
     UnsupportedVersion,
+    UnsupportedFormat,
+    EntryNotFound,
+    RedirectLoop,
+    DecompressionLimitExceeded,
     BudgetExceeded,
     PackageAlreadyRegistered,
     PackageNotFound,
@@ -38,6 +43,27 @@ pub enum ArkError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("corrupt {format} archive: {reason}")]
+    CorruptArchive {
+        format: &'static str,
+        reason: String,
+    },
+
+    #[error("unsupported {format} version or compression: {detail}")]
+    UnsupportedFormat {
+        format: &'static str,
+        detail: String,
+    },
+
+    #[error("entry '{path}' was not found in package '{package}'")]
+    EntryNotFound { package: String, path: String },
+
+    #[error("redirect loop detected while resolving '{path}'")]
+    RedirectLoop { path: String },
+
+    #[error("decompressed stream exceeded safety budget of {limit} bytes")]
+    DecompressionLimitExceeded { limit: usize },
+
     #[error("resource budget exceeded for {dimension}: required {required}, limit {limit}")]
     BudgetExceeded {
         dimension: &'static str,
@@ -63,6 +89,11 @@ impl ArkError {
             Self::OutOfBoundsRead { .. } => ErrorCode::OutOfBoundsRead,
             Self::ReadLimitExceeded { .. } => ErrorCode::ReadLimitExceeded,
             Self::Io(_) => ErrorCode::IoFailure,
+            Self::CorruptArchive { .. } => ErrorCode::CorruptArchive,
+            Self::UnsupportedFormat { .. } => ErrorCode::UnsupportedFormat,
+            Self::EntryNotFound { .. } => ErrorCode::EntryNotFound,
+            Self::RedirectLoop { .. } => ErrorCode::RedirectLoop,
+            Self::DecompressionLimitExceeded { .. } => ErrorCode::DecompressionLimitExceeded,
             Self::BudgetExceeded { .. } => ErrorCode::BudgetExceeded,
             Self::PackageAlreadyRegistered(_) => ErrorCode::PackageAlreadyRegistered,
             Self::PackageNotFound(_) => ErrorCode::PackageNotFound,
