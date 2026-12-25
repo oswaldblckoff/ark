@@ -21,9 +21,11 @@ use ark_packages::{
 };
 use ark_porter::{
     AppSeedSpec, BundleImportReport, LocalTransferServer, LocalTransferSessionInfo,
-    LocalTransferStats, PortableBundleManifest, PorterBudgetPreview, PorterPackageSpec,
-    PorterSelection, PorterSourceRoots, TargetDeviceClass, export_portable_bundle,
-    import_portable_bundle, plan_porter_budget, pull_bundle_over_lan, read_bundle_manifest,
+    LocalTransferStats, MicroCompileConfig, MicroCompileReport, MicroScreenPreview,
+    PortableBundleManifest, PorterBudgetPreview, PorterPackageSpec, PorterSelection,
+    PorterSourceRoots, TargetDeviceClass, compile_readers_to_arkmicro, export_portable_bundle,
+    import_portable_bundle, plan_porter_budget, preview_esp32_eink_screen,
+    preview_esp32_wifi_portal, pull_bundle_over_lan, read_bundle_manifest,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
@@ -1107,6 +1109,54 @@ impl ArkEngine {
         Ok(report)
     }
 
+    // --- ESP32 .arkmicro Compilation & Dual-Mode Preview ---
+
+    pub fn compile_arkmicro_package(
+        &self,
+        package_ids: &[PackageId],
+        include_vault: bool,
+        config: &MicroCompileConfig,
+        output_path: impl AsRef<Path>,
+    ) -> Result<MicroCompileReport, ArkError> {
+        let mut reader_arcs = Vec::new();
+        let mut seen = HashSet::new();
+
+        for id in package_ids {
+            if seen.insert(id.clone()) {
+                reader_arcs.push(self.reader_handle(id)?);
+            }
+        }
+        if include_vault
+            && let Ok(vault_id) = PersonalVault::package_id()
+            && seen.insert(vault_id.clone())
+            && let Ok(vault_reader) = self.reader_handle(&vault_id)
+        {
+            reader_arcs.push(vault_reader);
+        }
+
+        let reader_refs: Vec<&dyn PackageReader> = reader_arcs.iter().map(AsRef::as_ref).collect();
+        compile_readers_to_arkmicro(&reader_refs, config, output_path)
+    }
+
+    pub fn preview_arkmicro_wifi_portal(
+        &self,
+        arkmicro_path: impl AsRef<Path>,
+        request_path_and_query: &str,
+    ) -> Result<(u16, String), ArkError> {
+        preview_esp32_wifi_portal(arkmicro_path, request_path_and_query)
+    }
+
+    pub fn preview_arkmicro_eink_page(
+        &self,
+        arkmicro_path: impl AsRef<Path>,
+        key: &str,
+        cols: usize,
+        rows: usize,
+        page_index: usize,
+    ) -> Result<MicroScreenPreview, ArkError> {
+        preview_esp32_eink_screen(arkmicro_path, key, cols, rows, page_index)
+    }
+
     pub fn list_packages(&self) -> Vec<InstalledPackageRecord> {
         self.packages.values().cloned().collect()
     }
@@ -1394,6 +1444,68 @@ mod tests {
         assert_eq!(phone.active_motion_tier(), MotionTier::Off);
 
         desktop.stop_porter_lan_server();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn end_to_end_compiles_packages_and_vault_into_esp32_arkmicro_and_renders_portal_and_eink() {
+        let tmp = std::env::temp_dir().join("ark_core_m8_esp32_e2e_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("ark_root");
+        let pack_dir = tmp.join("solar_pack");
+        fs::create_dir_all(&pack_dir).expect("create solar pack");
+        fs::write(
+            pack_dir.join("offgrid.md"),
+            "---\ntitle: Off-Grid Solar Sizing\n---\n# Battery Bank\nMultiply daily watt-hours by 3 days of autonomy.",
+        )
+        .expect("write offgrid.md");
+
+        let mut engine = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 128 * 1024 * 1024),
+            &root,
+        )
+        .expect("open engine");
+
+        let pkg_id = PackageId::parse("field.solar").expect("pkg id");
+        engine
+            .mount_local_path(pkg_id.clone(), &pack_dir)
+            .expect("mount solar");
+        engine
+            .save_vault_note(
+                "shelter/power",
+                "Полевое питание ESP32",
+                "Используем LiFePO4 3.2V напрямую. См. [[Off-Grid Solar Sizing]].",
+            )
+            .expect("save vault note");
+
+        let micro_file = tmp.join("esp32-sd.arkmicro");
+        let report = engine
+            .compile_arkmicro_package(
+                std::slice::from_ref(&pkg_id),
+                true,
+                &MicroCompileConfig {
+                    sd_budget_bytes: 64 * 1024,
+                    max_entry_uncompressed_bytes: 8 * 1024,
+                    max_entries: 100,
+                },
+                &micro_file,
+            )
+            .expect("compile .arkmicro");
+
+        assert_eq!(report.entry_count, 2);
+        assert!(report.budget_meter.within_budget);
+
+        let (code, html) = engine
+            .preview_arkmicro_wifi_portal(&micro_file, "/?q=питание")
+            .expect("wifi portal search");
+        assert_eq!(code, 200);
+        assert!(html.contains("Полевое питание ESP32"));
+
+        let eink = engine
+            .preview_arkmicro_eink_page(&micro_file, "Off-Grid Solar Sizing", 32, 4, 0)
+            .expect("eink page");
+        assert!(eink.page_text.contains("Battery Bank"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ark-formats.workspace = true
+ark-micro.workspace = true
 ark-packages.workspace = true
 ark-types.workspace = true
 ark-vfs.workspace = true

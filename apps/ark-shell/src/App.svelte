@@ -169,6 +169,10 @@
   let porterPreview = $state<PorterBudgetPreview | null>(null);
   let porterStatus = $state<string>("");
 
+  let microOutPath = $state<string>("");
+  let microBudgetMib = $state<number>(32);
+  let microSummary = $state<string>("");
+
   function fmtBytes(bytes: number): string {
     if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
     if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
@@ -473,6 +477,25 @@
     }
   }
 
+  async function buildEsp32MicroVault() {
+    if (!microOutPath.trim()) return;
+    try {
+      const rep = await invoke<{
+        entry_count: number;
+        final_file_bytes: number;
+        crc32_hex: string;
+      }>("compile_esp32_arkmicro", {
+        packageIds: mountPath.trim() ? [mountPkgId.trim()] : [],
+        includeVault: true,
+        sdBudgetBytes: Math.round(microBudgetMib * 1024 * 1024),
+        outputPath: microOutPath.trim(),
+      });
+      microSummary = `Compiled ${rep.entry_count} articles (${fmtBytes(rep.final_file_bytes)}, CRC32 ${rep.crc32_hex})`;
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   function handleReaderClick(event: MouseEvent) {
     const target = (event.target as HTMLElement | null)?.closest("a[data-ark-entry]");
     if (target) {
@@ -507,9 +530,9 @@
 <!-- Neutral foundation harness: visual design system is deferred until author sign-off -->
 <main style="padding: 1.75rem; max-width: 940px; margin: 0 auto; display: grid; gap: 1.15rem;">
   <header>
-    <h1 style="font-size: 1.45rem; font-weight: 600;">ARK Core Foundation Harness (Milestone 7)</h1>
+    <h1 style="font-size: 1.45rem; font-weight: 600;">ARK Core Foundation Harness (Milestone 8 Complete)</h1>
     <p style="opacity: 0.7; font-size: 0.88rem; margin-top: 0.2rem;">
-      Hardware Telemetry · Resource Configurator · ARK Porter (USB &amp; Wi-Fi QR) · Atlas · Vault · Learn · Toolbox
+      Zero-Copy VFS · Tantivy Hybrid Search · Atlas Graph &amp; PMTiles Maps · Vault · Learn FSRS · Toolbox · Porter · ESP32 .arkmicro
     </p>
   </header>
 
@@ -739,6 +762,17 @@
     </div>
     {#if porterStatus}
       <small style="color: #7ee787;">{porterStatus}</small>
+    {/if}
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: auto 1fr auto; align-items: center; border-top: 1px solid #202530; padding-top: 0.55rem;">
+      <label style="font-size: 0.8rem;">
+        ESP32 SD Limit: <b>{microBudgetMib} MiB</b>
+        <input type="range" min="1" max="512" bind:value={microBudgetMib} />
+      </label>
+      <input bind:value={microOutPath} placeholder="Output path for .arkmicro (e.g. D:/ark.arkmicro)" style="padding: 0.38rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={buildEsp32MicroVault} style="padding: 0.38rem 0.75rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">Compile .arkmicro</button>
+    </div>
+    {#if microSummary}
+      <small style="color: #79c0ff;">{microSummary}</small>
     {/if}
   </section>
 

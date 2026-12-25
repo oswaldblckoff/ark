@@ -1,5 +1,6 @@
 pub mod bundle;
 pub mod lan;
+pub mod micro_compiler;
 pub mod profile;
 
 pub use bundle::{
@@ -10,6 +11,11 @@ pub use bundle::{
 pub use lan::{
     LocalTransferServer, LocalTransferSessionInfo, LocalTransferStats, detect_primary_lan_ipv4,
     pull_bundle_over_lan,
+};
+pub use micro_compiler::{
+    DEFAULT_MAX_MICRO_ENTRY_BYTES, FileMicroBlockDevice, MicroCompileConfig, MicroCompileReport,
+    MicroEntryInput, MicroScreenPreview, compile_entries_to_arkmicro, compile_readers_to_arkmicro,
+    html_to_clean_micro_text, preview_esp32_eink_screen, preview_esp32_wifi_portal,
 };
 pub use profile::{
     AppSeedSpec, PorterBudgetPreview, PorterPackageSpec, PorterSelection, TargetDeviceClass,
@@ -258,6 +264,61 @@ mod tests {
         assert!(stats.requests_served >= 3);
 
         server.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compiles_arkmicro_within_sd_budget_and_serves_wifi_portal_and_eink_pages() {
+        let tmp = std::env::temp_dir().join("ark_micro_compiler_esp32_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp");
+
+        let entries = vec![
+            MicroEntryInput {
+                slug: "first-aid/tourniquet".into(),
+                title: "Полевой жгут и остановка кровотечения".into(),
+                html_or_text_body: "<h1>Остановка кровотечения</h1><p>Наложите жгут выше раны и запишите время. См. также [[Water Purification]].</p>".into(),
+            },
+            MicroEntryInput {
+                slug: "survival/water".into(),
+                title: "Water Purification".into(),
+                html_or_text_body: "<h1>Water Purification</h1><ul><li>Filter sediment through cloth.</li><li>Boil water vigorously for at least 60 seconds.</li></ul>".into(),
+            },
+        ];
+
+        let out_file = tmp.join("pocket-ark.arkmicro");
+        let report = compile_entries_to_arkmicro(
+            &entries,
+            &MicroCompileConfig {
+                sd_budget_bytes: 16 * 1024,
+                max_entry_uncompressed_bytes: 8 * 1024,
+                max_entries: 100,
+            },
+            &out_file,
+        )
+        .expect("compile .arkmicro");
+
+        assert_eq!(report.entry_count, 2);
+        assert!(report.budget_meter.within_budget);
+
+        // 1. Verify ESP32 Pocket Wi-Fi Captive Portal Cyrillic search & article WikiLink rendering
+        let (status_dir, html_dir) =
+            preview_esp32_wifi_portal(&out_file, "/?q=кровотечения").expect("search portal");
+        assert_eq!(status_dir, 200);
+        assert!(html_dir.contains("Полевой жгут"));
+
+        let (status_art, html_art) =
+            preview_esp32_wifi_portal(&out_file, "/a/Water%20Purification")
+                .expect("lookup by title alias");
+        assert_eq!(status_art, 200);
+        assert!(html_art.contains("Boil water vigorously"));
+
+        // 2. Verify ESP32 Standalone E-Ink Screen Paginator + CRC32 check
+        let screen = preview_esp32_eink_screen(&out_file, "first-aid-tourniquet", 28, 3, 0)
+            .expect("paginate for e-ink");
+        assert!(screen.total_pages >= 1);
+        assert!(screen.page_text.contains("Остановка"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
