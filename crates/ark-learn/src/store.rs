@@ -72,6 +72,17 @@ impl LearnStore {
         Ok(store)
     }
 
+    /// Flushes any pending SQLite WAL frames into the main `.sqlite` file for safe live export.
+    pub fn flush_wal(&self) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        guard
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| ArkError::CatalogFailure(format!("learn wal checkpoint failed: {e}")))
+    }
+
     fn init_schema(&self) -> Result<(), ArkError> {
         let guard = self
             .conn

@@ -1,4 +1,5 @@
 pub mod hardware;
+pub mod mobile;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,12 @@ use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
     OverlayPackageManifest, PackageInstaller, PendingTransaction, plan_installation_budget,
 };
+use ark_porter::{
+    AppSeedSpec, BundleImportReport, LocalTransferServer, LocalTransferSessionInfo,
+    LocalTransferStats, PortableBundleManifest, PorterBudgetPreview, PorterPackageSpec,
+    PorterSelection, PorterSourceRoots, TargetDeviceClass, export_portable_bundle,
+    import_portable_bundle, plan_porter_budget, pull_bundle_over_lan, read_bundle_manifest,
+};
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
 };
@@ -33,6 +40,10 @@ use ark_vault::{
     SavedNoteSummary,
 };
 pub use hardware::HardwareTelemetry;
+pub use mobile::{
+    AppLifecycleState, FormFactor, MobileRuntimeState, MotionTier, StorageRootProbe, ThermalState,
+    probe_storage_directory,
+};
 use serde::{Deserialize, Serialize};
 
 /// Primary ARK user workspace modes unifying offline libraries and everyday workflows.
@@ -67,6 +78,9 @@ pub struct EngineSnapshot {
     pub engine_version: String,
     pub active_mode: WorkspaceMode,
     pub resource_mode: ResourceMode,
+    pub form_factor: FormFactor,
+    pub motion_tier: MotionTier,
+    pub porter_lan_active: bool,
     pub installed_package_count: usize,
     pub mounted_reader_count: usize,
     pub mounted_map_count: usize,
@@ -84,23 +98,26 @@ pub struct EngineSnapshot {
 
 /// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers
 /// (`.zim`, `.epub`, `.pdf`, `.pmtiles`, Markdown), JSON+SQLite mirror feeds, Personal Vault,
-/// Web Clipper, Hybrid Knowledge Graph, Spatial Geo-Index, and resource budgets.
+/// Web Clipper, Hybrid Knowledge Graph, Spatial Geo-Index, ARK Porter, and mobile resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
     budget: ResourceBudget,
     power_state: DevicePowerState,
+    mobile_state: MobileRuntimeState,
     data_root: Option<PathBuf>,
     installer: Option<PackageInstaller>,
     mirror_store: MirrorCatalogStore,
     vault: Option<PersonalVault>,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
+    package_paths: BTreeMap<PackageId, PathBuf>,
     readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
     maps: BTreeMap<PackageId, Arc<PmTilesReader>>,
     search: SearchCoordinator,
     graph: PersistentKnowledgeGraph,
     geo: GeoKnowledgeStore,
     learn: LearnStore,
+    lan_server: Option<LocalTransferServer>,
 }
 
 impl ArkEngine {
@@ -118,17 +135,20 @@ impl ArkEngine {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
+            mobile_state: MobileRuntimeState::default(),
             data_root: None,
             installer: None,
             mirror_store,
             vault: None,
             packages: BTreeMap::new(),
+            package_paths: BTreeMap::new(),
             readers: BTreeMap::new(),
             maps: BTreeMap::new(),
             search,
             graph,
             geo,
             learn,
+            lan_server: None,
         }
     }
 
@@ -160,17 +180,20 @@ impl ArkEngine {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
+            mobile_state: MobileRuntimeState::default(),
             data_root: Some(root_buf),
             installer: Some(installer),
             mirror_store,
             vault: Some(vault),
             packages: BTreeMap::new(),
+            package_paths: BTreeMap::new(),
             readers: BTreeMap::new(),
             maps: BTreeMap::new(),
             search,
             graph,
             geo,
             learn,
+            lan_server: None,
         };
         let _ = engine.refresh_vault_reader_and_index();
         Ok(engine)
@@ -305,6 +328,8 @@ impl ArkEngine {
             None,
         );
 
+        self.package_paths
+            .insert(manifest.package_id.clone(), activated.archive_path.clone());
         self.packages.insert(
             manifest.package_id.clone(),
             InstalledPackageRecord {
@@ -381,8 +406,10 @@ impl ArkEngine {
         map_id: PackageId,
         path: impl AsRef<Path>,
     ) -> Result<PmTilesHeaderInfo, ArkError> {
-        let reader = Arc::new(PmTilesReader::open_file(map_id.clone(), path.as_ref())?);
+        let path_buf = path.as_ref().to_path_buf();
+        let reader = Arc::new(PmTilesReader::open_file(map_id.clone(), &path_buf)?);
         let info = reader.info().clone();
+        self.package_paths.insert(map_id.clone(), path_buf);
         self.packages.insert(
             map_id.clone(),
             InstalledPackageRecord {
@@ -447,7 +474,9 @@ impl ArkEngine {
             "pdf" => PackageFormat::Pdf,
             _ => PackageFormat::Markdown,
         };
-        let reader = Self::open_reader_for_format(package_id, format, path_ref)?;
+        let reader = Self::open_reader_for_format(package_id.clone(), format, path_ref)?;
+        self.package_paths
+            .insert(package_id, path_ref.to_path_buf());
         self.mount_reader(reader)
     }
 
@@ -769,11 +798,21 @@ impl ArkEngine {
     ) -> Result<IndexProgress, ArkError> {
         let reader = self.reader_handle(package_id)?;
         let should_pause = respect_governor && !self.background_jobs_allowed();
+        let adaptive_batch = if respect_governor {
+            u32::try_from(self.mobile_state.recommended_index_batch_size(
+                batch_size as usize,
+                self.budget.mode,
+                &self.power_state,
+            ))
+            .unwrap_or(batch_size)
+        } else {
+            batch_size
+        };
         let progress =
             self.search
-                .index_package_incremental(reader.as_ref(), batch_size, || should_pause)?;
+                .index_package_incremental(reader.as_ref(), adaptive_batch, || should_pause)?;
         if !should_pause {
-            self.enrich_graph_and_geo_for_reader(reader.as_ref(), batch_size.min(200));
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), adaptive_batch.min(200));
         }
         Ok(progress)
     }
@@ -803,12 +842,269 @@ impl ArkEngine {
     pub fn remove_package(&mut self, id: &PackageId) -> Result<InstalledPackageRecord, ArkError> {
         self.readers.remove(id);
         self.maps.remove(id);
+        self.package_paths.remove(id);
         self.search.remove_package_index(id)?;
         self.graph.remove_package_nodes(id)?;
         self.geo.remove_package_pins(id)?;
         self.packages
             .remove(id)
             .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
+    }
+
+    // --- Mobile Runtime Governor & ARK Porter Device Transfer ---
+
+    pub fn mobile_runtime_state(&self) -> &MobileRuntimeState {
+        &self.mobile_state
+    }
+
+    pub fn active_motion_tier(&self) -> MotionTier {
+        self.mobile_state
+            .compute_motion_tier(self.budget.mode, &self.power_state)
+    }
+
+    pub fn update_mobile_runtime(
+        &mut self,
+        form_factor: Option<FormFactor>,
+        lifecycle: AppLifecycleState,
+        thermal: ThermalState,
+        prefers_reduced_motion: bool,
+    ) {
+        if let Some(ff) = form_factor {
+            self.mobile_state.form_factor = ff;
+        }
+        self.mobile_state.lifecycle = lifecycle;
+        self.mobile_state.thermal = thermal;
+        self.mobile_state.prefers_reduced_motion = prefers_reduced_motion;
+    }
+
+    pub fn set_external_storage_root(
+        &mut self,
+        path: Option<PathBuf>,
+    ) -> Result<Option<StorageRootProbe>, ArkError> {
+        match path {
+            Some(p) => {
+                let probe = probe_storage_directory(&p);
+                if !probe.exists {
+                    return Err(ArkError::TransferFailure(format!(
+                        "external storage root '{}' does not exist",
+                        p.display()
+                    )));
+                }
+                self.mobile_state.external_storage_root = Some(p);
+                Ok(Some(probe))
+            }
+            None => {
+                self.mobile_state.external_storage_root = None;
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn probe_storage_root(&self, path: impl AsRef<Path>) -> StorageRootProbe {
+        probe_storage_directory(path.as_ref())
+    }
+
+    fn arkidx_dir_for(&self, package_id: &PackageId) -> Option<PathBuf> {
+        let root = self.data_root.as_ref()?;
+        let slug = package_id
+            .as_str()
+            .strip_prefix("ark:pkg:")
+            .unwrap_or(package_id.as_str())
+            .replace(':', "_");
+        let dir = root.join("indexes").join(format!("{slug}.arkidx"));
+        if dir.exists() { Some(dir) } else { None }
+    }
+
+    fn hydrate_porter_selection(&self, selection: &PorterSelection) -> PorterSelection {
+        let mut hydrated = selection.clone();
+        for pkg in &mut hydrated.packages {
+            if pkg.archive_source_path.is_none() {
+                pkg.archive_source_path = self.package_paths.get(&pkg.package_id).cloned();
+            }
+            if pkg.index_source_dir.is_none() {
+                pkg.index_source_dir = self.arkidx_dir_for(&pkg.package_id);
+            }
+        }
+        hydrated
+    }
+
+    pub fn preview_porter_budget(&self, selection: &PorterSelection) -> PorterBudgetPreview {
+        let _ = (
+            AppSeedSpec::clone,
+            PorterPackageSpec::clone,
+            TargetDeviceClass::clone,
+        );
+        plan_porter_budget(selection)
+    }
+
+    pub fn export_porter_bundle(
+        &self,
+        selection: &PorterSelection,
+        dest_bundle_dir: impl AsRef<Path>,
+        enforce_budget: bool,
+    ) -> Result<PortableBundleManifest, ArkError> {
+        if let Some(vault) = &self.vault {
+            let _ = vault.flush_wal();
+        }
+        let _ = self.learn.flush_wal();
+
+        let hydrated = self.hydrate_porter_selection(selection);
+        let sources = if let Some(root) = &self.data_root {
+            PorterSourceRoots {
+                vault_dir: Some(root.join("vault")),
+                learn_sqlite_path: Some(root.join("vault").join("learn.sqlite")),
+            }
+        } else {
+            PorterSourceRoots::default()
+        };
+        export_portable_bundle(&hydrated, &sources, dest_bundle_dir, enforce_budget)
+    }
+
+    fn release_personal_databases_for_import(&mut self, root: &Path) -> Result<(), ArkError> {
+        self.vault = None;
+        self.learn = LearnStore::open_in_memory()?;
+        let vault_dir = root.join("vault");
+        for sidecar in [
+            "vault.sqlite-wal",
+            "vault.sqlite-shm",
+            "learn.sqlite-wal",
+            "learn.sqlite-shm",
+        ] {
+            let _ = std::fs::remove_file(vault_dir.join(sidecar));
+        }
+        Ok(())
+    }
+
+    fn restore_personal_databases(&mut self, root: &Path) -> Result<(), ArkError> {
+        self.vault = Some(PersonalVault::open(root)?);
+        let learn_db = root.join("vault").join("learn.sqlite");
+        if learn_db.exists() {
+            self.learn = LearnStore::open_file(learn_db)?;
+        }
+        Ok(())
+    }
+
+    fn activate_imported_bundle_contents(
+        &mut self,
+        manifest: &PortableBundleManifest,
+    ) -> Result<(), ArkError> {
+        let Some(root) = self.data_root.clone() else {
+            return Ok(());
+        };
+        self.restore_personal_databases(&root)?;
+        for pkg in &manifest.packages {
+            let local_archive = root.join(&pkg.archive_file.rel_path);
+            if pkg.format == "pmtiles" {
+                let _ = self.mount_pmtiles_map(pkg.package_id.clone(), &local_archive);
+            } else {
+                // For multi-file directory packages (e.g. Markdown), mount the package directory
+                let mount_target = if pkg.format == "markdown" {
+                    local_archive
+                        .parent()
+                        .unwrap_or(&local_archive)
+                        .to_path_buf()
+                } else {
+                    local_archive
+                };
+                if self
+                    .mount_local_path(pkg.package_id.clone(), &mount_target)
+                    .is_ok()
+                    && !pkg.index_files.is_empty()
+                    && pkg.format != "markdown"
+                    && let Some(first_idx) = pkg.index_files.first()
+                    && let Some(idx_parent) = root.join(&first_idx.rel_path).parent()
+                {
+                    let _ = self.attach_prebuilt_index(&pkg.package_id, idx_parent);
+                }
+            }
+        }
+        let _ = self.refresh_vault_reader_and_index();
+        Ok(())
+    }
+
+    pub fn import_porter_bundle(
+        &mut self,
+        bundle_dir: impl AsRef<Path>,
+    ) -> Result<BundleImportReport, ArkError> {
+        let root = self.data_root.clone().ok_or_else(|| {
+            ArkError::TransferFailure(
+                "cannot import portable bundle into an engine without a persistent data_root"
+                    .into(),
+            )
+        })?;
+        let manifest = read_bundle_manifest(bundle_dir.as_ref())?;
+        self.release_personal_databases_for_import(&root)?;
+        let report = match import_portable_bundle(bundle_dir, &root) {
+            Ok(rep) => rep,
+            Err(err) => {
+                let _ = self.restore_personal_databases(&root);
+                return Err(err);
+            }
+        };
+        self.activate_imported_bundle_contents(&manifest)?;
+        Ok(report)
+    }
+
+    pub fn start_porter_lan_server(
+        &mut self,
+        bundle_dir: impl AsRef<Path>,
+        bind_addr: &str,
+    ) -> Result<LocalTransferSessionInfo, ArkError> {
+        self.stop_porter_lan_server();
+        let server = LocalTransferServer::start(bundle_dir, bind_addr, None)?;
+        let info = server.info().clone();
+        self.lan_server = Some(server);
+        Ok(info)
+    }
+
+    pub fn porter_lan_server_stats(&self) -> Option<LocalTransferStats> {
+        self.lan_server.as_ref().map(LocalTransferServer::stats)
+    }
+
+    pub fn stop_porter_lan_server(&mut self) {
+        if let Some(mut srv) = self.lan_server.take() {
+            srv.stop();
+        }
+    }
+
+    pub fn pull_porter_lan_bundle(
+        &mut self,
+        pairing_or_manifest_url: &str,
+    ) -> Result<BundleImportReport, ArkError> {
+        let root = self.data_root.clone().ok_or_else(|| {
+            ArkError::TransferFailure(
+                "cannot pull LAN bundle into an engine without a persistent data_root".into(),
+            )
+        })?;
+        self.release_personal_databases_for_import(&root)?;
+        let report = match pull_bundle_over_lan(pairing_or_manifest_url, &root) {
+            Ok(rep) => rep,
+            Err(err) => {
+                let _ = self.restore_personal_databases(&root);
+                return Err(err);
+            }
+        };
+        let receipt_slug = report
+            .profile_id
+            .as_str()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let receipt_path = root.join("profiles").join(format!("{receipt_slug}.json"));
+        if let Ok(raw) = std::fs::read_to_string(receipt_path)
+            && let Ok(manifest) = serde_json::from_str::<PortableBundleManifest>(&raw)
+        {
+            self.activate_imported_bundle_contents(&manifest)?;
+        } else {
+            let _ = self.restore_personal_databases(&root);
+        }
+        Ok(report)
     }
 
     pub fn list_packages(&self) -> Vec<InstalledPackageRecord> {
@@ -822,19 +1118,17 @@ impl ArkEngine {
     }
 
     pub fn background_jobs_allowed(&self) -> bool {
-        if self.power_state.low_power_saver {
-            return false;
-        }
-        if let Some(pct) = self.power_state.battery_percent
+        let power_ok = if self.power_state.low_power_saver {
+            false
+        } else if let Some(pct) = self.power_state.battery_percent
             && self.power_state.on_battery
             && pct <= 20
         {
-            return false;
-        }
-        if self.power_state.on_battery && !self.budget.allow_background_on_battery {
-            return false;
-        }
-        true
+            false
+        } else {
+            !self.power_state.on_battery || self.budget.allow_background_on_battery
+        };
+        self.mobile_state.allows_background_work(power_ok)
     }
 
     pub fn evaluate_budget(
@@ -865,6 +1159,9 @@ impl ArkEngine {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             active_mode: self.active_mode,
             resource_mode: self.budget.mode,
+            form_factor: self.mobile_state.form_factor,
+            motion_tier: self.active_motion_tier(),
+            porter_lan_active: self.lan_server.as_ref().is_some_and(|s| s.stats().running),
             installed_package_count: self.packages.len(),
             mounted_reader_count: self.readers.len(),
             mounted_map_count: self.maps.len(),
@@ -964,6 +1261,139 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "Gobustan Petroglyphs");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn end_to_end_porter_transfers_program_vault_learn_and_packages_from_desktop_to_phone_over_lan()
+    {
+        let tmp = std::env::temp_dir().join("ark_core_m7_porter_e2e_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let desktop_root = tmp.join("desktop_ark");
+        let phone_root = tmp.join("phone_ark");
+        let staged_bundle = tmp.join("porter_staged");
+
+        // 1. Desktop engine creates a personal note, a flashcard, and mounts a Markdown knowledge pack
+        let mut desktop = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Performance, 512 * 1024 * 1024),
+            &desktop_root,
+        )
+        .expect("open desktop engine");
+
+        assert_eq!(desktop.active_motion_tier(), MotionTier::FullTactile);
+
+        let md_pack_dir = tmp.join("radio_guide");
+        fs::create_dir_all(&md_pack_dir).expect("create pack");
+        fs::write(
+            md_pack_dir.join("vhf.md"),
+            "---\ntitle: Marine VHF Channel 16\n---\nInternational distress frequency 156.8 MHz.",
+        )
+        .expect("write vhf.md");
+
+        let pkg_id = PackageId::parse("field.radio").expect("pkg id");
+        desktop
+            .mount_local_path(pkg_id.clone(), &md_pack_dir)
+            .expect("mount radio pack");
+        desktop
+            .save_vault_note(
+                "expedition/checklist",
+                "Expedition Radio Checklist",
+                "Tune to [[Marine VHF Channel 16]].",
+            )
+            .expect("save note");
+        desktop
+            .create_flashcard(
+                "radio",
+                "VHF distress channel?",
+                "Channel 16 (156.8 MHz)",
+                Some(&pkg_id),
+                Some("vhf.md"),
+                None,
+            )
+            .expect("create card");
+
+        let apk_seed = tmp.join("ark-android-arm64.apk");
+        fs::write(&apk_seed, b"ARK_ANDROID_APK_BINARY_SEED").expect("write apk seed");
+
+        let selection = PorterSelection {
+            profile_id: ark_types::ProfileId::parse("phone.expedition").expect("profile id"),
+            profile_name: "Phone Expedition Kit".into(),
+            target_device: TargetDeviceClass::MobileAndroid,
+            target_storage_limit_bytes: 128 * 1024 * 1024,
+            target_ram_limit_bytes: 256 * 1024 * 1024,
+            app_installer: Some(AppSeedSpec {
+                target_class: TargetDeviceClass::MobileAndroid,
+                file_name: "ark-android-arm64.apk".into(),
+                version: "0.1.0".into(),
+                size_bytes: 27,
+                source_path: Some(apk_seed),
+            }),
+            enabled_modules: vec![
+                OptionalModuleId::FullTextSearch,
+                OptionalModuleId::PersonalVault,
+                OptionalModuleId::LearnFlashcards,
+            ],
+            packages: vec![PorterPackageSpec {
+                package_id: pkg_id.clone(),
+                name: "Field Radio Guide".into(),
+                version: "1.0".into(),
+                format: "markdown".into(),
+                license_spdx: "CC-BY-SA-4.0".into(),
+                archive_bytes: 95,
+                index_bytes: 0,
+                archive_source_path: None, // auto-hydrated from desktop engine!
+                index_source_dir: None,
+            }],
+            include_prebuilt_indexes: true,
+            include_personal_vault: true,
+            estimated_vault_bytes: 128,
+            include_learn_progress: true,
+            estimated_learn_bytes: 8192,
+        };
+
+        desktop
+            .export_porter_bundle(&selection, &staged_bundle, true)
+            .expect("export bundle");
+        let lan_info = desktop
+            .start_porter_lan_server(&staged_bundle, "127.0.0.1:0")
+            .expect("start LAN pairing server");
+        assert!(desktop.snapshot().porter_lan_active);
+
+        // 2. Phone engine pulls the entire bundle over LAN Wi-Fi pairing URL and activates everything!
+        let mut phone = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 128 * 1024 * 1024),
+            &phone_root,
+        )
+        .expect("open phone engine");
+        phone.update_mobile_runtime(
+            Some(FormFactor::Phone),
+            AppLifecycleState::Foreground,
+            ThermalState::Nominal,
+            false,
+        );
+
+        let report = phone
+            .pull_porter_lan_bundle(&lan_info.pairing_url)
+            .expect("pull bundle onto phone");
+        assert!(report.app_installer_staged_at.expect("staged apk").exists());
+        assert_eq!(phone.snapshot().flashcard_total_count, 1);
+        assert_eq!(phone.list_vault_notes().expect("phone notes").len(), 1);
+        let doc = phone
+            .open_document(&pkg_id, "vhf.md")
+            .expect("read transferred radio doc on phone");
+        assert_eq!(doc.title, "Marine VHF Channel 16");
+
+        // 3. Backgrounding phone suspends background indexing and disables UI motion
+        phone.update_mobile_runtime(
+            Some(FormFactor::Phone),
+            AppLifecycleState::Background,
+            ThermalState::Nominal,
+            false,
+        );
+        assert!(!phone.background_jobs_allowed());
+        assert_eq!(phone.active_motion_tier(), MotionTier::Off);
+
+        desktop.stop_porter_lan_server();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
