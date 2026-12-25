@@ -6,8 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ark-formats.workspace = true
 ark-types.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tantivy.workspace = true
 
 [lints]
 workspace = true
