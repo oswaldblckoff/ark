@@ -668,8 +668,36 @@ impl ArkEngine {
             self.search
                 .index_package_incremental(reader.as_ref(), 200, || false)?;
             self.enrich_graph_and_geo_for_reader(reader.as_ref(), 200);
+        } else {
+            let _ = self.remove_package(&pkg_id);
         }
         Ok(())
+    }
+
+    pub fn read_vault_note_markdown(&self, entry_path: &str) -> Result<String, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+        })?;
+        vault.read_note_markdown(entry_path)
+    }
+
+    pub fn delete_vault_note(&mut self, entry_path: &str) -> Result<(), ArkError> {
+        {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.delete_note(entry_path)?;
+        }
+        self.refresh_vault_reader_and_index()?;
+        Ok(())
+    }
+
+    pub fn list_all_flashcards(&self, limit: usize) -> Result<Vec<FlashcardRecord>, ArkError> {
+        self.learn.list_all_flashcards(limit)
+    }
+
+    pub fn delete_flashcard(&self, card_id: i64) -> Result<(), ArkError> {
+        self.learn.delete_flashcard(card_id)
     }
 
     pub fn save_vault_note(
