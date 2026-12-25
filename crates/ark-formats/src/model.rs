@@ -10,6 +10,7 @@ pub enum PackageFormat {
     Markdown,
     Epub,
     Pdf,
+    Pmtiles,
 }
 
 impl PackageFormat {
@@ -19,6 +20,7 @@ impl PackageFormat {
             Self::Markdown => "markdown",
             Self::Epub => "epub",
             Self::Pdf => "pdf",
+            Self::Pmtiles => "pmtiles",
         }
     }
 }

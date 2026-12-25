@@ -1,7 +1,10 @@
+pub mod store;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use ark_types::ArkError;
 use serde::{Deserialize, Serialize};
+pub use store::{GraphNode, GraphSubgraph, PathStep, PersistentKnowledgeGraph};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,6 +14,28 @@ pub enum NodeKind {
     Entity,
     Place,
     PersonalNote,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Concept => "concept",
+            Self::Entity => "entity",
+            Self::Place => "place",
+            Self::PersonalNote => "personal_note",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "concept" => Self::Concept,
+            "entity" => Self::Entity,
+            "place" => Self::Place,
+            "personal_note" => Self::PersonalNote,
+            _ => Self::Document,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +50,32 @@ pub enum RelationKind {
     LocatedIn,
 }
 
+impl RelationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::References => "references",
+            Self::PartOf => "part_of",
+            Self::RelatedTo => "related_to",
+            Self::SameAs => "same_as",
+            Self::Explains => "explains",
+            Self::Contradicts => "contradicts",
+            Self::LocatedIn => "located_in",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "part_of" => Self::PartOf,
+            "related_to" => Self::RelatedTo,
+            "same_as" => Self::SameAs,
+            "explains" => Self::Explains,
+            "contradicts" => Self::Contradicts,
+            "located_in" => Self::LocatedIn,
+            _ => Self::References,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeOrigin {
@@ -35,6 +86,28 @@ pub enum EdgeOrigin {
     UserCreated,
 }
 
+impl EdgeOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceExplicit => "source_explicit",
+            Self::ExtractedLink => "extracted_link",
+            Self::MetadataMatched => "metadata_matched",
+            Self::AutoInferred => "auto_inferred",
+            Self::UserCreated => "user_created",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "extracted_link" => Self::ExtractedLink,
+            "metadata_matched" => Self::MetadataMatched,
+            "auto_inferred" => Self::AutoInferred,
+            "user_created" => Self::UserCreated,
+            _ => Self::SourceExplicit,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeStatus {
@@ -43,8 +116,27 @@ pub enum EdgeStatus {
     Rejected,
 }
 
+impl EdgeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "candidate" => Self::Candidate,
+            "rejected" => Self::Rejected,
+            _ => Self::Accepted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphEdge {
+    pub edge_id: Option<i64>,
     pub from_id: String,
     pub to_id: String,
     pub relation: RelationKind,
@@ -87,6 +179,7 @@ impl GraphEdge {
         }
 
         Ok(Self {
+            edge_id: None,
             from_id: from_id.into(),
             to_id: to_id.into(),
             relation,
