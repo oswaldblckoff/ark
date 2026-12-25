@@ -9,10 +9,12 @@ license.workspace = true
 ark-formats.workspace = true
 ark-graph.workspace = true
 ark-micro.workspace = true
+ark-packages.workspace = true
 ark-search.workspace = true
 ark-types.workspace = true
 ark-vfs.workspace = true
 serde.workspace = true
+sysinfo.workspace = true
 
 [lints]
 workspace = true

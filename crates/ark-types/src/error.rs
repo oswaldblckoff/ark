@@ -19,6 +19,9 @@ pub enum ErrorCode {
     BudgetExceeded,
     PackageAlreadyRegistered,
     PackageNotFound,
+    InvalidManifest,
+    ChecksumMismatch,
+    TransferFailure,
     IndexFailure,
     CatalogFailure,
     GraphInvariantViolation,
@@ -79,6 +82,19 @@ pub enum ArkError {
     #[error("package '{0}' was not found")]
     PackageNotFound(String),
 
+    #[error("invalid package manifest: {0}")]
+    InvalidManifest(String),
+
+    #[error("SHA-256 checksum mismatch for '{package}': expected {expected}, actual {actual}")]
+    ChecksumMismatch {
+        package: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("package transfer failed: {0}")]
+    TransferFailure(String),
+
     #[error("search index error: {0}")]
     IndexFailure(String),
 
@@ -105,6 +121,9 @@ impl ArkError {
             Self::BudgetExceeded { .. } => ErrorCode::BudgetExceeded,
             Self::PackageAlreadyRegistered(_) => ErrorCode::PackageAlreadyRegistered,
             Self::PackageNotFound(_) => ErrorCode::PackageNotFound,
+            Self::InvalidManifest(_) => ErrorCode::InvalidManifest,
+            Self::ChecksumMismatch { .. } => ErrorCode::ChecksumMismatch,
+            Self::TransferFailure(_) => ErrorCode::TransferFailure,
             Self::IndexFailure(_) => ErrorCode::IndexFailure,
             Self::CatalogFailure(_) => ErrorCode::CatalogFailure,
             Self::GraphInvariant(_) => ErrorCode::GraphInvariantViolation,

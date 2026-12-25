@@ -28,6 +28,7 @@ ark/
 │   ├── ark-micro/          # #![no_std] binary specification for .arkmicro targets
 │   ├── ark-vfs/            # Zero-copy virtual filesystem and offset readers
 │   ├── ark-formats/        # Zero-copy ZIM (v5/v6), Markdown, and HTML sanitizer adapters
+│   ├── ark-packages/       # Overlay manifests, resumable mirror downloader, and budget planner
 │   ├── ark-search/         # Hybrid search models, coordinator, and RRF ranking
 │   ├── ark-graph/          # Concepts, entities, provenance, and graph traversal
 │   └── ark-core/           # Engine lifecycle, package registry, and resource governor

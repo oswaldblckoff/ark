@@ -6,6 +6,7 @@ members = [
     "crates/ark-micro",
     "crates/ark-vfs",
     "crates/ark-formats",
+    "crates/ark-packages",
     "crates/ark-search",
     "crates/ark-graph",
     "crates/ark-core",
@@ -23,15 +24,20 @@ ark-types = { path = "crates/ark-types" }
 ark-micro = { path = "crates/ark-micro" }
 ark-vfs = { path = "crates/ark-vfs" }
 ark-formats = { path = "crates/ark-formats" }
+ark-packages = { path = "crates/ark-packages" }
 ark-search = { path = "crates/ark-search" }
 ark-graph = { path = "crates/ark-graph" }
 ark-core = { path = "crates/ark-core" }
 
+hex = "0.4"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
+sysinfo = { version = "0.38", default-features = false, features = ["disk", "system"] }
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "stopwords", "lz4-compression", "stemmer"] }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 thiserror = "2.0"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

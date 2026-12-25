@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 ark-core.workspace = true
 ark-formats.workspace = true
+ark-packages.workspace = true
 ark-search.workspace = true
 ark-types.workspace = true
 ark-vfs.workspace = true

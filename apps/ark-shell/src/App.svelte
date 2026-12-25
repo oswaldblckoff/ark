@@ -4,12 +4,26 @@
   type WorkspaceMode = "library" | "atlas" | "vault_learn" | "toolbox";
   type ResourceMode = "eco" | "balanced" | "performance" | "custom";
   type SearchMode = "exact" | "lexical" | "hybrid";
+  type OptionalModuleId =
+    | "full_text_search"
+    | "knowledge_graph"
+    | "offline_maps"
+    | "personal_vault"
+    | "learn_flashcards"
+    | "offline_toolbox";
 
   interface BudgetMeter {
     used_bytes: number;
     limit_bytes: number;
     utilization_permille: number;
     within_budget: boolean;
+  }
+
+  interface BudgetReport {
+    storage: BudgetMeter;
+    staging: BudgetMeter;
+    ram: BudgetMeter;
+    background_jobs_allowed: boolean;
   }
 
   interface EngineSnapshot {
@@ -21,18 +35,35 @@
     indexed_package_count: number;
     catalog_document_count: number;
     micro_format_version: number;
-    budget_report: {
-      storage: BudgetMeter;
-      staging: BudgetMeter;
-      ram: BudgetMeter;
-      background_jobs_allowed: boolean;
-    };
+    budget_report: BudgetReport;
   }
 
-  interface OutlineHeading {
-    level: number;
-    text: string;
-    anchor: string;
+  interface HardwareTelemetry {
+    total_ram_bytes: number;
+    available_ram_bytes: number;
+    total_disk_bytes: number;
+    free_disk_bytes: number;
+    logical_cpu_cores: number;
+  }
+
+  interface OverlayPackageManifest {
+    package_id: string;
+    name: string;
+    version: string;
+    category: string;
+    download_bytes: number;
+    estimated_index_bytes: number;
+    license_spdx: string;
+  }
+
+  interface InstallationPlan {
+    total_download_bytes: number;
+    projected_persistent_bytes: number;
+    peak_staging_bytes: number;
+    estimated_peak_ram_bytes: number;
+    budget_report: BudgetReport;
+    can_proceed: boolean;
+    warnings: string[];
   }
 
   interface NormalizedDocument {
@@ -40,14 +71,11 @@
     package_id: string;
     title: string;
     entry_path: string;
-    mime_type: string;
     safe_html: string;
-    outline: OutlineHeading[];
     provenance: {
       format: "zim" | "markdown";
       source_title: string;
       license: string | null;
-      language: string | null;
     };
   }
 
@@ -59,11 +87,26 @@
     snippet: string;
     language: string;
     rrf_score: number;
-    contributing_indexes: number;
     match_signals: string[];
   }
 
+  const ALL_MODULES: { id: OptionalModuleId; label: string }[] = [
+    { id: "full_text_search", label: "Full-Text Search" },
+    { id: "knowledge_graph", label: "Knowledge Graph" },
+    { id: "offline_maps", label: "Vector Maps" },
+    { id: "personal_vault", label: "Personal Vault & Clipper" },
+    { id: "learn_flashcards", label: "Learn (FSRS)" },
+    { id: "offline_toolbox", label: "Offline Toolbox" },
+  ];
+
   let snapshot = $state<EngineSnapshot | null>(null);
+  let hardware = $state<HardwareTelemetry | null>(null);
+  let catalog = $state<OverlayPackageManifest[]>([]);
+  let selectedPkgIds = $state<string[]>(["ark:pkg:kiwix.devdocs.all"]);
+  let selectedModules = $state<OptionalModuleId[]>(["full_text_search", "personal_vault"]);
+  let simStorageGib = $state<number>(16);
+  let plan = $state<InstallationPlan | null>(null);
+
   let protocolProbe = $state<string>("pending");
   let errorMsg = $state<string | null>(null);
 
@@ -76,37 +119,85 @@
   let searchMode = $state<SearchMode>("hybrid");
   let searchResults = $state<FusedSearchResult[]>([]);
 
-  async function refreshSnapshot() {
+  function fmtBytes(bytes: number): string {
+    if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+    if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+    return `${(bytes / 1024).toFixed(0)} KiB`;
+  }
+
+  async function refreshAll() {
     try {
       snapshot = await invoke<EngineSnapshot>("get_engine_snapshot");
+      hardware = await invoke<HardwareTelemetry>("get_hardware_telemetry");
+      catalog = await invoke<OverlayPackageManifest[]>("get_seed_catalog");
+      await recomputePlan();
       errorMsg = null;
     } catch (err) {
       errorMsg = String(err);
     }
   }
 
-  async function switchMode(mode: WorkspaceMode) {
+  async function recomputePlan() {
     try {
-      snapshot = await invoke<EngineSnapshot>("set_workspace_mode", { mode });
+      plan = await invoke<InstallationPlan>("preview_resource_plan", {
+        packageIds: selectedPkgIds,
+        modules: selectedModules,
+        buildIndexes: selectedModules.includes("full_text_search"),
+      });
     } catch (err) {
       errorMsg = String(err);
     }
+  }
+
+  async function setResMode(mode: ResourceMode) {
+    try {
+      snapshot = await invoke<EngineSnapshot>("set_resource_mode", { mode });
+      await recomputePlan();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function applySimulatedDeviceSlider() {
+    try {
+      const storageBytes = Math.round(simStorageGib * 1024 * 1024 * 1024);
+      const stagingBytes = Math.max(Math.round(storageBytes * 0.4), 128 * 1024 * 1024);
+      const ramBytes = simStorageGib <= 4 ? 128 * 1024 * 1024 : 512 * 1024 * 1024;
+      snapshot = await invoke<EngineSnapshot>("set_custom_budget_limits", {
+        storageLimitBytes: storageBytes,
+        stagingLimitBytes: stagingBytes,
+        ramCeilingBytes: ramBytes,
+      });
+      await recomputePlan();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  function togglePkg(id: string) {
+    selectedPkgIds = selectedPkgIds.includes(id)
+      ? selectedPkgIds.filter((x) => x !== id)
+      : [...selectedPkgIds, id];
+    void recomputePlan();
+  }
+
+  function toggleModule(id: OptionalModuleId) {
+    selectedModules = selectedModules.includes(id)
+      ? selectedModules.filter((x) => x !== id)
+      : [...selectedModules, id];
+    void recomputePlan();
   }
 
   async function mountAndIndex() {
     try {
       const pkg = mountPkgId.trim();
-      await invoke("mount_local_package", {
-        packageId: pkg,
-        path: mountPath.trim(),
-      });
+      await invoke("mount_local_package", { packageId: pkg, path: mountPath.trim() });
       await invoke("index_mounted_package", { packageId: pkg });
-      await refreshSnapshot();
+      await refreshAll();
       activeDoc = await invoke<NormalizedDocument>("open_package_document", {
         packageId: pkg,
         entryPath: entryPath.trim(),
       });
-      errorMsg = null;
     } catch (err) {
       errorMsg = String(err);
     }
@@ -119,7 +210,6 @@
         mode: searchMode,
         limit: 20,
       });
-      errorMsg = null;
     } catch (err) {
       errorMsg = String(err);
     }
@@ -133,7 +223,6 @@
         packageId: pkgId,
         entryPath: targetEntry,
       });
-      errorMsg = null;
     } catch (err) {
       errorMsg = String(err);
     }
@@ -144,33 +233,25 @@
     if (target) {
       event.preventDefault();
       const nextEntry = target.getAttribute("data-ark-entry");
-      if (nextEntry) {
-        void openDocumentFromHit(mountPkgId.trim(), nextEntry);
-      }
-    }
-  }
-
-  async function probeArkProtocol() {
-    try {
-      const response = await fetch("http://ark.localhost/system/probe.txt");
-      protocolProbe = response.ok ? await response.text() : `HTTP ${response.status}`;
-    } catch {
-      protocolProbe = "browser-preview (Tauri custom protocol inactive)";
+      if (nextEntry) void openDocumentFromHit(mountPkgId.trim(), nextEntry);
     }
   }
 
   $effect(() => {
-    void refreshSnapshot();
-    void probeArkProtocol();
+    void refreshAll();
+    fetch("http://ark.localhost/system/probe.txt")
+      .then((r) => (r.ok ? r.text() : `HTTP ${r.status}`))
+      .then((t) => (protocolProbe = t))
+      .catch(() => (protocolProbe = "browser-preview (Tauri custom protocol inactive)"));
   });
 </script>
 
 <!-- Neutral foundation harness: visual design system is deferred until author sign-off -->
-<main style="padding: 2rem; max-width: 900px; margin: 0 auto; display: grid; gap: 1.25rem;">
+<main style="padding: 1.75rem; max-width: 940px; margin: 0 auto; display: grid; gap: 1.15rem;">
   <header>
-    <h1 style="font-size: 1.5rem; font-weight: 600;">ARK Core, Reader &amp; Hybrid Search Harness</h1>
-    <p style="opacity: 0.7; font-size: 0.9rem; margin-top: 0.25rem;">
-      Milestone 2 diagnostic shell (Tantivy .arkidx + SQLite WAL Global Catalog + RRF Search).
+    <h1 style="font-size: 1.45rem; font-weight: 600;">ARK Core Foundation Harness (Milestone 3)</h1>
+    <p style="opacity: 0.7; font-size: 0.88rem; margin-top: 0.2rem;">
+      Hardware Telemetry · Graphics-Style Resource Budget Configurator · Mirrors · Tantivy Search · Zero-Copy Reader
     </p>
   </header>
 
@@ -178,33 +259,94 @@
     <p style="color: #ff7b72; font-size: 0.9rem;">Status: {errorMsg}</p>
   {/if}
 
-  {#if snapshot}
-    <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.45rem; font-size: 0.92rem;">
-      <div><strong>Core Version:</strong> {snapshot.engine_version} (<code>.arkmicro</code> v{snapshot.micro_format_version})</div>
+  {#if snapshot && hardware}
+    <section style="border: 1px solid #252a33; border-radius: 8px; padding: 0.95rem; display: grid; gap: 0.4rem; font-size: 0.88rem;">
       <div>
-        <strong>Mounted Readers:</strong> {snapshot.mounted_reader_count} |
-        <strong>Indexed Packages:</strong> {snapshot.indexed_package_count} |
-        <strong>Cataloged Docs:</strong> {snapshot.catalog_document_count}
+        <strong>Detected Host:</strong> {hardware.logical_cpu_cores} CPU cores ·
+        Free Disk: {fmtBytes(hardware.free_disk_bytes)} / {fmtBytes(hardware.total_disk_bytes)} ·
+        Available RAM: {fmtBytes(hardware.available_ram_bytes)} / {fmtBytes(hardware.total_ram_bytes)}
       </div>
-      <div><strong>Resource Governor:</strong> <code>{snapshot.resource_mode}</code> (Background allowed: {snapshot.budget_report.background_jobs_allowed ? "yes" : "no"})</div>
-      <div><strong>Zero-Copy VFS Protocol:</strong> <code>{protocolProbe}</code></div>
+      <div>
+        <strong>Engine v{snapshot.engine_version}:</strong>
+        Mounted: {snapshot.mounted_reader_count} · Indexed: {snapshot.indexed_package_count} ({snapshot.catalog_document_count} docs) ·
+        VFS: <code>{protocolProbe}</code>
+      </div>
     </section>
-
-    <nav style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-      {#each ["library", "atlas", "vault_learn", "toolbox"] as const as mode}
-        <button
-          type="button"
-          onclick={() => switchMode(mode)}
-          style="padding: 0.45rem 0.85rem; border-radius: 6px; border: 1px solid #303642; background: {snapshot.active_mode === mode ? '#1f2633' : 'transparent'}; color: inherit; cursor: pointer;"
-        >
-          {mode}
-        </button>
-      {/each}
-    </nav>
   {/if}
 
-  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.65rem;">
-    <strong style="font-size: 0.95rem;">1. Mount &amp; Index Local Package (.zim or Markdown folder)</strong>
+  {#if plan && snapshot}
+    <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.75rem;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+        <strong>Resource Budget Configurator ("Game Graphics Bar" Engine)</strong>
+        <div style="display: flex; gap: 0.35rem;">
+          {#each ["eco", "balanced", "performance"] as const as rmode}
+            <button
+              type="button"
+              onclick={() => setResMode(rmode)}
+              style="padding: 0.25rem 0.65rem; font-size: 0.82rem; border-radius: 4px; border: 1px solid #303642; background: {snapshot.resource_mode === rmode ? '#1f2633' : 'transparent'}; color: inherit; cursor: pointer;"
+            >
+              {rmode}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <label style="font-size: 0.85rem; display: flex; align-items: center; gap: 0.75rem;">
+        <span>Simulate Target Device Storage Limit ({simStorageGib} GiB):</span>
+        <input type="range" min="1" max="64" step="1" bind:value={simStorageGib} oninput={applySimulatedDeviceSlider} style="flex: 1;" />
+      </label>
+
+      {#each [
+        { label: "Persistent Disk Budget", meter: plan.budget_report.storage },
+        { label: "Peak Staging Space", meter: plan.budget_report.staging },
+        { label: "Active Module RAM Ceiling", meter: plan.budget_report.ram },
+      ] as bar}
+        <div style="display: grid; gap: 0.2rem; font-size: 0.83rem;">
+          <div style="display: flex; justify-content: space-between;">
+            <span>{bar.label}</span>
+            <span>{fmtBytes(bar.meter.used_bytes)} / {fmtBytes(bar.meter.limit_bytes)} ({(bar.meter.utilization_permille / 10).toFixed(1)}%)</span>
+          </div>
+          <div style="height: 10px; background: #161922; border-radius: 5px; overflow: hidden; border: 1px solid #262c38;">
+            <div
+              style="height: 100%; width: {Math.min(bar.meter.utilization_permille / 10, 100)}%; background: {bar.meter.within_budget ? (bar.meter.utilization_permille > 800 ? '#d29922' : '#3fb950') : '#f85149'};"
+            ></div>
+          </div>
+        </div>
+      {/each}
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; font-size: 0.85rem;">
+        <div style="display: grid; gap: 0.3rem;">
+          <strong>Knowledge Packages (Mirrors)</strong>
+          {#each catalog as item}
+            <label style="display: flex; gap: 0.45rem; align-items: center; cursor: pointer;">
+              <input type="checkbox" checked={selectedPkgIds.includes(item.package_id)} onchange={() => togglePkg(item.package_id)} />
+              <span>{item.name} ({fmtBytes(item.download_bytes)})</span>
+            </label>
+          {/each}
+        </div>
+        <div style="display: grid; gap: 0.3rem; align-content: start;">
+          <strong>Engine Modules</strong>
+          {#each ALL_MODULES as mod}
+            <label style="display: flex; gap: 0.45rem; align-items: center; cursor: pointer;">
+              <input type="checkbox" checked={selectedModules.includes(mod.id)} onchange={() => toggleModule(mod.id)} />
+              <span>{mod.label}</span>
+            </label>
+          {/each}
+        </div>
+      </div>
+
+      {#if plan.warnings.length > 0}
+        <ul style="color: #f0883e; font-size: 0.83rem; padding-left: 1.1rem;">
+          {#each plan.warnings as w}
+            <li>{w}</li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
+
+  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.6rem;">
+    <strong style="font-size: 0.92rem;">Local Zero-Copy Mount, Index &amp; Search</strong>
     <div style="display: grid; gap: 0.5rem; grid-template-columns: 1fr 2fr 1fr auto;">
       <input bind:value={mountPkgId} placeholder="package id" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
       <input bind:value={mountPath} placeholder="Path to .zim or Markdown directory" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
@@ -213,42 +355,39 @@
         Mount &amp; Index
       </button>
     </div>
-  </section>
 
-  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.65rem;">
-    <strong style="font-size: 0.95rem;">2. Hybrid Full-Text Search (Titles + Body + Typos across all packages)</strong>
     <div style="display: grid; gap: 0.5rem; grid-template-columns: 1fr auto auto;">
       <input
         bind:value={searchQuery}
         onkeydown={(e) => e.key === "Enter" && runSearch()}
         placeholder="Search titles and document contents (RU / EN)..."
-        style="padding: 0.45rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;"
+        style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;"
       />
-      <select bind:value={searchMode} style="padding: 0.45rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;">
-        <option value="hybrid">Hybrid (BM25 + Fuzzy)</option>
-        <option value="lexical">Lexical (BM25)</option>
-        <option value="exact">Exact Phrase / Title</option>
+      <select bind:value={searchMode} style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;">
+        <option value="hybrid">Hybrid</option>
+        <option value="lexical">Lexical</option>
+        <option value="exact">Exact</option>
       </select>
-      <button type="button" onclick={runSearch} style="padding: 0.45rem 1rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+      <button type="button" onclick={runSearch} style="padding: 0.4rem 0.95rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
         Search
       </button>
     </div>
 
     {#if searchResults.length > 0}
-      <ul style="list-style: none; display: grid; gap: 0.5rem; margin-top: 0.35rem;">
+      <ul style="list-style: none; display: grid; gap: 0.45rem;">
         {#each searchResults as hit}
-          <li style="border: 1px solid #202530; border-radius: 6px; padding: 0.7rem;">
+          <li style="border: 1px solid #202530; border-radius: 6px; padding: 0.65rem;">
             <button
               type="button"
               onclick={() => openDocumentFromHit(hit.package_id, hit.entry_path)}
-              style="background: none; border: none; color: #79b8ff; font-weight: 600; font-size: 0.98rem; cursor: pointer; text-align: left; padding: 0;"
+              style="background: none; border: none; color: #79b8ff; font-weight: 600; cursor: pointer; text-align: left; padding: 0;"
             >
               {hit.title}
             </button>
-            <div style="font-size: 0.78rem; opacity: 0.65; margin-top: 0.15rem;">
-              {hit.package_id} · <code>{hit.entry_path}</code> · lang: {hit.language} · RRF: {hit.rrf_score.toFixed(4)} · [{hit.match_signals.join(", ")}]
+            <div style="font-size: 0.76rem; opacity: 0.65;">
+              {hit.package_id} · <code>{hit.entry_path}</code> · RRF: {hit.rrf_score.toFixed(4)}
             </div>
-            <p style="font-size: 0.88rem; margin-top: 0.35rem; opacity: 0.9;">{@html hit.snippet}</p>
+            <p style="font-size: 0.86rem; margin-top: 0.3rem;">{@html hit.snippet}</p>
           </li>
         {/each}
       </ul>
@@ -260,12 +399,12 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <article
       onclick={handleReaderClick}
-      style="border: 1px solid #252a33; border-radius: 8px; padding: 1.25rem; display: grid; gap: 0.75rem; line-height: 1.6;"
+      style="border: 1px solid #252a33; border-radius: 8px; padding: 1.2rem; display: grid; gap: 0.75rem; line-height: 1.6;"
     >
-      <header style="border-bottom: 1px solid #252a33; padding-bottom: 0.6rem;">
-        <h2 style="font-size: 1.3rem;">{activeDoc.title}</h2>
+      <header style="border-bottom: 1px solid #252a33; padding-bottom: 0.5rem;">
+        <h2 style="font-size: 1.25rem;">{activeDoc.title}</h2>
         <small style="opacity: 0.7;">
-          Source: {activeDoc.provenance.source_title} ({activeDoc.provenance.format}) · Path: <code>{activeDoc.entry_path}</code> · License: {activeDoc.provenance.license ?? "unspecified"}
+          Source: {activeDoc.provenance.source_title} ({activeDoc.provenance.format}) · License: {activeDoc.provenance.license ?? "unspecified"}
         </small>
       </header>
       <div>{@html activeDoc.safe_html}</div>
