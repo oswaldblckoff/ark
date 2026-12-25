@@ -1,10 +1,16 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+pub mod hardware;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ark_formats::{
     EntrySummary, MarkdownPackageReader, NormalizedDocument, PackageFormat, PackageMetadata,
     PackageReader, RawAsset, ZimPackageReader,
+};
+use ark_packages::{
+    ActivatedPackage, InstallationPlan, OptionalModuleId, OverlayPackageManifest, PackageInstaller,
+    PendingTransaction, builtin_seed_catalog, plan_installation_budget,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
@@ -12,6 +18,7 @@ use ark_search::{
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
 };
+pub use hardware::HardwareTelemetry;
 use serde::{Deserialize, Serialize};
 
 /// Primary ARK user workspace modes unifying offline libraries and everyday workflows.
@@ -55,12 +62,14 @@ pub struct EngineSnapshot {
 }
 
 /// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers,
-/// hybrid search indexes, and resource budgets.
+/// mirror installation, hybrid search indexes, and resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
     budget: ResourceBudget,
     power_state: DevicePowerState,
+    data_root: Option<PathBuf>,
+    installer: Option<PackageInstaller>,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
     readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
     search: SearchCoordinator,
@@ -74,6 +83,8 @@ impl ArkEngine {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
+            data_root: None,
+            installer: None,
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
             search,
@@ -84,15 +95,28 @@ impl ArkEngine {
         budget: ResourceBudget,
         data_root: impl AsRef<Path>,
     ) -> Result<Self, ArkError> {
-        let search = SearchCoordinator::open_persistent(data_root)?;
+        let root_buf = data_root.as_ref().to_path_buf();
+        let installer = PackageInstaller::new(&root_buf)?;
+        let _ = installer.recover_interrupted_transactions()?;
+        let search = SearchCoordinator::open_persistent(&root_buf)?;
         Ok(Self {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
+            data_root: Some(root_buf),
+            installer: Some(installer),
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
             search,
         })
+    }
+
+    pub fn detect_hardware(&self) -> HardwareTelemetry {
+        HardwareTelemetry::detect(self.data_root.as_deref())
+    }
+
+    pub fn seed_catalog(&self) -> Vec<OverlayPackageManifest> {
+        builtin_seed_catalog()
     }
 
     pub fn active_mode(&self) -> WorkspaceMode {
@@ -107,8 +131,105 @@ impl ArkEngine {
         self.power_state = state;
     }
 
+    pub fn resource_budget(&self) -> &ResourceBudget {
+        &self.budget
+    }
+
     pub fn set_resource_budget(&mut self, budget: ResourceBudget) {
         self.budget = budget;
+    }
+
+    pub fn pending_transactions(&self) -> Result<Vec<PendingTransaction>, ArkError> {
+        match self.installer {
+            Some(ref inst) => inst.recover_interrupted_transactions(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Evaluates selected catalog packages and optional modules against the active resource budget
+    /// to drive ARK's game-settings-style Resource Configurator bars.
+    pub fn plan_catalog_selection(
+        &self,
+        selected_manifests: &[OverlayPackageManifest],
+        selected_modules: &[OptionalModuleId],
+        build_search_indexes: bool,
+    ) -> InstallationPlan {
+        let installed_ids: HashSet<PackageId> = self.packages.keys().cloned().collect();
+        plan_installation_budget(
+            &installed_ids,
+            self.total_installed_bytes(),
+            selected_manifests,
+            selected_modules,
+            build_search_indexes,
+            &self.budget,
+            self.background_jobs_allowed(),
+        )
+    }
+
+    /// Verifies budget fit, downloads/resumes from prioritized mirrors, checks SHA-256 integrity,
+    /// atomically activates the package, and mounts its zero-copy reader.
+    pub fn install_overlay_manifest(
+        &mut self,
+        manifest: &OverlayPackageManifest,
+    ) -> Result<ActivatedPackage, ArkError> {
+        let installer = self.installer.clone().ok_or_else(|| {
+            ArkError::TransferFailure(
+                "engine was initialized without a persistent data_root".into(),
+            )
+        })?;
+
+        let plan = self.plan_catalog_selection(std::slice::from_ref(manifest), &[], false);
+        if !plan.budget_report.storage.within_budget {
+            return Err(ArkError::BudgetExceeded {
+                dimension: "storage",
+                required: plan.budget_report.storage.used_bytes,
+                limit: plan.budget_report.storage.limit_bytes,
+            });
+        }
+        if !plan.budget_report.staging.within_budget {
+            return Err(ArkError::BudgetExceeded {
+                dimension: "staging",
+                required: plan.budget_report.staging.used_bytes,
+                limit: plan.budget_report.staging.limit_bytes,
+            });
+        }
+
+        let activated = installer.install_from_mirrors(manifest)?;
+        let format_label = match manifest.format {
+            PackageFormat::Zim => "zim",
+            PackageFormat::Markdown => "markdown",
+        };
+
+        // Update or register package metadata record and mount reader if applicable.
+        self.packages.insert(
+            manifest.package_id.clone(),
+            InstalledPackageRecord {
+                id: manifest.package_id.clone(),
+                display_name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                format: format_label.to_owned(),
+                archive_bytes: manifest.installed_bytes,
+                index_bytes: 0,
+                license_spdx: manifest.license_spdx.clone(),
+            },
+        );
+
+        let reader_res: Result<Arc<dyn PackageReader>, ArkError> = match manifest.format {
+            PackageFormat::Zim => {
+                ZimPackageReader::open_file(manifest.package_id.clone(), &activated.archive_path)
+                    .map(|r| Arc::new(r) as Arc<dyn PackageReader>)
+            }
+            PackageFormat::Markdown => MarkdownPackageReader::open_path(
+                manifest.package_id.clone(),
+                &activated.archive_path,
+            )
+            .map(|r| Arc::new(r) as Arc<dyn PackageReader>),
+        };
+        if let Ok(reader) = reader_res {
+            self.readers.insert(manifest.package_id.clone(), reader);
+        }
+
+        Ok(activated)
     }
 
     pub fn register_package(&mut self, record: InstalledPackageRecord) -> Result<(), ArkError> {
@@ -174,8 +295,6 @@ impl ArkEngine {
         self.mount_reader(reader)
     }
 
-    /// Returns a cloned `Arc` handle to a mounted reader so concurrent asset/document reads
-    /// can execute outside engine locks.
     pub fn reader_handle(&self, id: &PackageId) -> Result<Arc<dyn PackageReader>, ArkError> {
         self.readers
             .get(id)
@@ -208,8 +327,6 @@ impl ArkEngine {
         self.reader_handle(package_id)?.list_entries(offset, limit)
     }
 
-    /// Indexes a mounted package incrementally. When `respect_governor` is `true`, indexing
-    /// pauses automatically if battery/resource policy forbids background CPU activity.
     pub fn index_package(
         &mut self,
         package_id: &PackageId,
@@ -222,7 +339,6 @@ impl ArkEngine {
             .index_package_incremental(reader.as_ref(), batch_size, || should_pause)
     }
 
-    /// Attaches a pre-built `.arkidx` directory to a mounted package without re-indexing.
     pub fn attach_prebuilt_index(
         &mut self,
         package_id: &PackageId,
@@ -321,6 +437,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_real_host_hardware_telemetry() {
+        let engine = ArkEngine::new(ResourceBudget::preset(
+            ResourceMode::Balanced,
+            1024 * 1024 * 1024,
+        ));
+        let hw = engine.detect_hardware();
+        assert!(hw.total_ram_bytes > 0);
+        assert!(hw.logical_cpu_cores >= 1);
+    }
+
+    #[test]
     fn enforces_storage_budget_and_battery_governor() {
         let budget = ResourceBudget::preset(ResourceMode::Balanced, 500 * 1024 * 1024);
         let mut engine = ArkEngine::new(budget);
@@ -407,7 +534,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].package_id, id1);
 
-        // Removing id1 leaves id2 indexed and searchable
         engine.remove_package(&id1).expect("remove id1");
         assert_eq!(engine.snapshot().catalog_document_count, 1);
 

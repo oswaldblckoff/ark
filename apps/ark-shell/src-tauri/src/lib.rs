@@ -1,7 +1,10 @@
 use std::sync::Mutex;
 
-use ark_core::{ArkEngine, EngineSnapshot, InstalledPackageRecord, WorkspaceMode};
+use ark_core::{
+    ArkEngine, EngineSnapshot, HardwareTelemetry, InstalledPackageRecord, WorkspaceMode,
+};
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
+use ark_packages::{ActivatedPackage, InstallationPlan, OptionalModuleId, OverlayPackageManifest};
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
 };
@@ -10,7 +13,7 @@ use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
 use tauri::{Manager, State};
 
-const DEFAULT_STORAGE_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct AppState {
@@ -19,7 +22,13 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let budget = ResourceBudget::preset(ResourceMode::Balanced, DEFAULT_STORAGE_BUDGET_BYTES);
+        let hw = HardwareTelemetry::detect(None);
+        let initial_storage = if hw.free_disk_bytes > 0 {
+            hw.free_disk_bytes
+        } else {
+            FALLBACK_STORAGE_BUDGET_BYTES
+        };
+        let budget = ResourceBudget::preset(ResourceMode::Balanced, initial_storage);
         Self {
             engine: Mutex::new(ArkEngine::new(budget)),
         }
@@ -33,6 +42,82 @@ fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, Str
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
     Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTelemetry, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.detect_hardware())
+}
+
+#[tauri::command]
+fn get_seed_catalog(state: State<'_, AppState>) -> Result<Vec<OverlayPackageManifest>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.seed_catalog())
+}
+
+#[tauri::command]
+fn preview_resource_plan(
+    package_ids: Vec<String>,
+    modules: Vec<OptionalModuleId>,
+    build_indexes: bool,
+    state: State<'_, AppState>,
+) -> Result<InstallationPlan, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let catalog = guard.seed_catalog();
+
+    let mut chosen = Vec::new();
+    for raw_id in package_ids {
+        let parsed = PackageId::parse(raw_id).map_err(|e| e.to_string())?;
+        if let Some(m) = catalog.iter().find(|item| item.package_id == parsed) {
+            chosen.push(m.clone());
+        }
+    }
+
+    Ok(guard.plan_catalog_selection(&chosen, &modules, build_indexes))
+}
+
+#[tauri::command]
+fn set_custom_budget_limits(
+    storage_limit_bytes: u64,
+    staging_limit_bytes: u64,
+    ram_ceiling_bytes: u64,
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut next = guard.resource_budget().clone();
+    next.mode = ResourceMode::Custom;
+    next.storage_limit_bytes = storage_limit_bytes.max(16 * 1024 * 1024);
+    next.staging_limit_bytes = staging_limit_bytes.max(16 * 1024 * 1024);
+    next.ram_ceiling_bytes = ram_ceiling_bytes.max(32 * 1024 * 1024);
+    guard.set_resource_budget(next);
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn install_overlay_package(
+    manifest: OverlayPackageManifest,
+    state: State<'_, AppState>,
+) -> Result<ActivatedPackage, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .install_overlay_manifest(&manifest)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -57,7 +142,8 @@ fn set_resource_mode(
         .engine
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
-    let budget = ResourceBudget::preset(mode, DEFAULT_STORAGE_BUDGET_BYTES);
+    let current_storage = guard.resource_budget().storage_limit_bytes;
+    let budget = ResourceBudget::preset(mode, current_storage);
     guard.set_resource_budget(budget);
     Ok(guard.snapshot())
 }
@@ -207,7 +293,6 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
         );
     }
 
-    // Route `pkg/<package_slug>/asset/<virtual_asset_path>` lock-free after cloning the Arc handle.
     if let Some(after_pkg) = parsed.as_str().strip_prefix("pkg/")
         && let Some((pkg_slug, asset_rel)) = after_pkg.split_once("/asset/")
     {
@@ -261,14 +346,34 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let data_dir = std::env::current_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("ark-data");
+    let hw = HardwareTelemetry::detect(None);
+    let storage_limit = if hw.free_disk_bytes > 0 {
+        hw.free_disk_bytes
+    } else {
+        FALLBACK_STORAGE_BUDGET_BYTES
+    };
+    let initial_budget = ResourceBudget::preset(ResourceMode::Balanced, storage_limit);
+    let engine = ArkEngine::open_with_data_dir(initial_budget.clone(), &data_dir)
+        .unwrap_or_else(|_| ArkEngine::new(initial_budget));
+
     let builder = tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(AppState {
+            engine: Mutex::new(engine),
+        })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
             serve_ark_uri(&state, request.uri().path())
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_snapshot,
+            get_hardware_telemetry,
+            get_seed_catalog,
+            preview_resource_plan,
+            set_custom_budget_limits,
+            install_overlay_package,
             set_workspace_mode,
             set_resource_mode,
             mount_local_package,
