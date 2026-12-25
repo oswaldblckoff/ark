@@ -2,6 +2,9 @@ use std::sync::Mutex;
 
 use ark_core::{ArkEngine, EngineSnapshot, InstalledPackageRecord, WorkspaceMode};
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
+use ark_search::{
+    CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
+};
 use ark_types::{PackageId, ResourceBudget, ResourceMode};
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
@@ -71,6 +74,58 @@ fn mount_local_package(
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
     guard.mount_local_path(id, path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn index_mounted_package(
+    package_id: String,
+    batch_size: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<IndexProgress, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .index_package(&id, batch_size.unwrap_or(100), false)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_knowledge(
+    text: String,
+    mode: Option<SearchMode>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FusedSearchResult>, String> {
+    let query = SearchQuery {
+        text,
+        mode: mode.unwrap_or(SearchMode::Hybrid),
+        package_filter: Vec::new(),
+        languages: Vec::new(),
+        limit: limit.unwrap_or(25).min(100),
+    };
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.search(&query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn suggest_document_titles(
+    prefix: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<CatalogDocumentRecord>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .suggest_titles(&prefix, limit.unwrap_or(10).min(50))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -217,6 +272,9 @@ pub fn run() {
             set_workspace_mode,
             set_resource_mode,
             mount_local_package,
+            index_mounted_package,
+            search_knowledge,
+            suggest_document_titles,
             list_installed_packages,
             list_package_entries,
             open_package_document,

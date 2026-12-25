@@ -6,6 +6,9 @@ use ark_formats::{
     EntrySummary, MarkdownPackageReader, NormalizedDocument, PackageFormat, PackageMetadata,
     PackageReader, RawAsset, ZimPackageReader,
 };
+use ark_search::{
+    CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
+};
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
 };
@@ -45,11 +48,14 @@ pub struct EngineSnapshot {
     pub resource_mode: ResourceMode,
     pub installed_package_count: usize,
     pub mounted_reader_count: usize,
+    pub indexed_package_count: usize,
+    pub catalog_document_count: u64,
     pub micro_format_version: u16,
     pub budget_report: BudgetReport,
 }
 
-/// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers, and resource budgets.
+/// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers,
+/// hybrid search indexes, and resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
@@ -57,17 +63,36 @@ pub struct ArkEngine {
     power_state: DevicePowerState,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
     readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
+    search: SearchCoordinator,
 }
 
 impl ArkEngine {
     pub fn new(budget: ResourceBudget) -> Self {
+        let search =
+            SearchCoordinator::new_in_memory().expect("in-memory SQLite search catalog init");
         Self {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
+            search,
         }
+    }
+
+    pub fn open_with_data_dir(
+        budget: ResourceBudget,
+        data_root: impl AsRef<Path>,
+    ) -> Result<Self, ArkError> {
+        let search = SearchCoordinator::open_persistent(data_root)?;
+        Ok(Self {
+            active_mode: WorkspaceMode::Library,
+            budget,
+            power_state: DevicePowerState::default(),
+            packages: BTreeMap::new(),
+            readers: BTreeMap::new(),
+            search,
+        })
     }
 
     pub fn active_mode(&self) -> WorkspaceMode {
@@ -183,8 +208,46 @@ impl ArkEngine {
         self.reader_handle(package_id)?.list_entries(offset, limit)
     }
 
+    /// Indexes a mounted package incrementally. When `respect_governor` is `true`, indexing
+    /// pauses automatically if battery/resource policy forbids background CPU activity.
+    pub fn index_package(
+        &mut self,
+        package_id: &PackageId,
+        batch_size: u32,
+        respect_governor: bool,
+    ) -> Result<IndexProgress, ArkError> {
+        let reader = self.reader_handle(package_id)?;
+        let should_pause = respect_governor && !self.background_jobs_allowed();
+        self.search
+            .index_package_incremental(reader.as_ref(), batch_size, || should_pause)
+    }
+
+    /// Attaches a pre-built `.arkidx` directory to a mounted package without re-indexing.
+    pub fn attach_prebuilt_index(
+        &mut self,
+        package_id: &PackageId,
+        arkidx_dir: impl AsRef<Path>,
+    ) -> Result<IndexProgress, ArkError> {
+        let reader = self.reader_handle(package_id)?;
+        self.search
+            .attach_prebuilt_arkidx(reader.as_ref(), arkidx_dir)
+    }
+
+    pub fn search(&self, query: &SearchQuery) -> Result<Vec<FusedSearchResult>, ArkError> {
+        self.search.search(query)
+    }
+
+    pub fn suggest_titles(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<CatalogDocumentRecord>, ArkError> {
+        self.search.catalog().lookup_title_prefix(prefix, limit)
+    }
+
     pub fn remove_package(&mut self, id: &PackageId) -> Result<InstalledPackageRecord, ArkError> {
         self.readers.remove(id);
+        self.search.remove_package_index(id)?;
         self.packages
             .remove(id)
             .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
@@ -241,6 +304,8 @@ impl ArkEngine {
             resource_mode: self.budget.mode,
             installed_package_count: self.packages.len(),
             mounted_reader_count: self.readers.len(),
+            indexed_package_count: self.search.indexed_package_count(),
+            catalog_document_count: self.search.catalog().document_count().unwrap_or(0),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
             budget_report: self.evaluate_budget(0, 0, baseline_ram_bytes),
         }
@@ -250,6 +315,8 @@ impl ArkEngine {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use ark_search::SearchMode;
 
     use super::*;
 
@@ -294,32 +361,67 @@ mod tests {
     }
 
     #[test]
-    fn mounts_markdown_package_and_opens_normalized_document() {
-        let tmp = std::env::temp_dir().join("ark_core_mount_md_test");
+    fn mounts_indexes_searches_and_cleanly_removes_packages() {
+        let tmp = std::env::temp_dir().join("ark_core_m2_search_test");
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).expect("create temp dir");
+        let p1 = tmp.join("nav");
+        let p2 = tmp.join("med");
+        fs::create_dir_all(&p1).expect("create nav dir");
+        fs::create_dir_all(&p2).expect("create med dir");
+
         fs::write(
-            tmp.join("README.md"),
-            "# Offline Navigation\n\nUse [[Compass]] bearings.",
+            p1.join("README.md"),
+            "# Offline Navigation\n\nMagnetic compasses indicate bearing toward magnetic north.",
         )
-        .expect("write README");
+        .expect("write nav");
+        fs::write(
+            p2.join("first_aid.md"),
+            "# Emergency Hydration\n\nClean drinking water prevents severe dehydration.",
+        )
+        .expect("write med");
 
         let mut engine = ArkEngine::new(ResourceBudget::preset(
             ResourceMode::Balanced,
             64 * 1024 * 1024,
         ));
-        let pkg_id = PackageId::parse("field.navigation").expect("valid pkg id");
-        let meta = engine
-            .mount_local_path(pkg_id.clone(), &tmp)
-            .expect("mounts markdown folder");
-        assert_eq!(meta.entry_count, 1);
-        assert_eq!(engine.snapshot().mounted_reader_count, 1);
+        let id1 = PackageId::parse("field.navigation").expect("valid id");
+        let id2 = PackageId::parse("field.medicine").expect("valid id");
 
-        let doc = engine
-            .open_document(&pkg_id, "")
-            .expect("opens default README.md");
-        assert_eq!(doc.title, "Offline Navigation");
-        assert_eq!(doc.links.len(), 1);
+        engine.mount_local_path(id1.clone(), &p1).expect("mount p1");
+        engine.mount_local_path(id2.clone(), &p2).expect("mount p2");
+
+        engine.index_package(&id1, 50, false).expect("index p1");
+        engine.index_package(&id2, 50, false).expect("index p2");
+        assert_eq!(engine.snapshot().indexed_package_count, 2);
+        assert_eq!(engine.snapshot().catalog_document_count, 2);
+
+        let hits = engine
+            .search(&SearchQuery {
+                text: "magnetic north".into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("search works across mounted packages");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].package_id, id1);
+
+        // Removing id1 leaves id2 indexed and searchable
+        engine.remove_package(&id1).expect("remove id1");
+        assert_eq!(engine.snapshot().catalog_document_count, 1);
+
+        let remaining = engine
+            .search(&SearchQuery {
+                text: "dehydration".into(),
+                mode: SearchMode::Lexical,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("search p2");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].package_id, id2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

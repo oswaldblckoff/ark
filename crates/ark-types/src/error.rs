@@ -19,6 +19,8 @@ pub enum ErrorCode {
     BudgetExceeded,
     PackageAlreadyRegistered,
     PackageNotFound,
+    IndexFailure,
+    CatalogFailure,
     GraphInvariantViolation,
 }
 
@@ -77,6 +79,12 @@ pub enum ArkError {
     #[error("package '{0}' was not found")]
     PackageNotFound(String),
 
+    #[error("search index error: {0}")]
+    IndexFailure(String),
+
+    #[error("metadata catalog error: {0}")]
+    CatalogFailure(String),
+
     #[error("graph invariant violation: {0}")]
     GraphInvariant(&'static str),
 }
@@ -97,6 +105,8 @@ impl ArkError {
             Self::BudgetExceeded { .. } => ErrorCode::BudgetExceeded,
             Self::PackageAlreadyRegistered(_) => ErrorCode::PackageAlreadyRegistered,
             Self::PackageNotFound(_) => ErrorCode::PackageNotFound,
+            Self::IndexFailure(_) => ErrorCode::IndexFailure,
+            Self::CatalogFailure(_) => ErrorCode::CatalogFailure,
             Self::GraphInvariant(_) => ErrorCode::GraphInvariantViolation,
         }
     }

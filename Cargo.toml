@@ -29,6 +29,8 @@ ark-core = { path = "crates/ark-core" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "stopwords", "lz4-compression", "stemmer"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 thiserror = "2.0"
 
 [workspace.lints.rust]
