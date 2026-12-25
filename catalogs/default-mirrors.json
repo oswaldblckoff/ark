@@ -1,0 +1,138 @@
+{
+  "feed_id": "ark.official.seed",
+  "feed_name": "ARK Curated Open Knowledge Mirrors",
+  "generation": 1,
+  "updated_at": "2026-12-25T00:00:00Z",
+  "packages": [
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikipedia.en.mini",
+      "name": "Wikipedia (English — Lead Summaries)",
+      "version": "2026-04",
+      "description": "Compact offline encyclopaedia covering every topic with concise intros and infoboxes.",
+      "category": "encyclopedia",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "wikipedia_en_all_mini.zim",
+      "publisher": "OpenZIM / Kiwix Mirror Network",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 1450000000,
+      "installed_bytes": 1450000000,
+      "estimated_index_bytes": 180000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini.zim",
+          "priority": 1,
+          "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini.zim",
+          "priority": 2,
+          "region": "eu"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikipedia.ru.nopic",
+      "name": "Wikipedia (Русский — Полный текст без фото)",
+      "version": "2026-04",
+      "description": "Full Russian Wikipedia articles and formulas optimized for constrained storage.",
+      "category": "encyclopedia",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "wikipedia_ru_all_nopic.zim",
+      "publisher": "OpenZIM / Kiwix Mirror Network",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 9800000000,
+      "installed_bytes": 9800000000,
+      "estimated_index_bytes": 850000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic.zim",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.ifixit.en",
+      "name": "iFixit Hardware & Electronics Repair Guides",
+      "version": "2026-03",
+      "description": "Step-by-step illustrated repair and teardown manuals for devices, tools, and vehicles.",
+      "category": "engineering",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "ifixit_en_all.zim",
+      "publisher": "OpenZIM / iFixit",
+      "license_spdx": "CC-BY-NC-SA-3.0",
+      "download_bytes": 3200000000,
+      "installed_bytes": 3200000000,
+      "estimated_index_bytes": 140000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all.zim",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.mdwiki.en",
+      "name": "WikiProject Medicine Reference",
+      "version": "2026-03",
+      "description": "Offline clinical, anatomical, pharmacological, and emergency first-aid reference.",
+      "category": "medicine",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "mdwiki_en_all.zim",
+      "publisher": "OpenZIM / WikiProject Medicine",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 1950000000,
+      "installed_bytes": 1950000000,
+      "estimated_index_bytes": 120000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/other/mdwiki_en_all.zim",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.all",
+      "name": "DevDocs Programming & Systems Reference",
+      "version": "2026-04",
+      "description": "Offline API manuals for Rust, C, Python, Linux, Posix, SQLite, Web, and Electronics.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_all.zim",
+      "publisher": "OpenZIM / DevDocs",
+      "license_spdx": "MPL-2.0",
+      "download_bytes": 720000000,
+      "installed_bytes": 720000000,
+      "estimated_index_bytes": 95000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_all.zim",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    }
+  ]
+}

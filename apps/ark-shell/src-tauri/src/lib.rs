@@ -4,11 +4,16 @@ use ark_core::{
     ArkEngine, EngineSnapshot, HardwareTelemetry, InstalledPackageRecord, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
-use ark_packages::{ActivatedPackage, InstallationPlan, OptionalModuleId, OverlayPackageManifest};
+use ark_packages::{
+    ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
+};
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
 };
 use ark_types::{PackageId, ResourceBudget, ResourceMode};
+use ark_vault::{
+    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
+};
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
 use tauri::{Manager, State};
@@ -54,12 +59,51 @@ fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTelemetr
 }
 
 #[tauri::command]
-fn get_seed_catalog(state: State<'_, AppState>) -> Result<Vec<OverlayPackageManifest>, String> {
+fn get_seed_catalog(
+    category: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<OverlayPackageManifest>, String> {
     let guard = state
         .engine
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
-    Ok(guard.seed_catalog())
+    guard
+        .catalog_packages(category.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_catalog_feed_json(raw_json: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .import_catalog_feed_json(&raw_json)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_custom_package_mirror(
+    package_id: String,
+    url: String,
+    priority: Option<u16>,
+    region: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let endpoint = MirrorEndpoint {
+        url,
+        priority: priority.unwrap_or(0),
+        region,
+    };
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .add_custom_mirror(&id, &endpoint)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -73,7 +117,7 @@ fn preview_resource_plan(
         .engine
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
-    let catalog = guard.seed_catalog();
+    let catalog = guard.catalog_packages(None).map_err(|e| e.to_string())?;
 
     let mut chosen = Vec::new();
     for raw_id in package_ids {
@@ -117,6 +161,95 @@ fn install_overlay_package(
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
     guard
         .install_overlay_manifest(&manifest)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_vault_note(
+    note_rel_path: String,
+    title: String,
+    markdown_body: String,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .save_vault_note(&note_rel_path, &title, &markdown_body)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clip_web_url(url: String, state: State<'_, AppState>) -> Result<ClippedArticle, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.clip_web_url(&url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_vault_notes(state: State<'_, AppState>) -> Result<Vec<SavedNoteSummary>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.list_vault_notes().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_vault_backlinks(
+    target_ref: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<BacklinkRecord>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .vault_backlinks(&target_ref)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_document_annotation(
+    package_id: String,
+    entry_path: String,
+    kind: AnnotationKind,
+    selected_quote: Option<String>,
+    note_body: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<AnnotationRecord, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .add_annotation(
+            &id,
+            &entry_path,
+            kind,
+            selected_quote.as_deref(),
+            note_body.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_document_annotations(
+    package_id: String,
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<AnnotationRecord>, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .list_annotations(&id, &entry_path)
         .map_err(|e| e.to_string())
 }
 
@@ -371,9 +504,17 @@ pub fn run() {
             get_engine_snapshot,
             get_hardware_telemetry,
             get_seed_catalog,
+            import_catalog_feed_json,
+            add_custom_package_mirror,
             preview_resource_plan,
             set_custom_budget_limits,
             install_overlay_package,
+            save_vault_note,
+            clip_web_url,
+            list_vault_notes,
+            get_vault_backlinks,
+            add_document_annotation,
+            list_document_annotations,
             set_workspace_mode,
             set_resource_mode,
             mount_local_package,

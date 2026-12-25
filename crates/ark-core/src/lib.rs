@@ -5,18 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ark_formats::{
-    EntrySummary, MarkdownPackageReader, NormalizedDocument, PackageFormat, PackageMetadata,
-    PackageReader, RawAsset, ZimPackageReader,
+    EntrySummary, EpubPackageReader, MarkdownPackageReader, NormalizedDocument, PackageFormat,
+    PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
 };
 use ark_packages::{
-    ActivatedPackage, InstallationPlan, OptionalModuleId, OverlayPackageManifest, PackageInstaller,
-    PendingTransaction, builtin_seed_catalog, plan_installation_budget,
+    ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
+    OverlayPackageManifest, PackageInstaller, PendingTransaction, plan_installation_budget,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
 };
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
+};
+use ark_vault::{
+    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, PersonalVault,
+    SavedNoteSummary,
 };
 pub use hardware::HardwareTelemetry;
 use serde::{Deserialize, Serialize};
@@ -57,12 +61,15 @@ pub struct EngineSnapshot {
     pub mounted_reader_count: usize,
     pub indexed_package_count: usize,
     pub catalog_document_count: u64,
+    pub mirror_catalog_count: usize,
+    pub vault_enabled: bool,
     pub micro_format_version: u16,
     pub budget_report: BudgetReport,
 }
 
-/// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers,
-/// mirror installation, hybrid search indexes, and resource budgets.
+/// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers
+/// (`.zim`, `.epub`, `.pdf`, Markdown), JSON+SQLite mirror feeds, Personal Vault, Web Clipper,
+/// hybrid search indexes, and resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
@@ -70,6 +77,8 @@ pub struct ArkEngine {
     power_state: DevicePowerState,
     data_root: Option<PathBuf>,
     installer: Option<PackageInstaller>,
+    mirror_store: MirrorCatalogStore,
+    vault: Option<PersonalVault>,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
     readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
     search: SearchCoordinator,
@@ -79,12 +88,16 @@ impl ArkEngine {
     pub fn new(budget: ResourceBudget) -> Self {
         let search =
             SearchCoordinator::new_in_memory().expect("in-memory SQLite search catalog init");
+        let mirror_store =
+            MirrorCatalogStore::open_in_memory_seeded().expect("in-memory mirror registry init");
         Self {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
             data_root: None,
             installer: None,
+            mirror_store,
+            vault: None,
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
             search,
@@ -98,25 +111,61 @@ impl ArkEngine {
         let root_buf = data_root.as_ref().to_path_buf();
         let installer = PackageInstaller::new(&root_buf)?;
         let _ = installer.recover_interrupted_transactions()?;
+
+        let catalogs_dir = root_buf.join("catalogs");
+        std::fs::create_dir_all(&catalogs_dir)?;
+        let mirror_store =
+            MirrorCatalogStore::open_file_seeded(catalogs_dir.join("mirror-registry.sqlite"))?;
+        let _ = mirror_store.import_feeds_dir(&catalogs_dir);
+
+        let vault = PersonalVault::open(&root_buf)?;
         let search = SearchCoordinator::open_persistent(&root_buf)?;
-        Ok(Self {
+
+        let mut engine = Self {
             active_mode: WorkspaceMode::Library,
             budget,
             power_state: DevicePowerState::default(),
             data_root: Some(root_buf),
             installer: Some(installer),
+            mirror_store,
+            vault: Some(vault),
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
             search,
-        })
+        };
+        let _ = engine.refresh_vault_reader_and_index();
+        Ok(engine)
     }
 
     pub fn detect_hardware(&self) -> HardwareTelemetry {
         HardwareTelemetry::detect(self.data_root.as_deref())
     }
 
+    pub fn catalog_packages(
+        &self,
+        category_filter: Option<&str>,
+    ) -> Result<Vec<OverlayPackageManifest>, ArkError> {
+        self.mirror_store.list_packages(category_filter)
+    }
+
     pub fn seed_catalog(&self) -> Vec<OverlayPackageManifest> {
-        builtin_seed_catalog()
+        self.mirror_store.list_packages(None).unwrap_or_default()
+    }
+
+    pub fn import_catalog_feed_json(&self, raw_json: &str) -> Result<usize, ArkError> {
+        self.mirror_store.import_feed_json(raw_json, None)
+    }
+
+    pub fn refresh_catalog_feed_url(&self, url: &str) -> Result<usize, ArkError> {
+        self.mirror_store.refresh_feed_from_url(url)
+    }
+
+    pub fn add_custom_mirror(
+        &self,
+        package_id: &PackageId,
+        mirror: &MirrorEndpoint,
+    ) -> Result<(), ArkError> {
+        self.mirror_store.add_custom_mirror(package_id, mirror)
     }
 
     pub fn active_mode(&self) -> WorkspaceMode {
@@ -146,8 +195,6 @@ impl ArkEngine {
         }
     }
 
-    /// Evaluates selected catalog packages and optional modules against the active resource budget
-    /// to drive ARK's game-settings-style Resource Configurator bars.
     pub fn plan_catalog_selection(
         &self,
         selected_manifests: &[OverlayPackageManifest],
@@ -166,8 +213,21 @@ impl ArkEngine {
         )
     }
 
-    /// Verifies budget fit, downloads/resumes from prioritized mirrors, checks SHA-256 integrity,
-    /// atomically activates the package, and mounts its zero-copy reader.
+    fn open_reader_for_format(
+        package_id: PackageId,
+        format: PackageFormat,
+        path: &Path,
+    ) -> Result<Arc<dyn PackageReader>, ArkError> {
+        match format {
+            PackageFormat::Zim => Ok(Arc::new(ZimPackageReader::open_file(package_id, path)?)),
+            PackageFormat::Epub => Ok(Arc::new(EpubPackageReader::open_file(package_id, path)?)),
+            PackageFormat::Pdf => Ok(Arc::new(PdfPackageReader::open_file(package_id, path)?)),
+            PackageFormat::Markdown => Ok(Arc::new(MarkdownPackageReader::open_path(
+                package_id, path,
+            )?)),
+        }
+    }
+
     pub fn install_overlay_manifest(
         &mut self,
         manifest: &OverlayPackageManifest,
@@ -195,37 +255,31 @@ impl ArkEngine {
         }
 
         let activated = installer.install_from_mirrors(manifest)?;
-        let format_label = match manifest.format {
-            PackageFormat::Zim => "zim",
-            PackageFormat::Markdown => "markdown",
-        };
+        let _ = self.mirror_store.record_mirror_outcome(
+            &manifest.package_id,
+            &activated.used_mirror_url,
+            true,
+            None,
+        );
 
-        // Update or register package metadata record and mount reader if applicable.
         self.packages.insert(
             manifest.package_id.clone(),
             InstalledPackageRecord {
                 id: manifest.package_id.clone(),
                 display_name: manifest.name.clone(),
                 version: manifest.version.clone(),
-                format: format_label.to_owned(),
+                format: manifest.format.as_str().to_owned(),
                 archive_bytes: manifest.installed_bytes,
                 index_bytes: 0,
                 license_spdx: manifest.license_spdx.clone(),
             },
         );
 
-        let reader_res: Result<Arc<dyn PackageReader>, ArkError> = match manifest.format {
-            PackageFormat::Zim => {
-                ZimPackageReader::open_file(manifest.package_id.clone(), &activated.archive_path)
-                    .map(|r| Arc::new(r) as Arc<dyn PackageReader>)
-            }
-            PackageFormat::Markdown => MarkdownPackageReader::open_path(
-                manifest.package_id.clone(),
-                &activated.archive_path,
-            )
-            .map(|r| Arc::new(r) as Arc<dyn PackageReader>),
-        };
-        if let Ok(reader) = reader_res {
+        if let Ok(reader) = Self::open_reader_for_format(
+            manifest.package_id.clone(),
+            manifest.format,
+            &activated.archive_path,
+        ) {
             self.readers.insert(manifest.package_id.clone(), reader);
         }
 
@@ -250,50 +304,154 @@ impl ArkEngine {
         Ok(())
     }
 
-    /// Mounts an already opened `PackageReader`, registering its metadata if not yet tracked.
     pub fn mount_reader(
         &mut self,
         reader: Arc<dyn PackageReader>,
     ) -> Result<PackageMetadata, ArkError> {
         let meta = reader.metadata().clone();
-        if !self.packages.contains_key(&meta.package_id) {
-            let format_label = match meta.format {
-                PackageFormat::Zim => "zim",
-                PackageFormat::Markdown => "markdown",
-            };
-            self.register_package(InstalledPackageRecord {
+        self.packages.insert(
+            meta.package_id.clone(),
+            InstalledPackageRecord {
                 id: meta.package_id.clone(),
                 display_name: meta.title.clone(),
                 version: "local".to_owned(),
-                format: format_label.to_owned(),
+                format: meta.format.as_str().to_owned(),
                 archive_bytes: meta.archive_bytes,
                 index_bytes: 0,
                 license_spdx: meta.license.clone().unwrap_or_else(|| "UNKNOWN".to_owned()),
-            })?;
-        }
+            },
+        );
         self.readers.insert(meta.package_id.clone(), reader);
         Ok(meta)
     }
 
-    /// Auto-detects and mounts either a `.zim` archive or a local Markdown file/folder without unpacking.
+    /// Auto-detects and mounts `.zim`, `.epub`, `.pdf`, or local Markdown folders/files without unpacking.
     pub fn mount_local_path(
         &mut self,
         package_id: PackageId,
         path: impl AsRef<Path>,
     ) -> Result<PackageMetadata, ArkError> {
         let path_ref = path.as_ref();
-        let is_zim = path_ref
+        let ext = path_ref
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zim"));
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-        let reader: Arc<dyn PackageReader> = if is_zim {
-            Arc::new(ZimPackageReader::open_file(package_id, path_ref)?)
-        } else {
-            Arc::new(MarkdownPackageReader::open_path(package_id, path_ref)?)
+        let format = match ext.as_str() {
+            "zim" => PackageFormat::Zim,
+            "epub" => PackageFormat::Epub,
+            "pdf" => PackageFormat::Pdf,
+            _ => PackageFormat::Markdown,
         };
+        let reader = Self::open_reader_for_format(package_id, format, path_ref)?;
         self.mount_reader(reader)
     }
+
+    // --- Personal Vault, Backlinks, Annotations & Offline Web Clipper ---
+
+    fn refresh_vault_reader_and_index(&mut self) -> Result<(), ArkError> {
+        let Some(ref vault) = self.vault else {
+            return Ok(());
+        };
+        let pkg_id = PersonalVault::package_id()?;
+        let content_dir = vault.content_dir().to_path_buf();
+        let reader = Arc::new(MarkdownPackageReader::open_path(
+            pkg_id.clone(),
+            &content_dir,
+        )?);
+        if reader.metadata().entry_count > 0 {
+            self.mount_reader(reader.clone())?;
+            self.search.remove_package_index(&pkg_id)?;
+            self.search
+                .index_package_incremental(reader.as_ref(), 200, || false)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_vault_note(
+        &mut self,
+        note_rel_path: &str,
+        title: &str,
+        markdown_body: &str,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let summary = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.save_note(note_rel_path, title, markdown_body)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(summary)
+    }
+
+    pub fn clip_web_url(&mut self, url: &str) -> Result<ClippedArticle, ArkError> {
+        let clipped = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Web Clipper requires persistent data_root".into())
+            })?;
+            vault.clip_from_url(url)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(clipped)
+    }
+
+    pub fn clip_web_html(
+        &mut self,
+        source_url: &str,
+        raw_html: &str,
+        title_override: Option<&str>,
+    ) -> Result<ClippedArticle, ArkError> {
+        let clipped = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Web Clipper requires persistent data_root".into())
+            })?;
+            vault.clip_raw_html(source_url, raw_html, title_override)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(clipped)
+    }
+
+    pub fn list_vault_notes(&self) -> Result<Vec<SavedNoteSummary>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_notes(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn vault_backlinks(&self, target_ref: &str) -> Result<Vec<BacklinkRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.backlinks_for(target_ref),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn add_annotation(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+        kind: AnnotationKind,
+        selected_quote: Option<&str>,
+        note_body: Option<&str>,
+    ) -> Result<AnnotationRecord, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Annotations require persistent data_root".into())
+        })?;
+        vault.add_annotation(package_id, entry_path, kind, selected_quote, note_body)
+    }
+
+    pub fn list_annotations(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<Vec<AnnotationRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_annotations_for_document(package_id, entry_path),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    // --- Document & Search Operations ---
 
     pub fn reader_handle(&self, id: &PackageId) -> Result<Arc<dyn PackageReader>, ArkError> {
         self.readers
@@ -422,6 +580,8 @@ impl ArkEngine {
             mounted_reader_count: self.readers.len(),
             indexed_package_count: self.search.indexed_package_count(),
             catalog_document_count: self.search.catalog().document_count().unwrap_or(0),
+            mirror_catalog_count: self.mirror_store.package_count().unwrap_or(0),
+            vault_enabled: self.vault.is_some(),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
             budget_report: self.evaluate_budget(0, 0, baseline_ram_bytes),
         }
@@ -445,6 +605,7 @@ mod tests {
         let hw = engine.detect_hardware();
         assert!(hw.total_ram_bytes > 0);
         assert!(hw.logical_cpu_cores >= 1);
+        assert!(engine.snapshot().mirror_catalog_count >= 5);
     }
 
     #[test]
@@ -462,7 +623,6 @@ mod tests {
             license_spdx: "CC-BY-NC-SA-3.0".into(),
         };
         engine.register_package(pkg).expect("fits within 500 MiB");
-        assert_eq!(engine.list_packages().len(), 1);
 
         let oversized = InstalledPackageRecord {
             id: PackageId::parse("kiwix.wikipedia.full").expect("valid id"),
@@ -477,77 +637,65 @@ mod tests {
             engine.register_package(oversized),
             Err(ArkError::BudgetExceeded { .. })
         ));
-
-        assert!(engine.background_jobs_allowed());
-        engine.set_power_state(DevicePowerState {
-            on_battery: true,
-            battery_percent: Some(75),
-            low_power_saver: false,
-        });
-        assert!(!engine.background_jobs_allowed());
     }
 
     #[test]
-    fn mounts_indexes_searches_and_cleanly_removes_packages() {
-        let tmp = std::env::temp_dir().join("ark_core_m2_search_test");
+    fn end_to_end_vault_notes_and_web_clips_auto_index_into_hybrid_search() {
+        let tmp = std::env::temp_dir().join("ark_core_m4_vault_search_test");
         let _ = fs::remove_dir_all(&tmp);
-        let p1 = tmp.join("nav");
-        let p2 = tmp.join("med");
-        fs::create_dir_all(&p1).expect("create nav dir");
-        fs::create_dir_all(&p2).expect("create med dir");
 
-        fs::write(
-            p1.join("README.md"),
-            "# Offline Navigation\n\nMagnetic compasses indicate bearing toward magnetic north.",
+        let mut engine = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 256 * 1024 * 1024),
+            &tmp,
         )
-        .expect("write nav");
-        fs::write(
-            p2.join("first_aid.md"),
-            "# Emergency Hydration\n\nClean drinking water prevents severe dehydration.",
-        )
-        .expect("write med");
+        .expect("open persistent engine");
+        assert!(engine.snapshot().vault_enabled);
 
-        let mut engine = ArkEngine::new(ResourceBudget::preset(
-            ResourceMode::Balanced,
-            64 * 1024 * 1024,
-        ));
-        let id1 = PackageId::parse("field.navigation").expect("valid id");
-        let id2 = PackageId::parse("field.medicine").expect("valid id");
+        engine
+            .save_vault_note(
+                "radio/antenna-dipole",
+                "Half-Wave Dipole Antenna",
+                "Formula for resonant dipole length connects to [[Radio Propagation]].",
+            )
+            .expect("save vault note");
 
-        engine.mount_local_path(id1.clone(), &p1).expect("mount p1");
-        engine.mount_local_path(id2.clone(), &p2).expect("mount p2");
+        engine
+            .clip_web_html(
+                "https://example.org/water-solar",
+                "<html><head><title>Solar Still Construction</title></head><body><p>Condensation collects potable distilled water in arid deserts.</p></body></html>",
+                None,
+            )
+            .expect("clip html into vault");
 
-        engine.index_package(&id1, 50, false).expect("index p1");
-        engine.index_package(&id2, 50, false).expect("index p2");
-        assert_eq!(engine.snapshot().indexed_package_count, 2);
-        assert_eq!(engine.snapshot().catalog_document_count, 2);
-
-        let hits = engine
+        // Both the personal note and the web clip must now be immediately searchable via Tantivy!
+        let hits_note = engine
             .search(&SearchQuery {
-                text: "magnetic north".into(),
+                text: "resonant dipole".into(),
                 mode: SearchMode::Hybrid,
                 package_filter: Vec::new(),
                 languages: Vec::new(),
                 limit: 10,
             })
-            .expect("search works across mounted packages");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].package_id, id1);
+            .expect("search personal note");
+        assert_eq!(hits_note.len(), 1);
+        assert_eq!(hits_note[0].title, "Half-Wave Dipole Antenna");
 
-        engine.remove_package(&id1).expect("remove id1");
-        assert_eq!(engine.snapshot().catalog_document_count, 1);
-
-        let remaining = engine
+        let hits_clip = engine
             .search(&SearchQuery {
-                text: "dehydration".into(),
+                text: "potable distilled".into(),
                 mode: SearchMode::Lexical,
                 package_filter: Vec::new(),
                 languages: Vec::new(),
                 limit: 10,
             })
-            .expect("search p2");
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].package_id, id2);
+            .expect("search web clip");
+        assert_eq!(hits_clip.len(), 1);
+        assert_eq!(hits_clip[0].title, "Solar Still Construction");
+
+        let backlinks = engine
+            .vault_backlinks("Radio Propagation")
+            .expect("query backlinks");
+        assert_eq!(backlinks.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

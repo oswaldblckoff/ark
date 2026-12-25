@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 pub enum PackageFormat {
     Zim,
     Markdown,
+    Epub,
+    Pdf,
+}
+
+impl PackageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zim => "zim",
+            Self::Markdown => "markdown",
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use ark_formats::{NormalizedDocument, PackageFormat, PackageMetadata};
+use ark_formats::{NormalizedDocument, PackageMetadata};
 use ark_types::{ArkError, DocumentId, PackageId};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -101,10 +101,7 @@ impl GlobalCatalog {
         meta: &PackageMetadata,
         state: IndexBuildState,
     ) -> Result<(), ArkError> {
-        let format_str = match meta.format {
-            PackageFormat::Zim => "zim",
-            PackageFormat::Markdown => "markdown",
-        };
+        let format_str = meta.format.as_str();
         let state_str = match state {
             IndexBuildState::Queued => "queued",
             IndexBuildState::Building => "building",

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+const DEFAULT_SEED_CATALOG_JSON: &str = include_str!("../../../catalogs/default-mirrors.json");
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorEndpoint {
     pub url: String,
@@ -11,7 +13,17 @@ pub struct MirrorEndpoint {
     pub region: Option<String>,
 }
 
-/// Overlay package manifest referencing upstream public mirrors (Kiwix `.zim`, OSM, local media)
+/// External JSON feed envelope (`catalogs/*.json` or remote mirror index URL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogFeed {
+    pub feed_id: String,
+    pub feed_name: String,
+    pub generation: u64,
+    pub updated_at: String,
+    pub packages: Vec<OverlayPackageManifest>,
+}
+
+/// Overlay package manifest referencing upstream public mirrors (Kiwix `.zim`, EPUB, PDF, OSM)
 /// with cryptographic SHA-256 digests and decoupled storage/RAM resource declarations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayPackageManifest {
@@ -99,107 +111,13 @@ impl OverlayPackageManifest {
     }
 }
 
-/// Curated reference catalog entries illustrating size tiers for the Resource Configurator UI.
-/// (Real SHA-256 digests are validated strictly whenever an actual download is executed.)
+/// Parses the external `catalogs/default-mirrors.json` bootstrap feed.
 pub fn builtin_seed_catalog() -> Vec<OverlayPackageManifest> {
-    let entries = [
-        (
-            "kiwix.wikipedia.en.mini",
-            "Wikipedia (English — Lead Summaries)",
-            "2026-04",
-            "Compact offline encyclopaedia covering every topic with concise intros and infoboxes.",
-            "encyclopedia",
-            "en",
-            "wikipedia_en_all_mini.zim",
-            1_450_000_000u64,
-            180_000_000u64,
-            "CC-BY-SA-4.0",
-            "https://download.kiwix.org/zim/wikipedia/",
-        ),
-        (
-            "kiwix.wikipedia.ru.nopic",
-            "Wikipedia (Русский — Полный текст без фото)",
-            "2026-04",
-            "Full Russian Wikipedia articles and formulas optimized for constrained storage.",
-            "encyclopedia",
-            "ru",
-            "wikipedia_ru_all_nopic.zim",
-            9_800_000_000u64,
-            850_000_000u64,
-            "CC-BY-SA-4.0",
-            "https://download.kiwix.org/zim/wikipedia/",
-        ),
-        (
-            "kiwix.ifixit.en",
-            "iFixit Hardware & Electronics Repair Guides",
-            "2026-03",
-            "Step-by-step illustrated repair and teardown manuals for devices, tools, and vehicles.",
-            "engineering",
-            "en",
-            "ifixit_en_all.zim",
-            3_200_000_000u64,
-            140_000_000u64,
-            "CC-BY-NC-SA-3.0",
-            "https://download.kiwix.org/zim/ifixit/",
-        ),
-        (
-            "kiwix.mdwiki.en",
-            "WikiProject Medicine Reference",
-            "2026-03",
-            "Offline clinical, anatomical, pharmacological, and emergency first-aid reference.",
-            "medicine",
-            "en",
-            "mdwiki_en_all.zim",
-            1_950_000_000u64,
-            120_000_000u64,
-            "CC-BY-SA-4.0",
-            "https://download.kiwix.org/zim/other/",
-        ),
-        (
-            "kiwix.devdocs.all",
-            "DevDocs Programming & Systems Reference",
-            "2026-04",
-            "Offline API manuals for Rust, C, Python, Linux, Posix, SQLite, Web, and Electronics.",
-            "computing",
-            "en",
-            "devdocs_en_all.zim",
-            720_000_000u64,
-            95_000_000u64,
-            "MPL-2.0",
-            "https://download.kiwix.org/zim/devdocs/",
-        ),
-    ];
+    serde_json::from_str::<CatalogFeed>(DEFAULT_SEED_CATALOG_JSON)
+        .map(|feed| feed.packages)
+        .unwrap_or_default()
+}
 
-    entries
-        .into_iter()
-        .filter_map(
-            |(id, name, ver, desc, cat, lang, file, size, idx_size, lic, base_url)| {
-                let package_id = PackageId::parse(id).ok()?;
-                Some(OverlayPackageManifest {
-                    schema_version: MANIFEST_SCHEMA_VERSION,
-                    package_id,
-                    name: name.to_owned(),
-                    version: ver.to_owned(),
-                    description: desc.to_owned(),
-                    category: cat.to_owned(),
-                    languages: vec![lang.to_owned()],
-                    format: PackageFormat::Zim,
-                    file_name: file.to_owned(),
-                    publisher: "OpenZIM / Kiwix Mirror Network".to_owned(),
-                    license_spdx: lic.to_owned(),
-                    download_bytes: size,
-                    installed_bytes: size,
-                    estimated_index_bytes: idx_size,
-                    // Zero-copy ZIM reading consumes fixed small RAM regardless of archive disk size!
-                    estimated_ram_bytes: 12 * 1024 * 1024,
-                    sha256_hex: "0".repeat(64),
-                    mirrors: vec![MirrorEndpoint {
-                        url: format!("{base_url}{file}"),
-                        priority: 1,
-                        region: Some("global".to_owned()),
-                    }],
-                })
-            },
-        )
-        .collect()
+pub fn default_seed_feed_json() -> &'static str {
+    DEFAULT_SEED_CATALOG_JSON
 }

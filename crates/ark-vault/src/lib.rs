@@ -1,0 +1,105 @@
+pub mod annotations;
+pub mod clipper;
+pub mod notes;
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use ark_types::{ArkError, PackageId};
+use rusqlite::Connection;
+
+pub use annotations::{AnnotationKind, AnnotationRecord};
+pub use clipper::ClippedArticle;
+pub use notes::{BacklinkRecord, SavedNoteSummary};
+
+pub const USER_VAULT_PACKAGE_ID: &str = "ark:pkg:user.vault";
+
+/// Manages the user's Personal Markdown Vault, bidirectional `[[WikiLink]]` backlinks,
+/// resilient cross-package document annotations/bookmarks, and offline Web Clipper saves.
+pub struct PersonalVault {
+    content_dir: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl fmt::Debug for PersonalVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonalVault")
+            .field("content_dir", &self.content_dir)
+            .finish()
+    }
+}
+
+impl PersonalVault {
+    pub fn open(data_root: impl AsRef<Path>) -> Result<Self, ArkError> {
+        let vault_root = data_root.as_ref().join("vault");
+        let content_dir = vault_root.join("content");
+        fs::create_dir_all(content_dir.join("notes"))?;
+        fs::create_dir_all(content_dir.join("clips"))?;
+
+        let db_path = vault_root.join("vault.sqlite");
+        let conn = Connection::open(db_path)
+            .map_err(|e| ArkError::CatalogFailure(format!("vault sqlite open failed: {e}")))?;
+
+        let vault = Self {
+            content_dir,
+            conn: Mutex::new(conn),
+        };
+        vault.init_schema()?;
+        Ok(vault)
+    }
+
+    pub fn package_id() -> Result<PackageId, ArkError> {
+        PackageId::parse(USER_VAULT_PACKAGE_ID)
+    }
+
+    pub fn content_dir(&self) -> &Path {
+        &self.content_dir
+    }
+
+    fn init_schema(&self) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        guard
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+
+                 CREATE TABLE IF NOT EXISTS vault_notes (
+                     entry_path TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     source_url TEXT,
+                     updated_unix INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS vault_links (
+                     source_entry_path TEXT NOT NULL REFERENCES vault_notes(entry_path) ON DELETE CASCADE,
+                     target_ref TEXT NOT NULL,
+                     target_lower TEXT NOT NULL,
+                     label TEXT NOT NULL,
+                     PRIMARY KEY (source_entry_path, target_ref)
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_vault_links_target ON vault_links(target_lower);
+
+                 CREATE TABLE IF NOT EXISTS annotations (
+                     annotation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     package_id TEXT NOT NULL,
+                     entry_path TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     selected_quote TEXT,
+                     note_body TEXT,
+                     created_unix INTEGER NOT NULL
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_annotations_doc ON annotations(package_id, entry_path);",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("vault schema init failed: {e}")))?;
+        Ok(())
+    }
+}

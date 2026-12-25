@@ -73,7 +73,7 @@
     entry_path: string;
     safe_html: string;
     provenance: {
-      format: "zim" | "markdown";
+      format: "zim" | "markdown" | "epub" | "pdf";
       source_title: string;
       license: string | null;
     };
@@ -114,6 +114,11 @@
   let mountPath = $state<string>("");
   let entryPath = $state<string>("");
   let activeDoc = $state<NormalizedDocument | null>(null);
+
+  let notePath = $state<string>("ideas/first-note");
+  let noteTitle = $state<string>("");
+  let noteBody = $state<string>("");
+  let clipUrl = $state<string>("");
 
   let searchQuery = $state<string>("");
   let searchMode = $state<SearchMode>("hybrid");
@@ -223,6 +228,32 @@
         packageId: pkgId,
         entryPath: targetEntry,
       });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function savePersonalNote() {
+    try {
+      const saved = await invoke<{ entry_path: string }>("save_vault_note", {
+        noteRelPath: notePath.trim(),
+        title: noteTitle.trim(),
+        markdownBody: noteBody,
+      });
+      await refreshAll();
+      await openDocumentFromHit("ark:pkg:user.vault", saved.entry_path);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function clipWebArticle() {
+    try {
+      const clipped = await invoke<{ entry_path: string }>("clip_web_url", {
+        url: clipUrl.trim(),
+      });
+      await refreshAll();
+      await openDocumentFromHit("ark:pkg:user.vault", clipped.entry_path);
     } catch (err) {
       errorMsg = String(err);
     }
@@ -346,7 +377,25 @@
   {/if}
 
   <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.6rem;">
-    <strong style="font-size: 0.92rem;">Local Zero-Copy Mount, Index &amp; Search</strong>
+    <strong style="font-size: 0.92rem;">Personal Vault (Markdown + [[Backlinks]]) &amp; Offline Web Clipper</strong>
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr 1fr auto;">
+      <input bind:value={notePath} placeholder="notes/path" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <input bind:value={noteTitle} placeholder="Note Title" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={savePersonalNote} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Save Note
+      </button>
+    </div>
+    <textarea bind:value={noteBody} rows="2" placeholder="Write Markdown with [[Concept]] links..." style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px; font-family: inherit;"></textarea>
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr auto;">
+      <input bind:value={clipUrl} placeholder="https://... clip article offline into Vault" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={clipWebArticle} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Clip URL
+      </button>
+    </div>
+  </section>
+
+  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.6rem;">
+    <strong style="font-size: 0.92rem;">Local Zero-Copy Mount (.zim / .epub / .pdf / Markdown), Index &amp; Search</strong>
     <div style="display: grid; gap: 0.5rem; grid-template-columns: 1fr 2fr 1fr auto;">
       <input bind:value={mountPkgId} placeholder="package id" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
       <input bind:value={mountPath} placeholder="Path to .zim or Markdown directory" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
