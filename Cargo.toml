@@ -5,6 +5,7 @@ members = [
     "crates/ark-types",
     "crates/ark-micro",
     "crates/ark-vfs",
+    "crates/ark-formats",
     "crates/ark-search",
     "crates/ark-graph",
     "crates/ark-core",
@@ -21,6 +22,7 @@ repository = "https://github.com/oswaldblckoff/ark"
 ark-types = { path = "crates/ark-types" }
 ark-micro = { path = "crates/ark-micro" }
 ark-vfs = { path = "crates/ark-vfs" }
+ark-formats = { path = "crates/ark-formats" }
 ark-search = { path = "crates/ark-search" }
 ark-graph = { path = "crates/ark-graph" }
 ark-core = { path = "crates/ark-core" }

@@ -1,0 +1,17 @@
+[package]
+name = "ark-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ark-types.workspace = true
+ark-vfs.workspace = true
+lzma-rs = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ruzstd = "0.8"
+serde.workspace = true
+
+[lints]
+workspace = true

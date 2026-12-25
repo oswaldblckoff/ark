@@ -27,6 +27,7 @@ ark/
 │   ├── ark-types/          # Stable ark: identifiers, resource models, and errors
 │   ├── ark-micro/          # #![no_std] binary specification for .arkmicro targets
 │   ├── ark-vfs/            # Zero-copy virtual filesystem and offset readers
+│   ├── ark-formats/        # Zero-copy ZIM (v5/v6), Markdown, and HTML sanitizer adapters
 │   ├── ark-search/         # Hybrid search models, coordinator, and RRF ranking
 │   ├── ark-graph/          # Concepts, entities, provenance, and graph traversal
 │   └── ark-core/           # Engine lifecycle, package registry, and resource governor

@@ -1,5 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
+use ark_formats::{
+    EntrySummary, MarkdownPackageReader, NormalizedDocument, PackageFormat, PackageMetadata,
+    PackageReader, RawAsset, ZimPackageReader,
+};
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
 };
@@ -38,17 +44,19 @@ pub struct EngineSnapshot {
     pub active_mode: WorkspaceMode,
     pub resource_mode: ResourceMode,
     pub installed_package_count: usize,
+    pub mounted_reader_count: usize,
     pub micro_format_version: u16,
     pub budget_report: BudgetReport,
 }
 
-/// Core UI-agnostic ARK coordinator managing modes, package inventory, and resource budgets.
+/// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers, and resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
     budget: ResourceBudget,
     power_state: DevicePowerState,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
+    readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
 }
 
 impl ArkEngine {
@@ -58,6 +66,7 @@ impl ArkEngine {
             budget,
             power_state: DevicePowerState::default(),
             packages: BTreeMap::new(),
+            readers: BTreeMap::new(),
         }
     }
 
@@ -95,14 +104,94 @@ impl ArkEngine {
         Ok(())
     }
 
+    /// Mounts an already opened `PackageReader`, registering its metadata if not yet tracked.
+    pub fn mount_reader(
+        &mut self,
+        reader: Arc<dyn PackageReader>,
+    ) -> Result<PackageMetadata, ArkError> {
+        let meta = reader.metadata().clone();
+        if !self.packages.contains_key(&meta.package_id) {
+            let format_label = match meta.format {
+                PackageFormat::Zim => "zim",
+                PackageFormat::Markdown => "markdown",
+            };
+            self.register_package(InstalledPackageRecord {
+                id: meta.package_id.clone(),
+                display_name: meta.title.clone(),
+                version: "local".to_owned(),
+                format: format_label.to_owned(),
+                archive_bytes: meta.archive_bytes,
+                index_bytes: 0,
+                license_spdx: meta.license.clone().unwrap_or_else(|| "UNKNOWN".to_owned()),
+            })?;
+        }
+        self.readers.insert(meta.package_id.clone(), reader);
+        Ok(meta)
+    }
+
+    /// Auto-detects and mounts either a `.zim` archive or a local Markdown file/folder without unpacking.
+    pub fn mount_local_path(
+        &mut self,
+        package_id: PackageId,
+        path: impl AsRef<Path>,
+    ) -> Result<PackageMetadata, ArkError> {
+        let path_ref = path.as_ref();
+        let is_zim = path_ref
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zim"));
+
+        let reader: Arc<dyn PackageReader> = if is_zim {
+            Arc::new(ZimPackageReader::open_file(package_id, path_ref)?)
+        } else {
+            Arc::new(MarkdownPackageReader::open_path(package_id, path_ref)?)
+        };
+        self.mount_reader(reader)
+    }
+
+    /// Returns a cloned `Arc` handle to a mounted reader so concurrent asset/document reads
+    /// can execute outside engine locks.
+    pub fn reader_handle(&self, id: &PackageId) -> Result<Arc<dyn PackageReader>, ArkError> {
+        self.readers
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
+    }
+
+    pub fn open_document(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<NormalizedDocument, ArkError> {
+        self.reader_handle(package_id)?.read_document(entry_path)
+    }
+
+    pub fn read_package_asset(
+        &self,
+        package_id: &PackageId,
+        asset_path: &str,
+    ) -> Result<RawAsset, ArkError> {
+        self.reader_handle(package_id)?.read_raw_asset(asset_path)
+    }
+
+    pub fn list_package_entries(
+        &self,
+        package_id: &PackageId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<EntrySummary>, ArkError> {
+        self.reader_handle(package_id)?.list_entries(offset, limit)
+    }
+
     pub fn remove_package(&mut self, id: &PackageId) -> Result<InstalledPackageRecord, ArkError> {
+        self.readers.remove(id);
         self.packages
             .remove(id)
             .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
     }
 
-    pub fn list_packages(&self) -> Vec<&InstalledPackageRecord> {
-        self.packages.values().collect()
+    pub fn list_packages(&self) -> Vec<InstalledPackageRecord> {
+        self.packages.values().cloned().collect()
     }
 
     pub fn total_installed_bytes(&self) -> u64 {
@@ -145,13 +234,13 @@ impl ArkEngine {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        // Baseline idle core footprint estimate before heavy optional modules are loaded.
         let baseline_ram_bytes = 32 * 1024 * 1024;
         EngineSnapshot {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             active_mode: self.active_mode,
             resource_mode: self.budget.mode,
             installed_package_count: self.packages.len(),
+            mounted_reader_count: self.readers.len(),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
             budget_report: self.evaluate_budget(0, 0, baseline_ram_bytes),
         }
@@ -160,6 +249,8 @@ impl ArkEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -200,5 +291,36 @@ mod tests {
             low_power_saver: false,
         });
         assert!(!engine.background_jobs_allowed());
+    }
+
+    #[test]
+    fn mounts_markdown_package_and_opens_normalized_document() {
+        let tmp = std::env::temp_dir().join("ark_core_mount_md_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        fs::write(
+            tmp.join("README.md"),
+            "# Offline Navigation\n\nUse [[Compass]] bearings.",
+        )
+        .expect("write README");
+
+        let mut engine = ArkEngine::new(ResourceBudget::preset(
+            ResourceMode::Balanced,
+            64 * 1024 * 1024,
+        ));
+        let pkg_id = PackageId::parse("field.navigation").expect("valid pkg id");
+        let meta = engine
+            .mount_local_path(pkg_id.clone(), &tmp)
+            .expect("mounts markdown folder");
+        assert_eq!(meta.entry_count, 1);
+        assert_eq!(engine.snapshot().mounted_reader_count, 1);
+
+        let doc = engine
+            .open_document(&pkg_id, "")
+            .expect("opens default README.md");
+        assert_eq!(doc.title, "Offline Navigation");
+        assert_eq!(doc.links.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
