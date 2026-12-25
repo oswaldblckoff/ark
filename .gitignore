@@ -1,0 +1,64 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Note: keep application lockfiles when shipping reproducible binaries if desired;
+# library-level lockfiles remain ignored during early workspace evolution.
+
+# Node / Frontend / Vite / Svelte
+node_modules/
+dist/
+build/
+.vite/
+.svelte-kit/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Tauri
+**/src-tauri/gen/schemas/
+**/src-tauri/WixTools/
+**/src-tauri/target/
+
+# Local ARK Data, Archives & Indexes (never commit datasets)
+/ark-data/
+*.zim
+*.pmtiles
+*.arkpack
+*.arkidx
+*.arkmicro
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Local Planning, Roadmaps & Scratch Notes (strictly excluded from Git)
+.plans/
+.planning/
+scratch/
+*.plan.md
+*roadmap*.md
+*ROADMAP*.md
+*Master_Concept*.md
+*Implementation_Plan*.md
+notes.local.*
+TODO.local.*
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini

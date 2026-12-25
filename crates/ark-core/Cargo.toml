@@ -1,0 +1,24 @@
+[package]
+name = "ark-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ark-formats.workspace = true
+ark-graph.workspace = true
+ark-learn.workspace = true
+ark-maps.workspace = true
+ark-micro.workspace = true
+ark-packages.workspace = true
+ark-search.workspace = true
+ark-toolbox.workspace = true
+ark-types.workspace = true
+ark-vault.workspace = true
+ark-vfs.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+
+[lints]
+workspace = true

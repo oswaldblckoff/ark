@@ -1,0 +1,33 @@
+[package]
+name = "ark-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ARK cross-platform UI host shell"
+
+[lib]
+name = "ark_shell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ark-core.workspace = true
+ark-formats.workspace = true
+ark-graph.workspace = true
+ark-learn.workspace = true
+ark-maps.workspace = true
+ark-packages.workspace = true
+ark-search.workspace = true
+ark-toolbox.workspace = true
+ark-types.workspace = true
+ark-vault.workspace = true
+ark-vfs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "ark-maps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ark-formats.workspace = true
+ark-types.workspace = true
+ark-vfs.workspace = true
+flate2.workspace = true
+rusqlite.workspace = true
+ruzstd = "0.8"
+serde.workspace = true
+
+[lints]
+workspace = true
