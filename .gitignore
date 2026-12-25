@@ -53,10 +53,6 @@ TODO.local.*
 *.pem
 *.key
 
-# Local Asset Preview Galleries (generated into target/asset-gallery/ by default)
-assets/*overview*
-assets/.preview/
-
 # IDE & OS
 .vscode/
 .idea/
