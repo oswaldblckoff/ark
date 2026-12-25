@@ -38,6 +38,8 @@
     catalog_document_count: number;
     graph_node_count: number;
     graph_edge_count: number;
+    flashcard_total_count: number;
+    flashcard_due_count: number;
     micro_format_version: number;
     budget_report: BudgetReport;
   }
@@ -135,6 +137,14 @@
   let nearLon = $state<number>(49.8671);
   let nearbyPins = $state<{ pin: { package_id: string; entry_path: string; title: string; lat: number; lon: number }; distance_km: number }[]>([]);
 
+  let cardPrompt = $state<string>("");
+  let cardAnswer = $state<string>("");
+  let dueCards = $state<{ card_id: number; deck_name: string; front_prompt: string; back_answer: string }[]>([]);
+  let calcExpr = $state<string>("142.65 / 146.52");
+  let calcOut = $state<string>("");
+  let cyberInput = $state<string>("ARK Offline Civilization Vault");
+  let cyberOut = $state<string>("");
+
   function fmtBytes(bytes: number): string {
     if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
     if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
@@ -146,6 +156,7 @@
       snapshot = await invoke<EngineSnapshot>("get_engine_snapshot");
       hardware = await invoke<HardwareTelemetry>("get_hardware_telemetry");
       catalog = await invoke<OverlayPackageManifest[]>("get_seed_catalog");
+      dueCards = await invoke("get_due_flashcards", { limit: 10 });
       await recomputePlan();
       errorMsg = null;
     } catch (err) {
@@ -315,6 +326,56 @@
     }
   }
 
+  async function addFlashcard() {
+    try {
+      await invoke("create_flashcard", {
+        deckName: "General",
+        frontPrompt: cardPrompt,
+        backAnswer: cardAnswer,
+        sourcePackageId: activeDoc?.package_id ?? null,
+        sourceEntryPath: activeDoc?.entry_path ?? null,
+        sourceQuote: null,
+      });
+      cardPrompt = "";
+      cardAnswer = "";
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function rateCard(cardId: number, rating: "again" | "hard" | "good" | "easy") {
+    try {
+      await invoke("review_flashcard", { cardId, rating });
+      await refreshAll();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function runCalc() {
+    try {
+      const res = await invoke<{ formatted: string; hex_int: string | null }>("eval_scientific_calc", {
+        expression: calcExpr,
+      });
+      calcOut = res.hex_int ? `${res.formatted} (${res.hex_int})` : res.formatted;
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function runSha256Tool() {
+    try {
+      const res = await invoke<{ result_text: string }>("execute_cyber_tool", {
+        operation: { op: "sha256" },
+        input: cyberInput,
+      });
+      cyberOut = res.result_text;
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   function handleReaderClick(event: MouseEvent) {
     const target = (event.target as HTMLElement | null)?.closest("a[data-ark-entry]");
     if (target) {
@@ -358,6 +419,7 @@
         Mounted: {snapshot.mounted_reader_count} · Maps: {snapshot.mounted_map_count} ·
         Indexed: {snapshot.indexed_package_count} ({snapshot.catalog_document_count} docs) ·
         Graph: {snapshot.graph_node_count} nodes / {snapshot.graph_edge_count} edges ·
+        FSRS Cards: {snapshot.flashcard_due_count} due / {snapshot.flashcard_total_count} ·
         VFS: <code>{protocolProbe}</code>
       </div>
     </section>
@@ -433,6 +495,48 @@
       {/if}
     </section>
   {/if}
+
+  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.65rem;">
+    <strong style="font-size: 0.92rem;">ARK Learn (FSRS Flashcards) &amp; Offline Toolbox</strong>
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr 1fr auto;">
+      <input bind:value={cardPrompt} placeholder="Flashcard Question / Term" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <input bind:value={cardAnswer} placeholder="Answer / Formula" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={addFlashcard} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Add Card
+      </button>
+    </div>
+
+    {#if dueCards.length > 0}
+      <div style="border: 1px solid #202530; border-radius: 6px; padding: 0.65rem; display: grid; gap: 0.4rem; font-size: 0.86rem;">
+        <div><strong>Due Now:</strong> {dueCards[0].front_prompt} → <span style="opacity: 0.8;">{dueCards[0].back_answer}</span></div>
+        <div style="display: flex; gap: 0.4rem;">
+          {#each ["again", "hard", "good", "easy"] as const as r}
+            <button type="button" onclick={() => rateCard(dueCards[0].card_id, r)} style="padding: 0.2rem 0.6rem; border-radius: 4px; border: 1px solid #303642; background: transparent; color: inherit; cursor: pointer;">
+              {r}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr auto auto;">
+      <input bind:value={calcExpr} onkeydown={(e) => e.key === "Enter" && runCalc()} placeholder="Scientific calc (e.g. 142.65/146.52 + sqrt(16))" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={runCalc} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Eval
+      </button>
+      <code style="align-self: center; font-size: 0.88rem;">{calcOut}</code>
+    </div>
+
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr auto;">
+      <input bind:value={cyberInput} placeholder="CyberChef input..." style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={runSha256Tool} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        SHA-256
+      </button>
+    </div>
+    {#if cyberOut}
+      <code style="font-size: 0.78rem; word-break: break-all; opacity: 0.85;">{cyberOut}</code>
+    {/if}
+  </section>
 
   <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.65rem;">
     <strong style="font-size: 0.92rem;">Atlas Mode: Hybrid Knowledge Graph &amp; Spatial Geo-Index (.pmtiles)</strong>

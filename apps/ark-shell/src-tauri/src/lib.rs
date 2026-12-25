@@ -5,12 +5,19 @@ use ark_core::{
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphSubgraph, PathStep};
+use ark_learn::{
+    CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest, QuizGradeReport,
+    ReviewRating,
+};
 use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
+};
+use ark_toolbox::{
+    CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
 };
 use ark_types::{PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
@@ -279,6 +286,175 @@ fn query_map_nearby(
     guard
         .query_map_near(lat, lon, radius_km.unwrap_or(50.0), limit.unwrap_or(25))
         .map_err(|e| e.to_string())
+}
+
+// --- ARK Learn & ARK Toolbox Commands ---
+
+#[tauri::command]
+fn create_flashcard(
+    deck_name: String,
+    front_prompt: String,
+    back_answer: String,
+    source_package_id: Option<String>,
+    source_entry_path: Option<String>,
+    source_quote: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<FlashcardRecord, String> {
+    let pkg_opt = match source_package_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(PackageId::parse(raw).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .create_flashcard(
+            &deck_name,
+            &front_prompt,
+            &back_answer,
+            pkg_opt.as_ref(),
+            source_entry_path.as_deref(),
+            source_quote.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_due_flashcards(
+    deck_filter: Option<String>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FlashcardRecord>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .due_flashcards(deck_filter.as_deref(), limit.unwrap_or(20))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn review_flashcard(
+    card_id: i64,
+    rating: ReviewRating,
+    state: State<'_, AppState>,
+) -> Result<FlashcardRecord, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .review_flashcard(card_id, rating)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_learn_stats(state: State<'_, AppState>) -> Result<DeckStats, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.learn_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_offline_course(
+    raw_json: String,
+    state: State<'_, AppState>,
+) -> Result<OfflineCourseManifest, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .import_course_json(&raw_json)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn submit_course_quiz(
+    course_id: String,
+    lesson_id: String,
+    selected_indices: Vec<usize>,
+    state: State<'_, AppState>,
+) -> Result<QuizGradeReport, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .submit_lesson_quiz(&course_id, &lesson_id, &selected_indices)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_course_progress(state: State<'_, AppState>) -> Result<Vec<CourseProgressSummary>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.list_course_progress().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn eval_scientific_calc(
+    expression: String,
+    state: State<'_, AppState>,
+) -> Result<CalcEvaluation, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .eval_calculator(&expression)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn convert_units_tool(
+    value: f64,
+    from_unit: String,
+    to_unit: String,
+    state: State<'_, AppState>,
+) -> Result<UnitConversionResult, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .convert_units(value, &from_unit, &to_unit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn execute_cyber_tool(
+    operation: CyberOperation,
+    input: String,
+    state: State<'_, AppState>,
+) -> Result<CyberOutput, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .run_cyber_tool(&operation, &input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn lookup_quick_reference(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<ReferenceEntry>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.lookup_quick_reference(&query))
 }
 
 // --- Vault & Document Commands ---
@@ -718,6 +894,17 @@ pub fn run() {
             review_candidate_edge,
             pin_document_coordinates,
             query_map_nearby,
+            create_flashcard,
+            get_due_flashcards,
+            review_flashcard,
+            get_learn_stats,
+            import_offline_course,
+            submit_course_quiz,
+            list_course_progress,
+            eval_scientific_calc,
+            convert_units_tool,
+            execute_cyber_tool,
+            lookup_quick_reference,
             save_vault_note,
             clip_web_url,
             list_vault_notes,
