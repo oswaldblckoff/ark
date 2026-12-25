@@ -34,6 +34,8 @@ ark/
 │   ├── ark-graph/          # Persistent hybrid knowledge graph and auto-discovery
 │   ├── ark-maps/           # Zero-copy PMTiles v3 offline vector maps and spatial geo-index
 │   ├── ark-vault/          # Personal Markdown vault, backlinks, annotations, and Web Clipper
+│   ├── ark-learn/          # FSRS spaced-repetition flashcards and offline courses/quizzes
+│   ├── ark-toolbox/        # Offline scientific calculator, unit converter, and CyberChef tools
 │   └── ark-core/           # Engine lifecycle, package registry, and resource governor
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md

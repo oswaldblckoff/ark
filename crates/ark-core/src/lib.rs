@@ -9,6 +9,10 @@ use ark_formats::{
     PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
 };
 use ark_graph::{GraphSubgraph, PathStep, PersistentKnowledgeGraph};
+use ark_learn::{
+    CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore, OfflineCourseManifest,
+    QuizGradeReport, ReviewRating,
+};
 use ark_maps::{GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
@@ -16,6 +20,10 @@ use ark_packages::{
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
+};
+use ark_toolbox::{
+    CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
+    convert_physical_unit, evaluate_scientific, execute_cyber_operation, search_quick_reference,
 };
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
@@ -66,6 +74,8 @@ pub struct EngineSnapshot {
     pub catalog_document_count: u64,
     pub graph_node_count: u64,
     pub graph_edge_count: u64,
+    pub flashcard_total_count: u64,
+    pub flashcard_due_count: u64,
     pub mirror_catalog_count: usize,
     pub vault_enabled: bool,
     pub micro_format_version: u16,
@@ -90,6 +100,7 @@ pub struct ArkEngine {
     search: SearchCoordinator,
     graph: PersistentKnowledgeGraph,
     geo: GeoKnowledgeStore,
+    learn: LearnStore,
 }
 
 impl ArkEngine {
@@ -101,6 +112,7 @@ impl ArkEngine {
         let graph =
             PersistentKnowledgeGraph::open_in_memory().expect("in-memory knowledge graph init");
         let geo = GeoKnowledgeStore::open_in_memory().expect("in-memory geo store init");
+        let learn = LearnStore::open_in_memory().expect("in-memory learn store init");
 
         Self {
             active_mode: WorkspaceMode::Library,
@@ -116,6 +128,7 @@ impl ArkEngine {
             search,
             graph,
             geo,
+            learn,
         }
     }
 
@@ -140,6 +153,7 @@ impl ArkEngine {
         let geo = GeoKnowledgeStore::open_file(indexes_dir.join("geo-pins.sqlite"))?;
 
         let vault = PersonalVault::open(&root_buf)?;
+        let learn = LearnStore::open_file(root_buf.join("vault").join("learn.sqlite"))?;
         let search = SearchCoordinator::open_persistent(&root_buf)?;
 
         let mut engine = Self {
@@ -156,6 +170,7 @@ impl ArkEngine {
             search,
             graph,
             geo,
+            learn,
         };
         let _ = engine.refresh_vault_reader_and_index();
         Ok(engine)
@@ -520,6 +535,90 @@ impl ArkEngine {
             .query_bounding_box(min_lat, min_lon, max_lat, max_lon, limit)
     }
 
+    // --- ARK Learn (FSRS Spaced Repetition & Offline Courses) & ARK Toolbox ---
+
+    pub fn create_flashcard(
+        &self,
+        deck_name: &str,
+        front_prompt: &str,
+        back_answer: &str,
+        source_package_id: Option<&PackageId>,
+        source_entry_path: Option<&str>,
+        source_quote: Option<&str>,
+    ) -> Result<FlashcardRecord, ArkError> {
+        self.learn.create_flashcard(
+            deck_name,
+            front_prompt,
+            back_answer,
+            source_package_id,
+            source_entry_path,
+            source_quote,
+        )
+    }
+
+    pub fn due_flashcards(
+        &self,
+        deck_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FlashcardRecord>, ArkError> {
+        self.learn.list_due_cards(None, deck_filter, limit)
+    }
+
+    pub fn review_flashcard(
+        &self,
+        card_id: i64,
+        rating: ReviewRating,
+    ) -> Result<FlashcardRecord, ArkError> {
+        self.learn.review_flashcard(card_id, rating, None)
+    }
+
+    pub fn learn_stats(&self) -> Result<DeckStats, ArkError> {
+        self.learn.stats(None)
+    }
+
+    pub fn import_course_json(&self, raw_json: &str) -> Result<OfflineCourseManifest, ArkError> {
+        self.learn.import_course_json(raw_json)
+    }
+
+    pub fn submit_lesson_quiz(
+        &self,
+        course_id: &str,
+        lesson_id: &str,
+        selected_indices: &[usize],
+    ) -> Result<QuizGradeReport, ArkError> {
+        self.learn
+            .submit_lesson_quiz(course_id, lesson_id, selected_indices)
+    }
+
+    pub fn list_course_progress(&self) -> Result<Vec<CourseProgressSummary>, ArkError> {
+        self.learn.list_course_progress()
+    }
+
+    pub fn eval_calculator(&self, expression: &str) -> Result<CalcEvaluation, ArkError> {
+        evaluate_scientific(expression)
+    }
+
+    pub fn convert_units(
+        &self,
+        value: f64,
+        from_unit: &str,
+        to_unit: &str,
+    ) -> Result<UnitConversionResult, ArkError> {
+        convert_physical_unit(value, from_unit, to_unit)
+    }
+
+    pub fn run_cyber_tool(
+        &self,
+        op: &CyberOperation,
+        input: &str,
+    ) -> Result<CyberOutput, ArkError> {
+        execute_cyber_operation(op, input)
+    }
+
+    pub fn lookup_quick_reference(&self, query: &str) -> Vec<ReferenceEntry> {
+        search_quick_reference(query)
+    }
+
     // --- Personal Vault, Backlinks, Annotations & Offline Web Clipper ---
 
     fn refresh_vault_reader_and_index(&mut self) -> Result<(), ArkError> {
@@ -757,6 +856,11 @@ impl ArkEngine {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         let baseline_ram_bytes = 32 * 1024 * 1024;
+        let deck_stats = self.learn.stats(None).unwrap_or(DeckStats {
+            total_cards: 0,
+            due_cards: 0,
+            mastered_cards: 0,
+        });
         EngineSnapshot {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             active_mode: self.active_mode,
@@ -768,6 +872,8 @@ impl ArkEngine {
             catalog_document_count: self.search.catalog().document_count().unwrap_or(0),
             graph_node_count: self.graph.node_count().unwrap_or(0),
             graph_edge_count: self.graph.edge_count().unwrap_or(0),
+            flashcard_total_count: deck_stats.total_cards,
+            flashcard_due_count: deck_stats.due_cards,
             mirror_catalog_count: self.mirror_store.package_count().unwrap_or(0),
             vault_enabled: self.vault.is_some(),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
