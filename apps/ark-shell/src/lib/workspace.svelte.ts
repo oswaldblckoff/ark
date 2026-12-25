@@ -1,0 +1,485 @@
+import { themeStore } from "./theme.svelte";
+import type { TileLeaf, TileNode, TileSplit, TileTab, ViewKind, WorkspaceDesktop } from "./types";
+
+const SESSION_KEY = "ark.workspace.session.v1";
+
+let nextUid = 1;
+export function uid(prefix = "id"): string {
+  nextUid += 1;
+  return `${prefix}_${Date.now().toString(36)}_${nextUid.toString(36)}`;
+}
+
+export const VIEW_META: Record<ViewKind, { title: string; icon: string }> = {
+  bridge: { title: "ARK Bridge", icon: "nav-library" },
+  library: { title: "Library", icon: "nav-library" },
+  reader: { title: "Reader", icon: "src-book" },
+  atlas: { title: "Atlas & Maps", icon: "nav-atlas" },
+  vault: { title: "Vault & Clipper", icon: "nav-vault" },
+  learn: { title: "ARK Learn", icon: "nav-learn" },
+  toolbox: { title: "Toolbox", icon: "nav-toolbox" },
+  packages: { title: "Packages & Mirrors", icon: "nav-packages" },
+  porter: { title: "ARK Porter", icon: "nav-porter" },
+  console: { title: "ARK Console", icon: "tool-cyber" },
+  settings: { title: "Appearance & System", icon: "nav-settings" },
+};
+
+export function createTab(
+  kind: ViewKind,
+  opts: {
+    title?: string;
+    icon?: string;
+    packageId?: string;
+    entryPath?: string;
+    notePath?: string;
+    initialQuery?: string;
+  } = {},
+): TileTab {
+  const meta = VIEW_META[kind];
+  const history =
+    kind === "reader" && opts.packageId && opts.entryPath !== undefined
+      ? [{ packageId: opts.packageId, entryPath: opts.entryPath, title: opts.title }]
+      : [];
+  return {
+    id: uid("tab"),
+    kind,
+    title: opts.title ?? meta.title,
+    icon: opts.icon ?? meta.icon,
+    packageId: opts.packageId,
+    entryPath: opts.entryPath,
+    notePath: opts.notePath,
+    initialQuery: opts.initialQuery,
+    history,
+    historyIndex: history.length - 1,
+  };
+}
+
+function createFreshDesktop(index: number, kind: ViewKind = "bridge"): WorkspaceDesktop {
+  const tab = createTab(kind);
+  const leafId = uid("leaf");
+  return {
+    index,
+    label: String(index + 1),
+    root: {
+      type: "leaf",
+      id: leafId,
+      tabs: [tab],
+      activeTabId: tab.id,
+    },
+    activeLeafId: leafId,
+    zoomedLeafId: null,
+  };
+}
+
+export function collectLeaves(node: TileNode, acc: TileLeaf[] = []): TileLeaf[] {
+  if (node.type === "leaf") {
+    acc.push(node);
+  } else {
+    collectLeaves(node.first, acc);
+    collectLeaves(node.second, acc);
+  }
+  return acc;
+}
+
+function findLeaf(node: TileNode, leafId: string): TileLeaf | null {
+  if (node.type === "leaf") return node.id === leafId ? node : null;
+  return findLeaf(node.first, leafId) ?? findLeaf(node.second, leafId);
+}
+
+function replaceLeafWithSplit(
+  node: TileNode,
+  targetLeafId: string,
+  newSplit: TileSplit,
+): TileNode {
+  if (node.type === "leaf") {
+    return node.id === targetLeafId ? newSplit : node;
+  }
+  return {
+    ...node,
+    first: replaceLeafWithSplit(node.first, targetLeafId, newSplit),
+    second: replaceLeafWithSplit(node.second, targetLeafId, newSplit),
+  };
+}
+
+function removeLeafFromTree(node: TileNode, targetLeafId: string): TileNode | null {
+  if (node.type === "leaf") {
+    return node.id === targetLeafId ? null : node;
+  }
+  const nextFirst = removeLeafFromTree(node.first, targetLeafId);
+  const nextSecond = removeLeafFromTree(node.second, targetLeafId);
+  if (!nextFirst && !nextSecond) return null;
+  if (!nextFirst) return nextSecond;
+  if (!nextSecond) return nextFirst;
+  return { ...node, first: nextFirst, second: nextSecond };
+}
+
+function updateSplitRatioInTree(node: TileNode, splitId: string, ratio: number): TileNode {
+  if (node.type === "leaf") return node;
+  if (node.id === splitId) {
+    return { ...node, ratio: Math.min(0.85, Math.max(0.15, ratio)) };
+  }
+  return {
+    ...node,
+    first: updateSplitRatioInTree(node.first, splitId, ratio),
+    second: updateSplitRatioInTree(node.second, splitId, ratio),
+  };
+}
+
+export interface SavedSessionSummary {
+  tileCount: number;
+  tabTitles: string[];
+  desktops: WorkspaceDesktop[];
+  activeWorkspaceIndex: number;
+}
+
+function readStoredSession(): SavedSessionSummary | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      desktops?: WorkspaceDesktop[];
+      activeWorkspaceIndex?: number;
+    };
+    if (!Array.isArray(parsed.desktops) || parsed.desktops.length !== 4) return null;
+    const allTabs = parsed.desktops.flatMap((d) =>
+      collectLeaves(d.root).flatMap((l) => l.tabs),
+    );
+    const nonBridge = allTabs.filter((t) => t.kind !== "bridge");
+    if (nonBridge.length === 0) return null;
+    return {
+      tileCount: parsed.desktops.reduce((s, d) => s + collectLeaves(d.root).length, 0),
+      tabTitles: nonBridge.slice(0, 4).map((t) => t.title),
+      desktops: parsed.desktops,
+      activeWorkspaceIndex: parsed.activeWorkspaceIndex ?? 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+class WorkspaceController {
+  desktops = $state<WorkspaceDesktop[]>([
+    createFreshDesktop(0, "bridge"),
+    createFreshDesktop(1, "bridge"),
+    createFreshDesktop(2, "bridge"),
+    createFreshDesktop(3, "bridge"),
+  ]);
+  activeWorkspaceIndex = $state<number>(0);
+  zenMode = $state<boolean>(false);
+  pendingSession = $state<SavedSessionSummary | null>(null);
+  draggedTab = $state<{ fromLeafId: string; tabId: string } | null>(null);
+
+  constructor() {
+    const stored = readStoredSession();
+    if (stored) {
+      if (themeStore.config.autoRestoreSession) {
+        this.desktops = stored.desktops;
+        this.activeWorkspaceIndex = stored.activeWorkspaceIndex;
+      } else {
+        this.pendingSession = stored;
+      }
+    }
+  }
+
+  get currentDesktop(): WorkspaceDesktop {
+    return this.desktops[this.activeWorkspaceIndex] ?? this.desktops[0];
+  }
+
+  get activeLeaf(): TileLeaf {
+    const d = this.currentDesktop;
+    return findLeaf(d.root, d.activeLeafId) ?? collectLeaves(d.root)[0];
+  }
+
+  get activeTab(): TileTab {
+    const leaf = this.activeLeaf;
+    return leaf.tabs.find((t) => t.id === leaf.activeTabId) ?? leaf.tabs[0];
+  }
+
+  get hasMultipleWorkspacesInUse(): boolean {
+    return this.desktops.some(
+      (d, idx) =>
+        idx > 0 &&
+        collectLeaves(d.root).some((l) => l.tabs.some((t) => t.kind !== "bridge")),
+    );
+  }
+
+  saveSession() {
+    try {
+      localStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({
+          desktops: this.desktops,
+          activeWorkspaceIndex: this.activeWorkspaceIndex,
+        }),
+      );
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  restorePendingSession() {
+    if (!this.pendingSession) return;
+    this.desktops = this.pendingSession.desktops;
+    this.activeWorkspaceIndex = this.pendingSession.activeWorkspaceIndex;
+    this.pendingSession = null;
+    this.saveSession();
+  }
+
+  dismissPendingSession() {
+    this.pendingSession = null;
+  }
+
+  switchWorkspace(index: number) {
+    if (index >= 0 && index < this.desktops.length) {
+      this.activeWorkspaceIndex = index;
+      this.saveSession();
+    }
+  }
+
+  focusLeaf(leafId: string) {
+    this.currentDesktop.activeLeafId = leafId;
+  }
+
+  openView(
+    kind: ViewKind,
+    opts: {
+      title?: string;
+      icon?: string;
+      packageId?: string;
+      entryPath?: string;
+      notePath?: string;
+      initialQuery?: string;
+      inNewTab?: boolean;
+      inSplit?: "row" | "col";
+    } = {},
+  ) {
+    if (opts.inSplit) {
+      const tab = createTab(kind, opts);
+      this.splitLeaf(this.activeLeaf.id, opts.inSplit, tab);
+      return;
+    }
+
+    const leaf = this.activeLeaf;
+    if (!opts.inNewTab) {
+      const existing = leaf.tabs.find(
+        (t) =>
+          t.kind === kind &&
+          (kind !== "reader" ||
+            (t.packageId === opts.packageId && t.entryPath === opts.entryPath)),
+      );
+      if (existing) {
+        if (opts.notePath !== undefined) existing.notePath = opts.notePath;
+        if (opts.initialQuery !== undefined) existing.initialQuery = opts.initialQuery;
+        leaf.activeTabId = existing.id;
+        this.saveSession();
+        return;
+      }
+
+      const cur = this.activeTab;
+      if (cur && cur.kind === "bridge") {
+        const replacement = createTab(kind, opts);
+        const idx = leaf.tabs.findIndex((t) => t.id === cur.id);
+        leaf.tabs[idx] = replacement;
+        leaf.activeTabId = replacement.id;
+        this.saveSession();
+        return;
+      }
+    }
+
+    const tab = createTab(kind, opts);
+    leaf.tabs.push(tab);
+    leaf.activeTabId = tab.id;
+    this.saveSession();
+  }
+
+  openDocument(
+    packageId: string,
+    entryPath: string,
+    title?: string,
+    mode: "current" | "tab" | "split" = "current",
+  ) {
+    if (mode === "split") {
+      this.openView("reader", {
+        packageId,
+        entryPath,
+        title: title ?? (entryPath || packageId),
+        inSplit: "row",
+      });
+      return;
+    }
+
+    const cur = this.activeTab;
+    if (mode === "current" && cur && cur.kind === "reader") {
+      const trimmedHistory = cur.history.slice(0, cur.historyIndex + 1);
+      trimmedHistory.push({ packageId, entryPath, title });
+      cur.history = trimmedHistory;
+      cur.historyIndex = trimmedHistory.length - 1;
+      cur.packageId = packageId;
+      cur.entryPath = entryPath;
+      if (title) cur.title = title;
+      this.saveSession();
+      return;
+    }
+
+    this.openView("reader", {
+      packageId,
+      entryPath,
+      title: title ?? (entryPath || packageId),
+      inNewTab: mode === "tab",
+    });
+  }
+
+  navigateHistory(delta: -1 | 1) {
+    const tab = this.activeTab;
+    if (!tab || tab.kind !== "reader" || tab.history.length === 0) return;
+    const nextIdx = tab.historyIndex + delta;
+    if (nextIdx < 0 || nextIdx >= tab.history.length) return;
+    tab.historyIndex = nextIdx;
+    const item = tab.history[nextIdx];
+    tab.packageId = item.packageId;
+    tab.entryPath = item.entryPath;
+    if (item.title) tab.title = item.title;
+    this.saveSession();
+  }
+
+  updateTabTitle(tabId: string, title: string) {
+    for (const leaf of collectLeaves(this.currentDesktop.root)) {
+      const t = leaf.tabs.find((x) => x.id === tabId);
+      if (t && t.title !== title) {
+        t.title = title;
+        if (t.history[t.historyIndex]) {
+          t.history[t.historyIndex].title = title;
+        }
+        this.saveSession();
+        return;
+      }
+    }
+  }
+
+  splitLeaf(leafId: string, direction: "row" | "col", initialTab?: TileTab, placeFirst = false) {
+    const d = this.currentDesktop;
+    const target = findLeaf(d.root, leafId);
+    if (!target) return;
+
+    const tab = initialTab ?? createTab("bridge");
+    const newLeaf: TileLeaf = {
+      type: "leaf",
+      id: uid("leaf"),
+      tabs: [tab],
+      activeTabId: tab.id,
+    };
+    const splitNode: TileSplit = {
+      type: "split",
+      id: uid("split"),
+      direction,
+      ratio: 0.5,
+      first: placeFirst ? newLeaf : structuredClone($state.snapshot(target)),
+      second: placeFirst ? structuredClone($state.snapshot(target)) : newLeaf,
+    };
+
+    d.root = replaceLeafWithSplit(d.root, leafId, splitNode);
+    d.activeLeafId = newLeaf.id;
+    d.zoomedLeafId = null;
+    this.saveSession();
+  }
+
+  closeTab(leafId: string, tabId: string) {
+    const d = this.currentDesktop;
+    const leaf = findLeaf(d.root, leafId);
+    if (!leaf) return;
+
+    const idx = leaf.tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    leaf.tabs.splice(idx, 1);
+
+    if (leaf.tabs.length > 0) {
+      if (leaf.activeTabId === tabId) {
+        leaf.activeTabId = leaf.tabs[Math.max(0, idx - 1)].id;
+      }
+      this.saveSession();
+      return;
+    }
+
+    this.closeLeaf(leafId);
+  }
+
+  closeLeaf(leafId: string) {
+    const d = this.currentDesktop;
+    const nextRoot = removeLeafFromTree(d.root, leafId);
+    if (!nextRoot) {
+      const fresh = createFreshDesktop(d.index, "bridge");
+      d.root = fresh.root;
+      d.activeLeafId = fresh.activeLeafId;
+      d.zoomedLeafId = null;
+    } else {
+      d.root = nextRoot;
+      const remaining = collectLeaves(d.root);
+      if (!remaining.some((l) => l.id === d.activeLeafId)) {
+        d.activeLeafId = remaining[0].id;
+      }
+      if (d.zoomedLeafId === leafId) d.zoomedLeafId = null;
+    }
+    this.saveSession();
+  }
+
+  setSplitRatio(splitId: string, ratio: number) {
+    const d = this.currentDesktop;
+    d.root = updateSplitRatioInTree(d.root, splitId, ratio);
+  }
+
+  toggleZoomLeaf(leafId?: string) {
+    const d = this.currentDesktop;
+    const targetId = leafId ?? d.activeLeafId;
+    d.zoomedLeafId = d.zoomedLeafId === targetId ? null : targetId;
+  }
+
+  cycleFocus(delta: 1 | -1) {
+    const d = this.currentDesktop;
+    const leaves = collectLeaves(d.root);
+    if (leaves.length <= 1) return;
+    const idx = leaves.findIndex((l) => l.id === d.activeLeafId);
+    const next = (idx + delta + leaves.length) % leaves.length;
+    d.activeLeafId = leaves[next].id;
+  }
+
+  dropTabOnTarget(
+    fromLeafId: string,
+    tabId: string,
+    targetLeafId: string,
+    zone: "center" | "left" | "right" | "top" | "bottom",
+  ) {
+    const d = this.currentDesktop;
+    const srcLeaf = findLeaf(d.root, fromLeafId);
+    const dstLeaf = findLeaf(d.root, targetLeafId);
+    if (!srcLeaf || !dstLeaf) return;
+    if (fromLeafId === targetLeafId && (zone === "center" || srcLeaf.tabs.length <= 1)) return;
+
+    const tabIdx = srcLeaf.tabs.findIndex((t) => t.id === tabId);
+    if (tabIdx < 0) return;
+    const movedTab = structuredClone($state.snapshot(srcLeaf.tabs[tabIdx]));
+
+    // Remove from source first
+    srcLeaf.tabs.splice(tabIdx, 1);
+    if (srcLeaf.tabs.length === 0) {
+      const pruned = removeLeafFromTree(d.root, fromLeafId);
+      if (pruned) d.root = pruned;
+    } else if (srcLeaf.activeTabId === tabId) {
+      srcLeaf.activeTabId = srcLeaf.tabs[Math.max(0, tabIdx - 1)].id;
+    }
+
+    const refreshedTarget = findLeaf(d.root, targetLeafId);
+    if (!refreshedTarget) return;
+
+    if (zone === "center") {
+      refreshedTarget.tabs.push(movedTab);
+      refreshedTarget.activeTabId = movedTab.id;
+      d.activeLeafId = refreshedTarget.id;
+    } else {
+      const dir = zone === "left" || zone === "right" ? "row" : "col";
+      const placeFirst = zone === "left" || zone === "top";
+      this.splitLeaf(refreshedTarget.id, dir, movedTab, placeFirst);
+    }
+    this.saveSession();
+  }
+}
+
+export const workspaceStore = new WorkspaceController();

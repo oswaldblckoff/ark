@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { themeStore } from "./lib/theme.svelte";
+
   export interface GraphNode {
     node_id: string;
     kind: "document" | "concept" | "entity" | "place" | "personal_note";
@@ -37,20 +39,18 @@
 
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let listMode = $state<boolean>(false);
-  let selectedEdge = $state<GraphEdge | null>(null);
 
   interface PositionedNode extends GraphNode {
     x: number;
     y: number;
   }
 
-  let positioned = $derived.by<PositionedNode[]>(() => {
-    const w = 860;
-    const h = 340;
+  const positioned = $derived.by<PositionedNode[]>(() => {
+    const w = 880;
+    const h = 380;
     const cx = w / 2;
     const cy = h / 2;
-    const total = subgraph.nodes.length;
-    if (total === 0) return [];
+    if (subgraph.nodes.length === 0) return [];
 
     const others = subgraph.nodes.filter((n) => n.node_id !== subgraph.center_id);
     return subgraph.nodes.map((node) => {
@@ -59,11 +59,11 @@
       }
       const idx = others.findIndex((o) => o.node_id === node.node_id);
       const angle = (2 * Math.PI * Math.max(idx, 0)) / Math.max(others.length, 1);
-      const ring = idx % 2 === 0 ? 115 : 145;
+      const ring = idx % 2 === 0 ? 120 : 158;
       return {
         ...node,
         x: cx + Math.cos(angle) * ring,
-        y: cy + Math.sin(angle) * (ring * 0.82),
+        y: cy + Math.sin(angle) * (ring * 0.84),
       };
     });
   });
@@ -72,6 +72,7 @@
     if (!canvasEl) return;
     const ctx = canvasEl.getContext("2d");
     if (!ctx) return;
+    const pal = themeStore.activePalette;
 
     ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
     const byId = new Map(positioned.map((n) => [n.node_id, n]));
@@ -83,13 +84,13 @@
 
       ctx.beginPath();
       if (edge.status === "candidate") {
-        ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = "#d29922";
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = pal.warn;
       } else {
         ctx.setLineDash([]);
-        ctx.strokeStyle = "#4b5568";
+        ctx.strokeStyle = pal.lineStrong;
       }
-      ctx.lineWidth = selectedEdge === edge ? 2.4 : 1.4;
+      ctx.lineWidth = 1.6;
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
       ctx.stroke();
@@ -99,19 +100,20 @@
     for (const node of positioned) {
       const isCenter = node.node_id === subgraph.center_id;
       ctx.beginPath();
-      ctx.arc(node.x, node.y, isCenter ? 10 : 7, 0, Math.PI * 2);
-      ctx.fillStyle =
-        node.kind === "concept"
-          ? "#a371f7"
-          : node.kind === "personal_note"
-            ? "#3fb950"
-            : "#58a6ff";
+      ctx.arc(node.x, node.y, isCenter ? 11 : 7.5, 0, Math.PI * 2);
+      ctx.fillStyle = isCenter
+        ? pal.accent
+        : node.kind === "personal_note"
+          ? pal.ok
+          : node.kind === "concept"
+            ? pal.warn
+            : pal.inkMuted;
       ctx.fill();
 
-      ctx.fillStyle = "#e6e9ef";
-      ctx.font = isCenter ? "600 12px system-ui" : "11px system-ui";
+      ctx.fillStyle = pal.ink;
+      ctx.font = isCenter ? "600 12.5px system-ui" : "11.5px system-ui";
       ctx.textAlign = "center";
-      ctx.fillText(node.label.slice(0, 28), node.x, node.y - 13);
+      ctx.fillText(node.label.slice(0, 30), node.x, node.y - 14);
     }
   }
 
@@ -124,8 +126,7 @@
     const my = (event.clientY - rect.top) * scaleY;
 
     for (const node of positioned) {
-      const dist = Math.hypot(node.x - mx, node.y - my);
-      if (dist <= 16) {
+      if (Math.hypot(node.x - mx, node.y - my) <= 18) {
         onSelectNode(node);
         return;
       }
@@ -134,64 +135,62 @@
 
   $effect(() => {
     positioned;
-    selectedEdge;
+    themeStore.activePalette;
     if (!listMode) drawCanvas();
   });
 </script>
 
-<div style="display: grid; gap: 0.6rem;">
-  <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.84rem;">
-    <span>
-      Nodes: {subgraph.nodes.length} · Edges: {subgraph.edges.length}
-      {#if subgraph.truncated}(Bounded limit reached){/if}
-      · <span style="color: #4b5568;">━━ Explicit</span>
-      · <span style="color: #d29922;">╌╌ Inferred Candidate</span>
+<div class="graph-wrap">
+  <div class="graph-bar">
+    <span class="legend">
+      <b>{subgraph.nodes.length}</b> nodes · <b>{subgraph.edges.length}</b> links ·
+      <span style="color:var(--ark-ink-muted)">━━ Explicit</span> ·
+      <span style="color:var(--ark-warn)">╌╌ Candidate</span>
     </span>
-    <button
-      type="button"
-      onclick={() => (listMode = !listMode)}
-      style="padding: 0.25rem 0.65rem; border-radius: 4px; border: 1px solid #303642; background: transparent; color: inherit; cursor: pointer;"
-    >
-      {listMode ? "Canvas View" : "Accessible List & Provenance View"}
+    <button type="button" class="ark-btn" onclick={() => (listMode = !listMode)}>
+      {listMode ? "Graph Canvas" : "Provenance & Review List"}
     </button>
   </div>
 
   {#if !listMode}
     <canvas
       bind:this={canvasEl}
-      width="860"
-      height="340"
+      width="880"
+      height="380"
       onclick={handleCanvasClick}
-      style="width: 100%; height: auto; background: #10131a; border: 1px solid #222834; border-radius: 6px; cursor: pointer;"
+      class="graph-canvas"
     ></canvas>
   {:else}
-    <ul style="list-style: none; display: grid; gap: 0.45rem; font-size: 0.84rem;">
+    <ul class="edge-list">
       {#each subgraph.edges as edge}
-        <li style="border: 1px solid #232936; border-radius: 6px; padding: 0.6rem; display: grid; gap: 0.25rem;">
-          <div>
-            <strong>{edge.relation}</strong> ·
-            <code>{edge.origin}</code> ·
-            <span style="color: {edge.status === 'candidate' ? '#d29922' : '#3fb950'};">{edge.status}</span>
-            {#if edge.confidence !== null}
-              (confidence {(edge.confidence * 100).toFixed(0)}%)
-            {/if}
+        <li class="edge-card">
+          <div class="edge-head">
+            <strong>{edge.relation}</strong>
+            <span class="ark-mono" style="font-size:11px;color:var(--ark-ink-muted)">
+              {edge.origin} · {edge.status}
+              {#if edge.confidence !== null}
+                · {(edge.confidence * 100).toFixed(0)}%
+              {/if}
+            </span>
           </div>
-          <div style="opacity: 0.85;">Why connected: {edge.explanation}</div>
+          <p class="edge-why">{edge.explanation}</p>
           {#if edge.status === "candidate" && edge.edge_id !== null}
-            <div style="display: flex; gap: 0.4rem; margin-top: 0.2rem;">
+            <div class="edge-actions">
               <button
                 type="button"
+                class="ark-btn"
+                style="color:var(--ark-ok)"
                 onclick={() => onReviewEdge(edge.edge_id!, true)}
-                style="padding: 0.2rem 0.55rem; border-radius: 4px; border: 1px solid #2ea043; background: transparent; color: #3fb950; cursor: pointer;"
               >
-                Confirm Connection
+                Accept Link
               </button>
               <button
                 type="button"
+                class="ark-btn"
+                style="color:var(--ark-danger)"
                 onclick={() => onReviewEdge(edge.edge_id!, false)}
-                style="padding: 0.2rem 0.55rem; border-radius: 4px; border: 1px solid #f85149; background: transparent; color: #ff7b72; cursor: pointer;"
               >
-                Dismiss
+                Reject
               </button>
             </div>
           {/if}
@@ -200,3 +199,54 @@
     </ul>
   {/if}
 </div>
+
+<style>
+  .graph-wrap {
+    display: grid;
+    gap: 10px;
+  }
+  .graph-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  .graph-canvas {
+    width: 100%;
+    height: auto;
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius);
+    cursor: pointer;
+  }
+  .edge-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 8px;
+  }
+  .edge-card {
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    padding: 10px 12px;
+  }
+  .edge-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .edge-why {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--ark-ink-muted);
+  }
+  .edge-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+</style>

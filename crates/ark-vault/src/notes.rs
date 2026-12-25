@@ -240,4 +240,40 @@ impl PersonalVault {
 
         Ok(rows.filter_map(Result::ok).collect())
     }
+
+    /// Reads the raw Markdown body (stripping YAML frontmatter) for editing in the Vault UI.
+    pub fn read_note_markdown(&self, entry_path: &str) -> Result<String, ArkError> {
+        let vpath = VirtualPath::parse(entry_path.trim().trim_start_matches('/'))?;
+        let full_path = self.content_dir.join(vpath.as_str());
+        let raw = fs::read_to_string(&full_path).map_err(|_| ArkError::EntryNotFound {
+            package: "ark:pkg:user.vault".into(),
+            path: vpath.as_str().to_owned(),
+        })?;
+        if let Some(after_open) = raw.strip_prefix("---\n")
+            && let Some(end_idx) = after_open.find("\n---\n")
+        {
+            return Ok(after_open[end_idx + 5..].trim().to_owned());
+        }
+        Ok(raw)
+    }
+
+    /// Deletes a note or web clip from disk and removes its metadata & outgoing links from SQLite.
+    pub fn delete_note(&self, entry_path: &str) -> Result<(), ArkError> {
+        let vpath = VirtualPath::parse(entry_path.trim().trim_start_matches('/'))?;
+        let full_path = self.content_dir.join(vpath.as_str());
+        if full_path.exists() {
+            fs::remove_file(&full_path)?;
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        guard
+            .execute(
+                "DELETE FROM vault_notes WHERE entry_path = ?1",
+                params![vpath.as_str()],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("delete_note failed: {e}")))?;
+        Ok(())
+    }
 }

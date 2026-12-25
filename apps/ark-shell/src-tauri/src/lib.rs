@@ -693,6 +693,64 @@ fn list_vault_notes(state: State<'_, AppState>) -> Result<Vec<SavedNoteSummary>,
 }
 
 #[tauri::command]
+fn read_vault_note_raw(entry_path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .read_vault_note_markdown(&entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_vault_note(entry_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .delete_vault_note(&entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_all_flashcards_cmd(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FlashcardRecord>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .list_all_flashcards(limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_flashcard_cmd(card_id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.delete_flashcard(card_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_installed_package(
+    package_id: String,
+    state: State<'_, AppState>,
+) -> Result<InstalledPackageRecord, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.remove_package(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_vault_backlinks(
     target_ref: String,
     state: State<'_, AppState>,
@@ -1056,9 +1114,23 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let data_dir = std::env::current_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("ark-data");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let base_dir = if cwd.ends_with("apps/ark-shell/src-tauri")
+        || cwd.ends_with("apps\\ark-shell\\src-tauri")
+    {
+        cwd.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .unwrap_or(&cwd)
+            .to_path_buf()
+    } else if cwd.ends_with("src-tauri") {
+        cwd.parent().unwrap_or(&cwd).to_path_buf()
+    } else {
+        cwd
+    };
+    let data_dir = base_dir.join("ark-data");
+    let first_boot = !data_dir.join("vault").join("vault.sqlite").exists();
+
     let hw = HardwareTelemetry::detect(None);
     let storage_limit = if hw.free_disk_bytes > 0 {
         hw.free_disk_bytes
@@ -1066,8 +1138,26 @@ pub fn run() {
         FALLBACK_STORAGE_BUDGET_BYTES
     };
     let initial_budget = ResourceBudget::preset(ResourceMode::Balanced, storage_limit);
-    let engine = ArkEngine::open_with_data_dir(initial_budget.clone(), &data_dir)
+    let mut engine = ArkEngine::open_with_data_dir(initial_budget.clone(), &data_dir)
         .unwrap_or_else(|_| ArkEngine::new(initial_budget));
+
+    if first_boot
+        && engine
+            .list_vault_notes()
+            .map(|n| n.is_empty())
+            .unwrap_or(false)
+    {
+        let _ = engine.save_vault_note(
+            "welcome/ark-handbook",
+            "Welcome to ARK Ecosystem",
+            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:40.4093,49.8671` (Caspian Observatory).",
+        );
+        let _ = engine.save_vault_note(
+            "welcome/tiling-and-graph",
+            "Hybrid Tiling & Knowledge Graph",
+            "# Tiling Workspace & Atlas\n\nSplit any pane horizontally or vertically using header buttons, tab drag-to-edge snapping, or Linux tiling hotkeys (`Alt+\\`, `Alt+-`, `Alt+Arrows`, `Alt+F`).\n\nSwitch between **Everyday** and **Linux / Operator** profiles in Settings, or customize corner radius, tile gaps, and JSON color themes.\n\nBack-reference: [[Welcome to ARK Ecosystem]].",
+        );
+    }
 
     let builder = tauri::Builder::default()
         .manage(AppState {
@@ -1119,6 +1209,11 @@ pub fn run() {
             save_vault_note,
             clip_web_url,
             list_vault_notes,
+            read_vault_note_raw,
+            delete_vault_note,
+            list_all_flashcards_cmd,
+            delete_flashcard_cmd,
+            remove_installed_package,
             get_vault_backlinks,
             add_document_annotation,
             list_document_annotations,

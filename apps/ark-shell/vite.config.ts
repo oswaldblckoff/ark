@@ -10,6 +10,9 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: host || false,
+    fs: {
+      allow: ["..", "../..", "../../.."],
+    },
     hmr: host
       ? {
           protocol: "ws",
@@ -18,7 +21,7 @@ export default defineConfig({
         }
       : undefined,
     watch: {
-      ignored: ["**/src-tauri/**"],
+      ignored: ["**/src-tauri/**", "**/ark-data/**"],
     },
   },
 });
