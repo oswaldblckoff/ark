@@ -23,14 +23,16 @@ ark/
 ├── apps/
 │   └── ark-shell/          # Cross-platform UI shell (Tauri v2 + Svelte 5)
 ├── assets/                 # Brand assets, icons, and Lottie animations
+├── catalogs/               # External JSON mirror feeds imported into SQLite
 ├── crates/
 │   ├── ark-types/          # Stable ark: identifiers, resource models, and errors
 │   ├── ark-micro/          # #![no_std] binary specification for .arkmicro targets
 │   ├── ark-vfs/            # Zero-copy virtual filesystem and offset readers
-│   ├── ark-formats/        # Zero-copy ZIM (v5/v6), Markdown, and HTML sanitizer adapters
-│   ├── ark-packages/       # Overlay manifests, resumable mirror downloader, and budget planner
-│   ├── ark-search/         # Hybrid search models, coordinator, and RRF ranking
+│   ├── ark-formats/        # Zero-copy ZIM, EPUB, PDF, Markdown, and HTML sanitizer adapters
+│   ├── ark-packages/       # JSON+SQLite mirror registry, resumable downloader, and budget planner
+│   ├── ark-search/         # Hybrid Tantivy .arkidx + SQLite WAL catalog and RRF ranking
 │   ├── ark-graph/          # Concepts, entities, provenance, and graph traversal
+│   ├── ark-vault/          # Personal Markdown vault, backlinks, annotations, and Web Clipper
 │   └── ark-core/           # Engine lifecycle, package registry, and resource governor
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
