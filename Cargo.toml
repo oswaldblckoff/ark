@@ -9,6 +9,7 @@ members = [
     "crates/ark-packages",
     "crates/ark-search",
     "crates/ark-graph",
+    "crates/ark-maps",
     "crates/ark-vault",
     "crates/ark-core",
 ]
@@ -28,9 +29,11 @@ ark-formats = { path = "crates/ark-formats" }
 ark-packages = { path = "crates/ark-packages" }
 ark-search = { path = "crates/ark-search" }
 ark-graph = { path = "crates/ark-graph" }
+ark-maps = { path = "crates/ark-maps" }
 ark-vault = { path = "crates/ark-vault" }
 ark-core = { path = "crates/ark-core" }
 
+flate2 = "1.1"
 hex = "0.4"
 lopdf = { version = "0.48", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }

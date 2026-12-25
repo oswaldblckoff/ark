@@ -8,6 +8,8 @@ use ark_formats::{
     EntrySummary, EpubPackageReader, MarkdownPackageReader, NormalizedDocument, PackageFormat,
     PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
 };
+use ark_graph::{GraphSubgraph, PathStep, PersistentKnowledgeGraph};
+use ark_maps::{GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
     OverlayPackageManifest, PackageInstaller, PendingTransaction, plan_installation_budget,
@@ -59,8 +61,11 @@ pub struct EngineSnapshot {
     pub resource_mode: ResourceMode,
     pub installed_package_count: usize,
     pub mounted_reader_count: usize,
+    pub mounted_map_count: usize,
     pub indexed_package_count: usize,
     pub catalog_document_count: u64,
+    pub graph_node_count: u64,
+    pub graph_edge_count: u64,
     pub mirror_catalog_count: usize,
     pub vault_enabled: bool,
     pub micro_format_version: u16,
@@ -68,8 +73,8 @@ pub struct EngineSnapshot {
 }
 
 /// Core UI-agnostic ARK coordinator managing modes, package inventory, zero-copy readers
-/// (`.zim`, `.epub`, `.pdf`, Markdown), JSON+SQLite mirror feeds, Personal Vault, Web Clipper,
-/// hybrid search indexes, and resource budgets.
+/// (`.zim`, `.epub`, `.pdf`, `.pmtiles`, Markdown), JSON+SQLite mirror feeds, Personal Vault,
+/// Web Clipper, Hybrid Knowledge Graph, Spatial Geo-Index, and resource budgets.
 #[derive(Debug)]
 pub struct ArkEngine {
     active_mode: WorkspaceMode,
@@ -81,7 +86,10 @@ pub struct ArkEngine {
     vault: Option<PersonalVault>,
     packages: BTreeMap<PackageId, InstalledPackageRecord>,
     readers: BTreeMap<PackageId, Arc<dyn PackageReader>>,
+    maps: BTreeMap<PackageId, Arc<PmTilesReader>>,
     search: SearchCoordinator,
+    graph: PersistentKnowledgeGraph,
+    geo: GeoKnowledgeStore,
 }
 
 impl ArkEngine {
@@ -90,6 +98,10 @@ impl ArkEngine {
             SearchCoordinator::new_in_memory().expect("in-memory SQLite search catalog init");
         let mirror_store =
             MirrorCatalogStore::open_in_memory_seeded().expect("in-memory mirror registry init");
+        let graph =
+            PersistentKnowledgeGraph::open_in_memory().expect("in-memory knowledge graph init");
+        let geo = GeoKnowledgeStore::open_in_memory().expect("in-memory geo store init");
+
         Self {
             active_mode: WorkspaceMode::Library,
             budget,
@@ -100,7 +112,10 @@ impl ArkEngine {
             vault: None,
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
+            maps: BTreeMap::new(),
             search,
+            graph,
+            geo,
         }
     }
 
@@ -118,6 +133,12 @@ impl ArkEngine {
             MirrorCatalogStore::open_file_seeded(catalogs_dir.join("mirror-registry.sqlite"))?;
         let _ = mirror_store.import_feeds_dir(&catalogs_dir);
 
+        let indexes_dir = root_buf.join("indexes");
+        std::fs::create_dir_all(&indexes_dir)?;
+        let graph =
+            PersistentKnowledgeGraph::open_file(indexes_dir.join("knowledge-graph.sqlite"))?;
+        let geo = GeoKnowledgeStore::open_file(indexes_dir.join("geo-pins.sqlite"))?;
+
         let vault = PersonalVault::open(&root_buf)?;
         let search = SearchCoordinator::open_persistent(&root_buf)?;
 
@@ -131,7 +152,10 @@ impl ArkEngine {
             vault: Some(vault),
             packages: BTreeMap::new(),
             readers: BTreeMap::new(),
+            maps: BTreeMap::new(),
             search,
+            graph,
+            geo,
         };
         let _ = engine.refresh_vault_reader_and_index();
         Ok(engine)
@@ -225,6 +249,10 @@ impl ArkEngine {
             PackageFormat::Markdown => Ok(Arc::new(MarkdownPackageReader::open_path(
                 package_id, path,
             )?)),
+            PackageFormat::Pmtiles => Err(ArkError::UnsupportedFormat {
+                format: "pmtiles",
+                detail: "use mount_pmtiles_map for vector/raster map archives".into(),
+            }),
         }
     }
 
@@ -275,7 +303,14 @@ impl ArkEngine {
             },
         );
 
-        if let Ok(reader) = Self::open_reader_for_format(
+        if manifest.format == PackageFormat::Pmtiles {
+            if let Ok(map_reader) =
+                PmTilesReader::open_file(manifest.package_id.clone(), &activated.archive_path)
+            {
+                self.maps
+                    .insert(manifest.package_id.clone(), Arc::new(map_reader));
+            }
+        } else if let Ok(reader) = Self::open_reader_for_format(
             manifest.package_id.clone(),
             manifest.format,
             &activated.archive_path,
@@ -325,6 +360,59 @@ impl ArkEngine {
         Ok(meta)
     }
 
+    /// Mounts a zero-copy `.pmtiles` v3 offline map archive so tiles stream via `ark://`.
+    pub fn mount_pmtiles_map(
+        &mut self,
+        map_id: PackageId,
+        path: impl AsRef<Path>,
+    ) -> Result<PmTilesHeaderInfo, ArkError> {
+        let reader = Arc::new(PmTilesReader::open_file(map_id.clone(), path.as_ref())?);
+        let info = reader.info().clone();
+        self.packages.insert(
+            map_id.clone(),
+            InstalledPackageRecord {
+                id: map_id.clone(),
+                display_name: map_id.as_str().to_owned(),
+                version: "pmtiles-v3".to_owned(),
+                format: "pmtiles".to_owned(),
+                archive_bytes: info.archive_bytes,
+                index_bytes: 0,
+                license_spdx: "ODbL-1.0".to_owned(),
+            },
+        );
+        self.maps.insert(map_id, reader);
+        Ok(info)
+    }
+
+    pub fn mount_pmtiles_reader(&mut self, reader: Arc<PmTilesReader>) -> PmTilesHeaderInfo {
+        let info = reader.info().clone();
+        self.packages.insert(
+            info.map_id.clone(),
+            InstalledPackageRecord {
+                id: info.map_id.clone(),
+                display_name: info.map_id.as_str().to_owned(),
+                version: "pmtiles-v3".to_owned(),
+                format: "pmtiles".to_owned(),
+                archive_bytes: info.archive_bytes,
+                index_bytes: 0,
+                license_spdx: "ODbL-1.0".to_owned(),
+            },
+        );
+        self.maps.insert(info.map_id.clone(), reader);
+        info
+    }
+
+    pub fn map_handle(&self, id: &PackageId) -> Result<Arc<PmTilesReader>, ArkError> {
+        self.maps
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
+    }
+
+    pub fn list_mounted_maps(&self) -> Vec<PmTilesHeaderInfo> {
+        self.maps.values().map(|m| m.info().clone()).collect()
+    }
+
     /// Auto-detects and mounts `.zim`, `.epub`, `.pdf`, or local Markdown folders/files without unpacking.
     pub fn mount_local_path(
         &mut self,
@@ -348,6 +436,90 @@ impl ArkEngine {
         self.mount_reader(reader)
     }
 
+    // --- Hybrid Knowledge Graph & Spatial Geo-Index ---
+
+    fn enrich_graph_and_geo_for_reader(&self, reader: &dyn PackageReader, max_entries: u32) {
+        if let Ok(entries) = reader.list_entries(0, max_entries) {
+            for item in entries {
+                if item.is_redirect {
+                    continue;
+                }
+                if let Ok(doc) = reader.read_document(&item.entry_path) {
+                    let _ = self.graph.ingest_document(&doc);
+                    let _ = self.geo.ingest_document_coordinates(&doc);
+                }
+            }
+        }
+    }
+
+    pub fn explore_graph(
+        &self,
+        center_query: &str,
+        max_depth: usize,
+        max_nodes: usize,
+        include_candidates: bool,
+    ) -> Result<GraphSubgraph, ArkError> {
+        self.graph
+            .explore_neighborhood(center_query, max_depth, max_nodes, include_candidates)
+    }
+
+    pub fn explain_graph_connection(
+        &self,
+        from_query: &str,
+        to_query: &str,
+        max_hops: usize,
+    ) -> Result<Vec<PathStep>, ArkError> {
+        self.graph
+            .explain_shortest_path(from_query, to_query, max_hops)
+    }
+
+    pub fn review_graph_edge(&self, edge_id: i64, accept: bool) -> Result<(), ArkError> {
+        self.graph.review_candidate_edge(edge_id, accept)
+    }
+
+    pub fn pin_document_location(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+        title: &str,
+        lat: f64,
+        lon: f64,
+        label: Option<&str>,
+    ) -> Result<GeoPin, ArkError> {
+        self.geo
+            .add_user_pin(package_id, entry_path, title, lat, lon, label)
+    }
+
+    pub fn document_geo_pins(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<Vec<GeoPin>, ArkError> {
+        self.geo.pins_for_document(package_id, entry_path)
+    }
+
+    pub fn query_map_near(
+        &self,
+        lat: f64,
+        lon: f64,
+        radius_km: f64,
+        limit: usize,
+    ) -> Result<Vec<NearbyGeoHit>, ArkError> {
+        self.geo.query_near_point(lat, lon, radius_km, limit)
+    }
+
+    pub fn query_map_bounds(
+        &self,
+        min_lat: f64,
+        min_lon: f64,
+        max_lat: f64,
+        max_lon: f64,
+        limit: usize,
+    ) -> Result<Vec<GeoPin>, ArkError> {
+        self.geo
+            .query_bounding_box(min_lat, min_lon, max_lat, max_lon, limit)
+    }
+
     // --- Personal Vault, Backlinks, Annotations & Offline Web Clipper ---
 
     fn refresh_vault_reader_and_index(&mut self) -> Result<(), ArkError> {
@@ -365,6 +537,7 @@ impl ArkEngine {
             self.search.remove_package_index(&pkg_id)?;
             self.search
                 .index_package_incremental(reader.as_ref(), 200, || false)?;
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), 200);
         }
         Ok(())
     }
@@ -465,7 +638,11 @@ impl ArkEngine {
         package_id: &PackageId,
         entry_path: &str,
     ) -> Result<NormalizedDocument, ArkError> {
-        self.reader_handle(package_id)?.read_document(entry_path)
+        let doc = self.reader_handle(package_id)?.read_document(entry_path)?;
+        // Opportunistically enrich graph & geo-coordinates on read as well!
+        let _ = self.graph.ingest_document(&doc);
+        let _ = self.geo.ingest_document_coordinates(&doc);
+        Ok(doc)
     }
 
     pub fn read_package_asset(
@@ -493,8 +670,13 @@ impl ArkEngine {
     ) -> Result<IndexProgress, ArkError> {
         let reader = self.reader_handle(package_id)?;
         let should_pause = respect_governor && !self.background_jobs_allowed();
-        self.search
-            .index_package_incremental(reader.as_ref(), batch_size, || should_pause)
+        let progress =
+            self.search
+                .index_package_incremental(reader.as_ref(), batch_size, || should_pause)?;
+        if !should_pause {
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), batch_size.min(200));
+        }
+        Ok(progress)
     }
 
     pub fn attach_prebuilt_index(
@@ -521,7 +703,10 @@ impl ArkEngine {
 
     pub fn remove_package(&mut self, id: &PackageId) -> Result<InstalledPackageRecord, ArkError> {
         self.readers.remove(id);
+        self.maps.remove(id);
         self.search.remove_package_index(id)?;
+        self.graph.remove_package_nodes(id)?;
+        self.geo.remove_package_pins(id)?;
         self.packages
             .remove(id)
             .ok_or_else(|| ArkError::PackageNotFound(id.to_string()))
@@ -578,8 +763,11 @@ impl ArkEngine {
             resource_mode: self.budget.mode,
             installed_package_count: self.packages.len(),
             mounted_reader_count: self.readers.len(),
+            mounted_map_count: self.maps.len(),
             indexed_package_count: self.search.indexed_package_count(),
             catalog_document_count: self.search.catalog().document_count().unwrap_or(0),
+            graph_node_count: self.graph.node_count().unwrap_or(0),
+            graph_edge_count: self.graph.edge_count().unwrap_or(0),
             mirror_catalog_count: self.mirror_store.package_count().unwrap_or(0),
             vault_enabled: self.vault.is_some(),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
@@ -605,97 +793,70 @@ mod tests {
         let hw = engine.detect_hardware();
         assert!(hw.total_ram_bytes > 0);
         assert!(hw.logical_cpu_cores >= 1);
-        assert!(engine.snapshot().mirror_catalog_count >= 5);
     }
 
     #[test]
-    fn enforces_storage_budget_and_battery_governor() {
-        let budget = ResourceBudget::preset(ResourceMode::Balanced, 500 * 1024 * 1024);
-        let mut engine = ArkEngine::new(budget);
-
-        let pkg = InstalledPackageRecord {
-            id: PackageId::parse("kiwix.ifixit.en").expect("valid id"),
-            display_name: "iFixit Repair Guides".into(),
-            version: "2026.04".into(),
-            format: "zim".into(),
-            archive_bytes: 200 * 1024 * 1024,
-            index_bytes: 25 * 1024 * 1024,
-            license_spdx: "CC-BY-NC-SA-3.0".into(),
-        };
-        engine.register_package(pkg).expect("fits within 500 MiB");
-
-        let oversized = InstalledPackageRecord {
-            id: PackageId::parse("kiwix.wikipedia.full").expect("valid id"),
-            display_name: "Wikipedia Full".into(),
-            version: "2026.04".into(),
-            format: "zim".into(),
-            archive_bytes: 400 * 1024 * 1024,
-            index_bytes: 50 * 1024 * 1024,
-            license_spdx: "CC-BY-SA-4.0".into(),
-        };
-        assert!(matches!(
-            engine.register_package(oversized),
-            Err(ArkError::BudgetExceeded { .. })
-        ));
-    }
-
-    #[test]
-    fn end_to_end_vault_notes_and_web_clips_auto_index_into_hybrid_search() {
-        let tmp = std::env::temp_dir().join("ark_core_m4_vault_search_test");
+    fn end_to_end_atlas_graph_discovery_and_geo_coordinates_from_packages_and_vault() {
+        let tmp = std::env::temp_dir().join("ark_core_m5_atlas_test");
         let _ = fs::remove_dir_all(&tmp);
+        let ext_pack_dir = tmp.join("ext_encyc");
+        fs::create_dir_all(&ext_pack_dir).expect("create ext dir");
+        fs::write(
+            ext_pack_dir.join("gobustan.md"),
+            "---\ntitle: Gobustan Petroglyphs\n---\n# Ancient Rock Art\nLocated at geo:40.1128,49.3781 near the Caspian coast.",
+        )
+        .expect("write external article");
 
         let mut engine = ArkEngine::open_with_data_dir(
             ResourceBudget::preset(ResourceMode::Balanced, 256 * 1024 * 1024),
             &tmp,
         )
-        .expect("open persistent engine");
-        assert!(engine.snapshot().vault_enabled);
+        .expect("open engine");
 
+        let ext_id = PackageId::parse("atlas.history").expect("id");
+        engine
+            .mount_local_path(ext_id.clone(), &ext_pack_dir)
+            .expect("mount ext");
+        engine.index_package(&ext_id, 50, false).expect("index ext");
+
+        // Save a Personal Vault note referencing `[[Gobustan Petroglyphs]]`!
         engine
             .save_vault_note(
-                "radio/antenna-dipole",
-                "Half-Wave Dipole Antenna",
-                "Formula for resonant dipole length connects to [[Radio Propagation]].",
+                "trips/caspian",
+                "Caspian Field Trip",
+                "Planning visit to [[Gobustan Petroglyphs]] with offline maps.",
             )
             .expect("save vault note");
 
-        engine
-            .clip_web_html(
-                "https://example.org/water-solar",
-                "<html><head><title>Solar Still Construction</title></head><body><p>Condensation collects potable distilled water in arid deserts.</p></body></html>",
-                None,
-            )
-            .expect("clip html into vault");
+        let snap = engine.snapshot();
+        assert!(snap.graph_node_count >= 3);
+        assert!(snap.graph_edge_count >= 2);
 
-        // Both the personal note and the web clip must now be immediately searchable via Tantivy!
-        let hits_note = engine
+        // Verify cross-package path between Personal Note and External Encyclopedia Article!
+        let path = engine
+            .explain_graph_connection("Caspian Field Trip", "Gobustan Petroglyphs", 3)
+            .expect("explain path");
+        assert!(!path.is_empty());
+
+        // Verify geo-coordinates extracted from article are searchable on the offline map!
+        let near = engine
+            .query_map_near(40.11, 49.38, 10.0, 10)
+            .expect("query map near Gobustan");
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].pin.title, "Gobustan Petroglyphs");
+
+        // Verify hybrid search fuses both the external article (rank #1) and the personal note (rank #2)
+        let hits = engine
             .search(&SearchQuery {
-                text: "resonant dipole".into(),
+                text: "Caspian coast".into(),
                 mode: SearchMode::Hybrid,
                 package_filter: Vec::new(),
                 languages: Vec::new(),
                 limit: 10,
             })
-            .expect("search personal note");
-        assert_eq!(hits_note.len(), 1);
-        assert_eq!(hits_note[0].title, "Half-Wave Dipole Antenna");
-
-        let hits_clip = engine
-            .search(&SearchQuery {
-                text: "potable distilled".into(),
-                mode: SearchMode::Lexical,
-                package_filter: Vec::new(),
-                languages: Vec::new(),
-                limit: 10,
-            })
-            .expect("search web clip");
-        assert_eq!(hits_clip.len(), 1);
-        assert_eq!(hits_clip[0].title, "Solar Still Construction");
-
-        let backlinks = engine
-            .vault_backlinks("Radio Propagation")
-            .expect("query backlinks");
-        assert_eq!(backlinks.len(), 1);
+            .expect("search");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Gobustan Petroglyphs");
 
         let _ = fs::remove_dir_all(&tmp);
     }

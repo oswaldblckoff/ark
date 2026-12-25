@@ -31,7 +31,8 @@ ark/
 │   ├── ark-formats/        # Zero-copy ZIM, EPUB, PDF, Markdown, and HTML sanitizer adapters
 │   ├── ark-packages/       # JSON+SQLite mirror registry, resumable downloader, and budget planner
 │   ├── ark-search/         # Hybrid Tantivy .arkidx + SQLite WAL catalog and RRF ranking
-│   ├── ark-graph/          # Concepts, entities, provenance, and graph traversal
+│   ├── ark-graph/          # Persistent hybrid knowledge graph and auto-discovery
+│   ├── ark-maps/           # Zero-copy PMTiles v3 offline vector maps and spatial geo-index
 │   ├── ark-vault/          # Personal Markdown vault, backlinks, annotations, and Web Clipper
 │   └── ark-core/           # Engine lifecycle, package registry, and resource governor
 ├── CONTRIBUTING.md

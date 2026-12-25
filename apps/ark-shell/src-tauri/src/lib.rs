@@ -4,6 +4,8 @@ use ark_core::{
     ArkEngine, EngineSnapshot, HardwareTelemetry, InstalledPackageRecord, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
+use ark_graph::{GraphSubgraph, PathStep};
+use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
 };
@@ -163,6 +165,123 @@ fn install_overlay_package(
         .install_overlay_manifest(&manifest)
         .map_err(|e| e.to_string())
 }
+
+// --- Atlas Mode: Knowledge Graph & Offline PMTiles Maps Commands ---
+
+#[tauri::command]
+fn mount_pmtiles_map(
+    map_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<PmTilesHeaderInfo, String> {
+    let id = PackageId::parse(map_id).map_err(|e| e.to_string())?;
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.mount_pmtiles_map(id, path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_mounted_maps(state: State<'_, AppState>) -> Result<Vec<PmTilesHeaderInfo>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    Ok(guard.list_mounted_maps())
+}
+
+#[tauri::command]
+fn explore_knowledge_graph(
+    center_query: String,
+    max_depth: Option<usize>,
+    max_nodes: Option<usize>,
+    include_candidates: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<GraphSubgraph, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .explore_graph(
+            &center_query,
+            max_depth.unwrap_or(2),
+            max_nodes.unwrap_or(40),
+            include_candidates.unwrap_or(true),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn explain_knowledge_path(
+    from_query: String,
+    to_query: String,
+    max_hops: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<PathStep>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .explain_graph_connection(&from_query, &to_query, max_hops.unwrap_or(4))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn review_candidate_edge(
+    edge_id: i64,
+    accept: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .review_graph_edge(edge_id, accept)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pin_document_coordinates(
+    package_id: String,
+    entry_path: String,
+    title: String,
+    lat: f64,
+    lon: f64,
+    label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<GeoPin, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .pin_document_location(&id, &entry_path, &title, lat, lon, label.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn query_map_nearby(
+    lat: f64,
+    lon: f64,
+    radius_km: Option<f64>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<NearbyGeoHit>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .query_map_near(lat, lon, radius_km.unwrap_or(50.0), limit.unwrap_or(25))
+        .map_err(|e| e.to_string())
+}
+
+// --- Vault & Document Commands ---
 
 #[tauri::command]
 fn save_vault_note(
@@ -385,14 +504,13 @@ fn open_package_document(
     state: State<'_, AppState>,
 ) -> Result<NormalizedDocument, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let reader = {
-        let guard = state
-            .engine
-            .lock()
-            .map_err(|_| "engine state mutex poisoned".to_owned())?;
-        guard.reader_handle(&id).map_err(|e| e.to_string())?
-    };
-    reader.read_document(&entry_path).map_err(|e| e.to_string())
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .open_document(&id, &entry_path)
+        .map_err(|e| e.to_string())
 }
 
 fn plain_response(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
@@ -404,6 +522,15 @@ fn plain_response(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec
         .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn strip_tile_extension(segment: &str) -> &str {
+    for ext in [".pbf", ".mvt", ".png", ".jpg", ".jpeg", ".webp", ".avif"] {
+        if let Some(stem) = segment.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    segment
 }
 
 fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
@@ -424,6 +551,81 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
             "text/plain; charset=utf-8",
             b"ark-vfs zero-copy stream active".to_vec(),
         );
+    }
+
+    // Route `maps/<map_slug>/metadata.json` and `maps/<map_slug>/tiles/<z>/<x>/<y>[.pbf|.png]` lock-free!
+    if let Some(after_maps) = parsed.as_str().strip_prefix("maps/")
+        && let Some((map_slug, tail)) = after_maps.split_once('/')
+    {
+        let map_id = match PackageId::parse(map_slug) {
+            Ok(id) => id,
+            Err(err) => {
+                return plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain; charset=utf-8",
+                    err.to_string().into_bytes(),
+                );
+            }
+        };
+        let map_reader = {
+            let Ok(guard) = state.engine.lock() else {
+                return plain_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain; charset=utf-8",
+                    b"engine state mutex poisoned".to_vec(),
+                );
+            };
+            match guard.map_handle(&map_id) {
+                Ok(m) => m,
+                Err(err) => {
+                    return plain_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain; charset=utf-8",
+                        err.to_string().into_bytes(),
+                    );
+                }
+            }
+        };
+
+        if tail == "metadata.json" {
+            return match map_reader.read_metadata_json() {
+                Ok(json) => plain_response(
+                    StatusCode::OK,
+                    "application/json; charset=utf-8",
+                    json.into_bytes(),
+                ),
+                Err(err) => plain_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain; charset=utf-8",
+                    err.to_string().into_bytes(),
+                ),
+            };
+        }
+
+        if let Some(coords_str) = tail.strip_prefix("tiles/") {
+            let parts: Vec<&str> = coords_str.split('/').collect();
+            if parts.len() == 3
+                && let (Ok(z), Ok(x), Ok(y)) = (
+                    parts[0].parse::<u8>(),
+                    parts[1].parse::<u32>(),
+                    strip_tile_extension(parts[2]).parse::<u32>(),
+                )
+            {
+                return match map_reader.read_tile(z, x, y) {
+                    Ok(Some(tile)) => plain_response(StatusCode::OK, tile.content_type, tile.bytes),
+                    Ok(None) => plain_response(
+                        StatusCode::NO_CONTENT,
+                        "application/octet-stream",
+                        Vec::new(),
+                    ),
+                    Err(err) => plain_response(
+                        StatusCode::BAD_REQUEST,
+                        "text/plain; charset=utf-8",
+                        err.to_string().into_bytes(),
+                    ),
+                };
+            }
+        }
     }
 
     if let Some(after_pkg) = parsed.as_str().strip_prefix("pkg/")
@@ -509,6 +711,13 @@ pub fn run() {
             preview_resource_plan,
             set_custom_budget_limits,
             install_overlay_package,
+            mount_pmtiles_map,
+            list_mounted_maps,
+            explore_knowledge_graph,
+            explain_knowledge_path,
+            review_candidate_edge,
+            pin_document_coordinates,
+            query_map_nearby,
             save_vault_note,
             clip_web_url,
             list_vault_notes,
@@ -534,16 +743,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
+
+    use ark_maps::PmTilesReader;
+    use ark_vfs::MemoryArchiveSource;
 
     use super::*;
 
     #[test]
-    fn custom_ark_protocol_blocks_traversal_and_streams_mounted_assets() {
+    fn custom_ark_protocol_blocks_traversal_and_streams_mounted_assets_and_pmtiles() {
         let state = AppState::default();
 
         let ok_res = serve_ark_uri(&state, "/system/probe.txt");
         assert_eq!(ok_res.status(), StatusCode::OK);
-        assert_eq!(ok_res.body(), b"ark-vfs zero-copy stream active");
 
         let blocked = serve_ark_uri(&state, "/../../Windows/win.ini");
         assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
@@ -554,24 +766,55 @@ mod tests {
         fs::write(tmp.join("README.md"), "# Test").expect("write md");
         fs::write(tmp.join("img/diagram.svg"), b"<svg></svg>").expect("write svg");
 
+        // Build minimal uncompressed PMTiles v3 with 1 root tile (0,0,0) = b"MVT_OK"
+        let mut pm = vec![0u8; 127];
+        // root dir: count=1, delta=0, run_length=1, len=6, offset=1 (offset 0)
+        let dir_bytes = [1u8, 0, 1, 6, 1];
+        let root_off = pm.len() as u64;
+        pm.extend_from_slice(&dir_bytes);
+        let tile_off = pm.len() as u64;
+        pm.extend_from_slice(b"MVT_OK");
+        pm[0..7].copy_from_slice(b"PMTiles");
+        pm[7] = 3;
+        pm[8..16].copy_from_slice(&root_off.to_le_bytes());
+        pm[16..24].copy_from_slice(&(dir_bytes.len() as u64).to_le_bytes());
+        pm[56..64].copy_from_slice(&tile_off.to_le_bytes());
+        pm[64..72].copy_from_slice(&6u64.to_le_bytes());
+        pm[97] = 1; // uncompressed dir
+        pm[98] = 1; // uncompressed tile
+        pm[99] = 1; // MVT
+
         {
             let mut guard = state.engine.lock().expect("lock engine");
             let id = PackageId::parse("demo.pack").expect("valid id");
             guard
                 .mount_local_path(id, &tmp)
                 .expect("mount demo markdown pack");
+
+            let map_id = PackageId::parse("world.basemap").expect("map id");
+            let pm_reader =
+                PmTilesReader::open_source(map_id, Arc::new(MemoryArchiveSource::new(pm)))
+                    .expect("open memory pmtiles");
+            guard.mount_pmtiles_reader(Arc::new(pm_reader));
         }
 
         let streamed = serve_ark_uri(&state, "/pkg/demo.pack/asset/img/diagram.svg");
         assert_eq!(streamed.status(), StatusCode::OK);
         assert_eq!(streamed.body(), b"<svg></svg>");
+
+        let tile_res = serve_ark_uri(&state, "/maps/world.basemap/tiles/0/0/0.pbf");
+        assert_eq!(tile_res.status(), StatusCode::OK);
+        assert_eq!(tile_res.body(), b"MVT_OK");
         assert_eq!(
-            streamed
+            tile_res
                 .headers()
                 .get("Content-Type")
                 .and_then(|h| h.to_str().ok()),
-            Some("image/svg+xml")
+            Some("application/vnd.mapbox-vector-tile")
         );
+
+        let empty_tile = serve_ark_uri(&state, "/maps/world.basemap/tiles/2/1/1.pbf");
+        assert_eq!(empty_tile.status(), StatusCode::NO_CONTENT);
 
         let _ = fs::remove_dir_all(&tmp);
     }

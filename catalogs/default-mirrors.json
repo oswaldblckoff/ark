@@ -133,6 +133,31 @@
           "region": "global"
         }
       ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:maps.osm.caucasus",
+      "name": "OpenStreetMap Vector Basemap (Caucasus & Caspian Region)",
+      "version": "2026-04",
+      "description": "Street, topographic, and settlement vector tiles in single-file Protomaps PMTiles v3 format.",
+      "category": "maps",
+      "languages": ["en", "ru", "az"],
+      "format": "pmtiles",
+      "file_name": "caucasus_osm.pmtiles",
+      "publisher": "OpenStreetMap / Protomaps",
+      "license_spdx": "ODbL-1.0",
+      "download_bytes": 480000000,
+      "installed_bytes": 480000000,
+      "estimated_index_bytes": 4000000,
+      "estimated_ram_bytes": 33554432,
+      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mirrors": [
+        {
+          "url": "https://build.protomaps.com/caucasus_osm.pmtiles",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
     }
   ]
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import GraphCanvas, { type GraphNode, type GraphSubgraph } from "./GraphCanvas.svelte";
 
   type WorkspaceMode = "library" | "atlas" | "vault_learn" | "toolbox";
   type ResourceMode = "eco" | "balanced" | "performance" | "custom";
@@ -32,8 +33,11 @@
     resource_mode: ResourceMode;
     installed_package_count: number;
     mounted_reader_count: number;
+    mounted_map_count: number;
     indexed_package_count: number;
     catalog_document_count: number;
+    graph_node_count: number;
+    graph_edge_count: number;
     micro_format_version: number;
     budget_report: BudgetReport;
   }
@@ -123,6 +127,13 @@
   let searchQuery = $state<string>("");
   let searchMode = $state<SearchMode>("hybrid");
   let searchResults = $state<FusedSearchResult[]>([]);
+
+  let graphCenterQuery = $state<string>("");
+  let includeCandidates = $state<boolean>(true);
+  let activeSubgraph = $state<GraphSubgraph | null>(null);
+  let nearLat = $state<number>(40.4093);
+  let nearLon = $state<number>(49.8671);
+  let nearbyPins = $state<{ pin: { package_id: string; entry_path: string; title: string; lat: number; lon: number }; distance_km: number }[]>([]);
 
   function fmtBytes(bytes: number): string {
     if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
@@ -259,6 +270,51 @@
     }
   }
 
+  async function loadGraphNeighborhood(center?: string) {
+    try {
+      const q = (center ?? graphCenterQuery).trim();
+      if (!q) return;
+      graphCenterQuery = q;
+      activeSubgraph = await invoke<GraphSubgraph>("explore_knowledge_graph", {
+        centerQuery: q,
+        maxDepth: 2,
+        maxNodes: 40,
+        includeCandidates,
+      });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleNodeClick(node: GraphNode) {
+    if (node.package_id && node.entry_path) {
+      await openDocumentFromHit(node.package_id, node.entry_path);
+    }
+    await loadGraphNeighborhood(node.node_id);
+  }
+
+  async function handleEdgeReview(edgeId: number, accept: boolean) {
+    try {
+      await invoke("review_candidate_edge", { edgeId, accept });
+      await loadGraphNeighborhood();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function searchGeoNearby() {
+    try {
+      nearbyPins = await invoke("query_map_nearby", {
+        lat: Number(nearLat),
+        lon: Number(nearLon),
+        radiusKm: 100.0,
+        limit: 20,
+      });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   function handleReaderClick(event: MouseEvent) {
     const target = (event.target as HTMLElement | null)?.closest("a[data-ark-entry]");
     if (target) {
@@ -299,7 +355,9 @@
       </div>
       <div>
         <strong>Engine v{snapshot.engine_version}:</strong>
-        Mounted: {snapshot.mounted_reader_count} · Indexed: {snapshot.indexed_package_count} ({snapshot.catalog_document_count} docs) ·
+        Mounted: {snapshot.mounted_reader_count} · Maps: {snapshot.mounted_map_count} ·
+        Indexed: {snapshot.indexed_package_count} ({snapshot.catalog_document_count} docs) ·
+        Graph: {snapshot.graph_node_count} nodes / {snapshot.graph_edge_count} edges ·
         VFS: <code>{protocolProbe}</code>
       </div>
     </section>
@@ -375,6 +433,58 @@
       {/if}
     </section>
   {/if}
+
+  <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.65rem;">
+    <strong style="font-size: 0.92rem;">Atlas Mode: Hybrid Knowledge Graph &amp; Spatial Geo-Index (.pmtiles)</strong>
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr auto auto;">
+      <input
+        bind:value={graphCenterQuery}
+        onkeydown={(e) => e.key === "Enter" && loadGraphNeighborhood()}
+        placeholder="Explore concept or document title in Knowledge Graph..."
+        style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;"
+      />
+      <label style="display: flex; align-items: center; gap: 0.35rem; font-size: 0.84rem;">
+        <input type="checkbox" bind:checked={includeCandidates} onchange={() => loadGraphNeighborhood()} />
+        <span>Show Inferred</span>
+      </label>
+      <button type="button" onclick={() => loadGraphNeighborhood()} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Explore Graph
+      </button>
+    </div>
+
+    {#if activeSubgraph && activeSubgraph.nodes.length > 0}
+      <GraphCanvas
+        subgraph={activeSubgraph}
+        onSelectNode={handleNodeClick}
+        onReviewEdge={handleEdgeReview}
+      />
+    {/if}
+
+    <div style="display: grid; gap: 0.45rem; grid-template-columns: 1fr 1fr auto; margin-top: 0.25rem;">
+      <input type="number" step="0.0001" bind:value={nearLat} placeholder="Latitude" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <input type="number" step="0.0001" bind:value={nearLon} placeholder="Longitude" style="padding: 0.4rem; background: #141820; border: 1px solid #303642; color: inherit; border-radius: 4px;" />
+      <button type="button" onclick={searchGeoNearby} style="padding: 0.4rem 0.9rem; border-radius: 4px; border: 1px solid #3b4455; background: #1f2633; color: inherit; cursor: pointer;">
+        Find Nearby Articles (100 km)
+      </button>
+    </div>
+
+    {#if nearbyPins.length > 0}
+      <ul style="list-style: none; display: grid; gap: 0.35rem; font-size: 0.85rem;">
+        {#each nearbyPins as item}
+          <li style="display: flex; justify-content: space-between; border: 1px solid #202530; padding: 0.45rem 0.65rem; border-radius: 5px;">
+            <button
+              type="button"
+              onclick={() => openDocumentFromHit(item.pin.package_id, item.pin.entry_path)}
+              style="background: none; border: none; color: #79b8ff; cursor: pointer; padding: 0; font-weight: 600;"
+            >
+              {item.pin.title}
+            </button>
+            <span style="opacity: 0.7;">{item.distance_km.toFixed(1)} km ({item.pin.lat.toFixed(3)}, {item.pin.lon.toFixed(3)})</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
 
   <section style="border: 1px solid #252a33; border-radius: 8px; padding: 1rem; display: grid; gap: 0.6rem;">
     <strong style="font-size: 0.92rem;">Personal Vault (Markdown + [[Backlinks]]) &amp; Offline Web Clipper</strong>
