@@ -33,3 +33,20 @@ To preserve ARK's compact installer size and low battery/CPU footprint across de
 ## 4. Typography (`assets/fonts/`)
 
 - Prefer system UI fonts or compact variable `.woff2` font files (`≤ 100 KB` per family) with Latin and Cyrillic coverage.
+
+---
+
+## 5. Offline Asset Gallery & Specification Audit
+
+Keep `assets/` free of generated HTML/JS bundles or helper scripts. To inspect all brand logos, SVG icons, Lottie micro-animations, and `RULES.md` compliance checks locally in a single self-contained HTML preview (written to gitignored `target/asset-gallery/index.html`):
+
+```bash
+# Build and open the interactive offline gallery in your browser:
+node tools/asset-gallery/generate.mjs --open
+
+# Or via npm from apps/ark-shell:
+npm --prefix apps/ark-shell run gallery
+
+# Run headless asset specification checks only:
+node tools/asset-gallery/generate.mjs --check
+```
