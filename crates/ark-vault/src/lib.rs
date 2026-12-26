@@ -12,7 +12,7 @@ use rusqlite::Connection;
 
 pub use annotations::{AnnotationKind, AnnotationRecord};
 pub use clipper::ClippedArticle;
-pub use notes::{BacklinkRecord, SavedNoteSummary};
+pub use notes::{BacklinkRecord, SavedNoteSummary, TrashedNoteSummary};
 
 pub const USER_VAULT_PACKAGE_ID: &str = "ark:pkg:user.vault";
 
@@ -37,6 +37,7 @@ impl PersonalVault {
         let content_dir = vault_root.join("content");
         fs::create_dir_all(content_dir.join("notes"))?;
         fs::create_dir_all(content_dir.join("clips"))?;
+        fs::create_dir_all(content_dir.join(".trash"))?;
 
         let db_path = vault_root.join("vault.sqlite");
         let conn = Connection::open(db_path)
@@ -108,7 +109,16 @@ impl PersonalVault {
                      created_unix INTEGER NOT NULL
                  );
 
-                 CREATE INDEX IF NOT EXISTS idx_annotations_doc ON annotations(package_id, entry_path);",
+                 CREATE INDEX IF NOT EXISTS idx_annotations_doc ON annotations(package_id, entry_path);
+
+                 CREATE TABLE IF NOT EXISTS vault_trash (
+                     trash_id TEXT PRIMARY KEY,
+                     original_entry_path TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     source_url TEXT,
+                     trashed_unix INTEGER NOT NULL
+                 );",
             )
             .map_err(|e| ArkError::CatalogFailure(format!("vault schema init failed: {e}")))?;
         Ok(())

@@ -1,9 +1,19 @@
 import { themeStore } from "./theme.svelte";
-import type { TileLeaf, TileNode, TileSplit, TileTab, ViewKind, WorkspaceDesktop } from "./types";
+import type {
+  FloatingWindow,
+  MiniToolId,
+  TileLeaf,
+  TileNode,
+  TileSplit,
+  TileTab,
+  ViewKind,
+  WorkspaceDesktop,
+} from "./types";
 
-const SESSION_KEY = "ark.workspace.session.v1";
+const SESSION_KEY = "ark.workspace.session.v2";
 
 let nextUid = 1;
+let topZ = 20;
 export function uid(prefix = "id"): string {
   nextUid += 1;
   return `${prefix}_${Date.now().toString(36)}_${nextUid.toString(36)}`;
@@ -20,7 +30,7 @@ export const VIEW_META: Record<ViewKind, { title: string; icon: string }> = {
   packages: { title: "Packages & Mirrors", icon: "nav-packages" },
   porter: { title: "ARK Porter", icon: "nav-porter" },
   console: { title: "ARK Console", icon: "tool-cyber" },
-  settings: { title: "Appearance & System", icon: "nav-settings" },
+  settings: { title: "Settings", icon: "nav-settings" },
 };
 
 export function createTab(
@@ -32,6 +42,7 @@ export function createTab(
     entryPath?: string;
     notePath?: string;
     initialQuery?: string;
+    miniTool?: MiniToolId;
   } = {},
 ): TileTab {
   const meta = VIEW_META[kind];
@@ -48,6 +59,7 @@ export function createTab(
     entryPath: opts.entryPath,
     notePath: opts.notePath,
     initialQuery: opts.initialQuery,
+    miniTool: opts.miniTool,
     history,
     historyIndex: history.length - 1,
   };
@@ -67,6 +79,7 @@ function createFreshDesktop(index: number, kind: ViewKind = "bridge"): Workspace
     },
     activeLeafId: leafId,
     zoomedLeafId: null,
+    floating: [],
   };
 }
 
@@ -140,13 +153,20 @@ function readStoredSession(): SavedSessionSummary | null {
       activeWorkspaceIndex?: number;
     };
     if (!Array.isArray(parsed.desktops) || parsed.desktops.length !== 4) return null;
-    const allTabs = parsed.desktops.flatMap((d) =>
-      collectLeaves(d.root).flatMap((l) => l.tabs),
-    );
+    for (const d of parsed.desktops) {
+      if (!Array.isArray(d.floating)) d.floating = [];
+    }
+    const allTabs = parsed.desktops.flatMap((d) => [
+      ...collectLeaves(d.root).flatMap((l) => l.tabs),
+      ...d.floating.map((f) => f.tab),
+    ]);
     const nonBridge = allTabs.filter((t) => t.kind !== "bridge");
     if (nonBridge.length === 0) return null;
     return {
-      tileCount: parsed.desktops.reduce((s, d) => s + collectLeaves(d.root).length, 0),
+      tileCount: parsed.desktops.reduce(
+        (s, d) => s + collectLeaves(d.root).length + d.floating.length,
+        0,
+      ),
       tabTitles: nonBridge.slice(0, 4).map((t) => t.title),
       desktops: parsed.desktops,
       activeWorkspaceIndex: parsed.activeWorkspaceIndex ?? 0,
@@ -198,7 +218,8 @@ class WorkspaceController {
     return this.desktops.some(
       (d, idx) =>
         idx > 0 &&
-        collectLeaves(d.root).some((l) => l.tabs.some((t) => t.kind !== "bridge")),
+        (d.floating.length > 0 ||
+          collectLeaves(d.root).some((l) => l.tabs.some((t) => t.kind !== "bridge"))),
     );
   }
 
@@ -211,9 +232,7 @@ class WorkspaceController {
           activeWorkspaceIndex: this.activeWorkspaceIndex,
         }),
       );
-    } catch {
-      // Ignore storage failures
-    }
+    } catch {}
   }
 
   restorePendingSession() {
@@ -248,10 +267,16 @@ class WorkspaceController {
       entryPath?: string;
       notePath?: string;
       initialQuery?: string;
+      miniTool?: MiniToolId;
       inNewTab?: boolean;
       inSplit?: "row" | "col";
+      inFloating?: boolean;
     } = {},
   ) {
+    if (opts.inFloating) {
+      this.spawnFloatingTab(createTab(kind, opts));
+      return;
+    }
     if (opts.inSplit) {
       const tab = createTab(kind, opts);
       this.splitLeaf(this.activeLeaf.id, opts.inSplit, tab);
@@ -264,11 +289,13 @@ class WorkspaceController {
         (t) =>
           t.kind === kind &&
           (kind !== "reader" ||
-            (t.packageId === opts.packageId && t.entryPath === opts.entryPath)),
+            (t.packageId === opts.packageId && t.entryPath === opts.entryPath)) &&
+          (kind !== "toolbox" || t.miniTool === opts.miniTool),
       );
       if (existing) {
         if (opts.notePath !== undefined) existing.notePath = opts.notePath;
         if (opts.initialQuery !== undefined) existing.initialQuery = opts.initialQuery;
+        if (opts.miniTool !== undefined) existing.miniTool = opts.miniTool;
         leaf.activeTabId = existing.id;
         this.saveSession();
         return;
@@ -295,8 +322,17 @@ class WorkspaceController {
     packageId: string,
     entryPath: string,
     title?: string,
-    mode: "current" | "tab" | "split" = "current",
+    mode: "current" | "tab" | "split" | "float" = "current",
   ) {
+    if (mode === "float") {
+      this.openView("reader", {
+        packageId,
+        entryPath,
+        title: title ?? (entryPath || packageId),
+        inFloating: true,
+      });
+      return;
+    }
     if (mode === "split") {
       this.openView("reader", {
         packageId,
@@ -342,7 +378,8 @@ class WorkspaceController {
   }
 
   updateTabTitle(tabId: string, title: string) {
-    for (const leaf of collectLeaves(this.currentDesktop.root)) {
+    const d = this.currentDesktop;
+    for (const leaf of collectLeaves(d.root)) {
       const t = leaf.tabs.find((x) => x.id === tabId);
       if (t && t.title !== title) {
         t.title = title;
@@ -352,6 +389,111 @@ class WorkspaceController {
         this.saveSession();
         return;
       }
+    }
+    const fl = d.floating.find((f) => f.tab.id === tabId);
+    if (fl && fl.tab.title !== title) {
+      fl.tab.title = title;
+      this.saveSession();
+    }
+  }
+
+  /** Reorders a tab within a tab bar or moves it to a specific slot in another tile's tab bar. */
+  reorderOrMoveTab(fromLeafId: string, tabId: string, toLeafId: string, insertIndex: number) {
+    const d = this.currentDesktop;
+    const srcLeaf = findLeaf(d.root, fromLeafId);
+    const dstLeaf = findLeaf(d.root, toLeafId);
+    if (!srcLeaf || !dstLeaf) return;
+
+    const oldIdx = srcLeaf.tabs.findIndex((t) => t.id === tabId);
+    if (oldIdx < 0) return;
+
+    if (fromLeafId === toLeafId) {
+      const [moved] = srcLeaf.tabs.splice(oldIdx, 1);
+      const bounded = Math.max(0, Math.min(srcLeaf.tabs.length, insertIndex));
+      srcLeaf.tabs.splice(bounded, 0, moved);
+      srcLeaf.activeTabId = moved.id;
+      this.saveSession();
+      return;
+    }
+
+    const movedTab = structuredClone($state.snapshot(srcLeaf.tabs[oldIdx]));
+    srcLeaf.tabs.splice(oldIdx, 1);
+    if (srcLeaf.tabs.length === 0) {
+      const pruned = removeLeafFromTree(d.root, fromLeafId);
+      if (pruned) d.root = pruned;
+    } else if (srcLeaf.activeTabId === tabId) {
+      srcLeaf.activeTabId = srcLeaf.tabs[Math.max(0, oldIdx - 1)].id;
+    }
+
+    const refreshedDst = findLeaf(d.root, toLeafId);
+    if (!refreshedDst) return;
+    const bounded = Math.max(0, Math.min(refreshedDst.tabs.length, insertIndex));
+    refreshedDst.tabs.splice(bounded, 0, movedTab);
+    refreshedDst.activeTabId = movedTab.id;
+    d.activeLeafId = refreshedDst.id;
+    this.saveSession();
+  }
+
+  /** Detaches an existing tile tab into a movable, resizable Inner Floating Window! */
+  popOutTabToFloating(leafId: string, tabId: string, x?: number, y?: number) {
+    const d = this.currentDesktop;
+    const leaf = findLeaf(d.root, leafId);
+    if (!leaf) return;
+    const idx = leaf.tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+
+    const detached = structuredClone($state.snapshot(leaf.tabs[idx]));
+    this.closeTab(leafId, tabId);
+    this.spawnFloatingTab(detached, x, y);
+  }
+
+  spawnFloatingTab(tab: TileTab, x?: number, y?: number, width = 520, height = 430) {
+    const d = this.currentDesktop;
+    topZ += 1;
+    const offset = (d.floating.length % 5) * 26;
+    const win: FloatingWindow = {
+      id: uid("float"),
+      tab,
+      x: x ?? 120 + offset,
+      y: y ?? 72 + offset,
+      width,
+      height,
+      zIndex: topZ,
+    };
+    d.floating.push(win);
+    this.saveSession();
+  }
+
+  focusFloating(winId: string) {
+    const win = this.currentDesktop.floating.find((f) => f.id === winId);
+    if (win) {
+      topZ += 1;
+      win.zIndex = topZ;
+    }
+  }
+
+  dockFloatingBackToTile(winId: string, asSplit = false) {
+    const d = this.currentDesktop;
+    const idx = d.floating.findIndex((f) => f.id === winId);
+    if (idx < 0) return;
+    const [win] = d.floating.splice(idx, 1);
+    const tab = structuredClone($state.snapshot(win.tab));
+    if (asSplit) {
+      this.splitLeaf(this.activeLeaf.id, "row", tab);
+    } else {
+      const leaf = this.activeLeaf;
+      leaf.tabs.push(tab);
+      leaf.activeTabId = tab.id;
+      this.saveSession();
+    }
+  }
+
+  closeFloating(winId: string) {
+    const d = this.currentDesktop;
+    const idx = d.floating.findIndex((f) => f.id === winId);
+    if (idx >= 0) {
+      d.floating.splice(idx, 1);
+      this.saveSession();
     }
   }
 
@@ -447,17 +589,24 @@ class WorkspaceController {
     targetLeafId: string,
     zone: "center" | "left" | "right" | "top" | "bottom",
   ) {
+    if (zone === "center") {
+      const dst = findLeaf(this.currentDesktop.root, targetLeafId);
+      if (dst) {
+        this.reorderOrMoveTab(fromLeafId, tabId, targetLeafId, dst.tabs.length);
+      }
+      return;
+    }
+
     const d = this.currentDesktop;
     const srcLeaf = findLeaf(d.root, fromLeafId);
     const dstLeaf = findLeaf(d.root, targetLeafId);
     if (!srcLeaf || !dstLeaf) return;
-    if (fromLeafId === targetLeafId && (zone === "center" || srcLeaf.tabs.length <= 1)) return;
+    if (fromLeafId === targetLeafId && srcLeaf.tabs.length <= 1) return;
 
     const tabIdx = srcLeaf.tabs.findIndex((t) => t.id === tabId);
     if (tabIdx < 0) return;
     const movedTab = structuredClone($state.snapshot(srcLeaf.tabs[tabIdx]));
 
-    // Remove from source first
     srcLeaf.tabs.splice(tabIdx, 1);
     if (srcLeaf.tabs.length === 0) {
       const pruned = removeLeafFromTree(d.root, fromLeafId);
@@ -469,15 +618,9 @@ class WorkspaceController {
     const refreshedTarget = findLeaf(d.root, targetLeafId);
     if (!refreshedTarget) return;
 
-    if (zone === "center") {
-      refreshedTarget.tabs.push(movedTab);
-      refreshedTarget.activeTabId = movedTab.id;
-      d.activeLeafId = refreshedTarget.id;
-    } else {
-      const dir = zone === "left" || zone === "right" ? "row" : "col";
-      const placeFirst = zone === "left" || zone === "top";
-      this.splitLeaf(refreshedTarget.id, dir, movedTab, placeFirst);
-    }
+    const dir = zone === "left" || zone === "right" ? "row" : "col";
+    const placeFirst = zone === "left" || zone === "top";
+    this.splitLeaf(refreshedTarget.id, dir, movedTab, placeFirst);
     this.saveSession();
   }
 }

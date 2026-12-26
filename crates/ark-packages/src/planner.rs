@@ -208,19 +208,19 @@ mod tests {
     #[test]
     fn calculates_graphics_style_budget_bars_and_flags_overflow() {
         let catalog = builtin_seed_catalog();
-        let tight_budget = ResourceBudget::preset(ResourceMode::Eco, 2_000_000_000);
+        let tight_budget = ResourceBudget::preset(ResourceMode::Eco, 8_000_000_000);
 
-        // DevDocs (~720 MB + 95 MB index) fits comfortably inside 2 GB storage & 128 MB Eco RAM
-        let devdocs = catalog
+        // iFixit (~4.26 GB + 160 MB index) fits comfortably inside 8 GB storage & 128 MB Eco RAM
+        let ifixit = catalog
             .iter()
-            .find(|m| m.package_id.as_str() == "ark:pkg:kiwix.devdocs.all")
+            .find(|m| m.package_id.as_str() == "ark:pkg:kiwix.ifixit.en")
             .cloned()
-            .expect("seed contains devdocs");
+            .expect("seed contains ifixit repair guides");
 
         let ok_plan = plan_installation_budget(
             &HashSet::new(),
             0,
-            std::slice::from_ref(&devdocs),
+            std::slice::from_ref(&ifixit),
             &[
                 OptionalModuleId::FullTextSearch,
                 OptionalModuleId::PersonalVault,
@@ -229,7 +229,7 @@ mod tests {
             &tight_budget,
             true,
         );
-        // Note: Eco staging default is 2GB / 5 = 400 MB, whereas DevDocs download is 720 MB!
+        // Note: Eco staging default is 8 GB / 5 = 1.6 GB, whereas iFixit download is 4.26 GB!
         // That accurately flags temporary staging overflow even when final storage fits!
         assert!(ok_plan.budget_report.storage.within_budget);
         assert!(ok_plan.budget_report.ram.within_budget);
@@ -238,11 +238,11 @@ mod tests {
 
         // With sufficient staging budget, plan succeeds cleanly
         let mut adjusted = tight_budget;
-        adjusted.staging_limit_bytes = 1_000_000_000;
+        adjusted.staging_limit_bytes = 5_000_000_000;
         let ready_plan = plan_installation_budget(
             &HashSet::new(),
             0,
-            &[devdocs],
+            &[ifixit],
             &[
                 OptionalModuleId::FullTextSearch,
                 OptionalModuleId::PersonalVault,
