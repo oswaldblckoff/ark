@@ -144,6 +144,19 @@ export interface SavedSessionSummary {
   activeWorkspaceIndex: number;
 }
 
+export type StageDropZone = "center" | "left" | "right" | "top" | "bottom" | "float";
+
+export interface PointerTabDrag {
+  fromLeafId: string;
+  tabId: string;
+  title: string;
+  icon: string;
+  clientX: number;
+  clientY: number;
+  hoverTabTarget: { leafId: string; insertIndex: number; highlightTabId?: string; side?: "left" | "right" } | null;
+  hoverStageTarget: { leafId: string; zone: StageDropZone } | null;
+}
+
 function readStoredSession(): SavedSessionSummary | null {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
@@ -186,7 +199,7 @@ class WorkspaceController {
   activeWorkspaceIndex = $state<number>(0);
   zenMode = $state<boolean>(false);
   pendingSession = $state<SavedSessionSummary | null>(null);
-  draggedTab = $state<{ fromLeafId: string; tabId: string } | null>(null);
+  pointerDrag = $state<PointerTabDrag | null>(null);
 
   constructor() {
     const stored = readStoredSession();
@@ -409,7 +422,8 @@ class WorkspaceController {
 
     if (fromLeafId === toLeafId) {
       const [moved] = srcLeaf.tabs.splice(oldIdx, 1);
-      const bounded = Math.max(0, Math.min(srcLeaf.tabs.length, insertIndex));
+      const adjusted = oldIdx < insertIndex ? insertIndex - 1 : insertIndex;
+      const bounded = Math.max(0, Math.min(srcLeaf.tabs.length, adjusted));
       srcLeaf.tabs.splice(bounded, 0, moved);
       srcLeaf.activeTabId = moved.id;
       this.saveSession();
@@ -587,9 +601,30 @@ class WorkspaceController {
     fromLeafId: string,
     tabId: string,
     targetLeafId: string,
-    zone: "center" | "left" | "right" | "top" | "bottom",
+    zone: StageDropZone,
+    dropX?: number,
+    dropY?: number,
   ) {
+    if (zone === "float") {
+      this.popOutTabToFloating(
+        fromLeafId,
+        tabId,
+        dropX !== undefined ? Math.max(20, dropX - 180) : undefined,
+        dropY !== undefined ? Math.max(44, dropY - 16) : undefined,
+      );
+      return;
+    }
+
     if (zone === "center") {
+      if (fromLeafId === targetLeafId) {
+        this.popOutTabToFloating(
+          fromLeafId,
+          tabId,
+          dropX !== undefined ? Math.max(20, dropX - 180) : undefined,
+          dropY !== undefined ? Math.max(44, dropY - 16) : undefined,
+        );
+        return;
+      }
       const dst = findLeaf(this.currentDesktop.root, targetLeafId);
       if (dst) {
         this.reorderOrMoveTab(fromLeafId, tabId, targetLeafId, dst.tabs.length);
@@ -601,11 +636,22 @@ class WorkspaceController {
     const srcLeaf = findLeaf(d.root, fromLeafId);
     const dstLeaf = findLeaf(d.root, targetLeafId);
     if (!srcLeaf || !dstLeaf) return;
-    if (fromLeafId === targetLeafId && srcLeaf.tabs.length <= 1) return;
 
     const tabIdx = srcLeaf.tabs.findIndex((t) => t.id === tabId);
     if (tabIdx < 0) return;
     const movedTab = structuredClone($state.snapshot(srcLeaf.tabs[tabIdx]));
+
+    if (fromLeafId === targetLeafId && srcLeaf.tabs.length <= 1) {
+      // Allow splitting even when dragging the sole open tab in a pane!
+      const freshHome = createTab("bridge");
+      srcLeaf.tabs = [freshHome];
+      srcLeaf.activeTabId = freshHome.id;
+      const dir = zone === "left" || zone === "right" ? "row" : "col";
+      const placeFirst = zone === "left" || zone === "top";
+      this.splitLeaf(srcLeaf.id, dir, movedTab, placeFirst);
+      this.saveSession();
+      return;
+    }
 
     srcLeaf.tabs.splice(tabIdx, 1);
     if (srcLeaf.tabs.length === 0) {

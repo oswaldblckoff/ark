@@ -446,7 +446,12 @@ fn download_verified_lan_file(
     let resume_offset = fs::metadata(&part_file).map(|m| m.len()).unwrap_or(0);
     let url = format!("{base_pair_url}/file/{}", entry.rel_path);
 
-    let mut req = ureq::get(&url);
+    let agent = ark_packages::build_native_tls_agent(
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        true,
+    );
+    let mut req = agent.get(&url);
     if resume_offset > 0 && resume_offset < entry.size_bytes {
         req = req.header("Range", &format!("bytes={resume_offset}-"));
     }
@@ -513,7 +518,12 @@ pub fn pull_bundle_over_lan(
     let dst_root = dest_data_root.as_ref();
     fs::create_dir_all(dst_root)?;
 
-    let mut resp = ureq::get(&manifest_url).call().map_err(|e| {
+    let agent = ark_packages::build_native_tls_agent(
+        Duration::from_secs(10),
+        Duration::from_secs(25),
+        true,
+    );
+    let mut resp = agent.get(&manifest_url).call().map_err(|e| {
         ArkError::TransferFailure(format!("failed to fetch LAN manifest {manifest_url}: {e}"))
     })?;
     let raw_json = resp

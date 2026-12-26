@@ -218,6 +218,7 @@
       <label class="slider-lbl">
         Budget Ceiling: <b>{customLimitGib} GiB</b>
         <input
+          name="pkg-budget-ceiling-gib"
           type="range"
           min="1"
           max="256"
@@ -256,6 +257,7 @@
       {#each MODULES as m}
         <label class="chk-chip">
           <input
+            name="pkg-mod-{m.id}"
             type="checkbox"
             checked={selectedMods.includes(m.id)}
             onchange={() => toggleMod(m.id)}
@@ -283,6 +285,7 @@
           <div class="cat-top">
             <label style="display:flex;align-items:center;gap:7px;font-weight:650">
               <input
+                name="pkg-select-{item.package_id}"
                 type="checkbox"
                 checked={selectedPkgs.includes(item.package_id)}
                 onchange={() => togglePkg(item.package_id)}
@@ -324,12 +327,13 @@
     </div>
 
     <div class="mirror-add">
-      <select bind:value={customMirrorPkg}>
+      <select name="custom-mirror-package" bind:value={customMirrorPkg}>
         {#each catalog as c}
           <option value={c.package_id}>{c.name}</option>
         {/each}
       </select>
       <input
+        name="custom-mirror-url"
         bind:value={customMirrorUrl}
         placeholder="Add custom https:// or file:/// USB mirror URL…"
         style="flex:1"

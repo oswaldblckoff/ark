@@ -241,10 +241,11 @@ impl MirrorCatalogStore {
 
     /// Downloads a remote JSON catalog feed over HTTP(S) and merges it into SQLite.
     pub fn refresh_feed_from_url(&self, url: &str) -> Result<usize, ArkError> {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build();
-        let agent: ureq::Agent = config.into();
+        let agent = crate::installer::build_native_tls_agent(
+            Duration::from_secs(15),
+            Duration::from_secs(25),
+            true,
+        );
         let mut resp = agent
             .get(url)
             .call()

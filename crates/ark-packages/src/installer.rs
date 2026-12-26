@@ -39,6 +39,27 @@ pub struct ActivatedPackage {
     pub resumed_from_bytes: u64,
 }
 
+/// Builds an HTTP/HTTPS `ureq::Agent` configured to use the OS native TLS stack
+/// (`Schannel` on Windows, `SecureTransport` on macOS/iOS, `OpenSSL` on Linux)
+/// with OS certificate verification and no artificial 60-second body cap on large `.zim` streams.
+pub fn build_native_tls_agent(
+    connect_timeout: Duration,
+    recv_response_timeout: Duration,
+    http_status_as_error: bool,
+) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_response(Some(recv_response_timeout))
+        .http_status_as_error(http_status_as_error)
+        .build();
+    config.into()
+}
+
 /// Streams a file in 64 KiB chunks to compute its lowercase hex SHA-256 digest using constant RAM.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, ArkError> {
     let mut file = File::open(path)?;
@@ -313,11 +334,7 @@ impl PackageInstaller {
             );
         }
 
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build();
-        let agent: ureq::Agent = config.into();
+        let agent = build_native_tls_agent(Duration::from_secs(15), Duration::from_secs(30), false);
 
         let mut req = agent.get(url);
         if resume_offset > 0 {
@@ -582,5 +599,43 @@ mod tests {
         assert!(activated.archive_path.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn https_native_tls_agent_starts_handshake_without_panicking() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls probe");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut header = [0u8; 3];
+            stream.read_exact(&mut header).expect("read tls record");
+            // Content type 22 = TLS Handshake, major version 3 = SSL3/TLS1.x
+            assert_eq!(&header[..2], &[22, 3], "expected TLS ClientHello record");
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ark_tls_probe_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let part_path = tmp.join("probe.zim.part");
+
+        let outcome = std::panic::catch_unwind(|| {
+            PackageInstaller::fetch_from_endpoint(
+                &format!("https://{addr}/probe.zim"),
+                &part_path,
+                0,
+                1024,
+            )
+        });
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(outcome.is_ok(), "HTTPS fetch must never panic on TLS setup");
+        assert!(outcome.expect("no panic").is_err());
     }
 }
