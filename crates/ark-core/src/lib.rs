@@ -296,10 +296,12 @@ impl ArkEngine {
         }
     }
 
-    pub fn install_overlay_manifest(
-        &mut self,
+    /// Validates storage & staging budgets and returns a cloneable `PackageInstaller`
+    /// so network transfers can run without holding a lock on `ArkEngine`.
+    pub fn prepare_overlay_install(
+        &self,
         manifest: &OverlayPackageManifest,
-    ) -> Result<ActivatedPackage, ArkError> {
+    ) -> Result<PackageInstaller, ArkError> {
         let installer = self.installer.clone().ok_or_else(|| {
             ArkError::TransferFailure(
                 "engine was initialized without a persistent data_root".into(),
@@ -321,8 +323,15 @@ impl ArkEngine {
                 limit: plan.budget_report.staging.limit_bytes,
             });
         }
+        Ok(installer)
+    }
 
-        let activated = installer.install_from_mirrors(manifest)?;
+    /// Registers, mounts, and indexes an already-downloaded & SHA-256-verified overlay package.
+    pub fn finalize_overlay_install(
+        &mut self,
+        manifest: &OverlayPackageManifest,
+        activated: &ActivatedPackage,
+    ) {
         let _ = self.mirror_store.record_mirror_outcome(
             &manifest.package_id,
             &activated.used_mirror_url,
@@ -360,7 +369,15 @@ impl ArkEngine {
             self.readers.insert(manifest.package_id.clone(), reader);
             let _ = self.index_package(&manifest.package_id, 500, false);
         }
+    }
 
+    pub fn install_overlay_manifest(
+        &mut self,
+        manifest: &OverlayPackageManifest,
+    ) -> Result<ActivatedPackage, ArkError> {
+        let installer = self.prepare_overlay_install(manifest)?;
+        let activated = installer.install_from_mirrors(manifest)?;
+        self.finalize_overlay_install(manifest, &activated);
         Ok(activated)
     }
 

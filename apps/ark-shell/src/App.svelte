@@ -16,6 +16,7 @@
   import TileTree from "./components/TileTree.svelte";
   import FloatingWindowLayer from "./components/FloatingWindowLayer.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import ArkIcon from "./components/ArkIcon.svelte";
 
   let snapshot = $state<EngineSnapshot | null>(null);
   let hardware = $state<HardwareTelemetry | null>(null);
@@ -109,9 +110,26 @@
         .catch(() => {});
     };
 
+    // Ensure every <input>, <select>, and <textarea> always carries a unique `name` attribute
+    // so Chromium / WebView2 DevTools never flags unnamed form controls.
+    let fieldSeq = 0;
+    const ensureNamedFormFields = () => {
+      const unnamed = document.querySelectorAll<HTMLElement>(
+        "input:not([name]):not([id]), select:not([name]):not([id]), textarea:not([name]):not([id])",
+      );
+      for (const el of unnamed) {
+        fieldSeq += 1;
+        el.setAttribute("name", `ark-field-${fieldSeq}`);
+      }
+    };
+    ensureNamedFormFields();
+    const formObserver = new MutationObserver(ensureNamedFormFields);
+    formObserver.observe(document.body, { childList: true, subtree: true });
+
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
+      formObserver.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("keydown", handleGlobalShortcuts);
     };
@@ -172,6 +190,16 @@
     onRefreshEngine={refreshEngine}
   />
 
+  {#if workspaceStore.pointerDrag}
+    <div
+      class="tab-drag-ghost"
+      style="left: {workspaceStore.pointerDrag.clientX + 12}px; top: {workspaceStore.pointerDrag.clientY + 12}px;"
+    >
+      <ArkIcon name={workspaceStore.pointerDrag.icon} size={13} motionTier="off" />
+      <span>{workspaceStore.pointerDrag.title}</span>
+    </div>
+  {/if}
+
   <CommandPalette
     open={omnibarOpen}
     {motionTier}
@@ -202,5 +230,25 @@
     min-height: 0;
     display: flex;
     overflow: hidden;
+  }
+  .tab-drag-ghost {
+    position: fixed;
+    z-index: 9999;
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: var(--ark-radius-sm);
+    background: var(--ark-bg-card);
+    color: var(--ark-ink);
+    border: 1.5px solid var(--ark-accent);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32);
+    font-size: 12px;
+    font-weight: 650;
+    max-width: 240px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>
