@@ -11,17 +11,7 @@
   } from "../lib/types";
   import ArkIcon from "./ArkIcon.svelte";
   import TileTree from "./TileTree.svelte";
-  import BridgeView from "../views/BridgeView.svelte";
-  import LibraryView from "../views/LibraryView.svelte";
-  import ReaderView from "../views/ReaderView.svelte";
-  import AtlasView from "../views/AtlasView.svelte";
-  import VaultView from "../views/VaultView.svelte";
-  import LearnView from "../views/LearnView.svelte";
-  import ToolboxView from "../views/ToolboxView.svelte";
-  import PackagesView from "../views/PackagesView.svelte";
-  import PorterView from "../views/PorterView.svelte";
-  import ConsoleView from "../views/ConsoleView.svelte";
-  import SettingsView from "../views/SettingsView.svelte";
+  import ViewRenderer from "./ViewRenderer.svelte";
 
   interface Props {
     node: TileNode;
@@ -51,6 +41,7 @@
 
   let splitContainer = $state<HTMLDivElement | null>(null);
   let snapZone = $state<"center" | "left" | "right" | "top" | "bottom" | null>(null);
+  let dropTabIndex = $state<number | null>(null);
 
   function beginResize(e: MouseEvent, splitId: string, direction: "row" | "col") {
     e.preventDefault();
@@ -90,10 +81,7 @@
 </script>
 
 {#if node.type === "split"}
-  <div
-    bind:this={splitContainer}
-    class="split-box split-{node.direction}"
-  >
+  <div bind:this={splitContainer} class="split-box split-{node.direction}">
     <div class="split-pane" style="flex: {node.ratio} 1 0%">
       <TileTree
         node={node.first}
@@ -133,44 +121,69 @@
 {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <section
-    class={["tile-leaf", workspaceStore.currentDesktop.activeLeafId === node.id && isMultiTile && "focused"]}
+    class={[
+      "tile-leaf",
+      workspaceStore.currentDesktop.activeLeafId === node.id && isMultiTile && "focused",
+    ]}
     onmousedown={() => workspaceStore.focusLeaf(node.id)}
-    ondragover={(e) => {
-      if (!workspaceStore.draggedTab) return;
-      e.preventDefault();
-      snapZone = computeDropZone(e, e.currentTarget as HTMLElement);
-    }}
-    ondragleave={(e) => {
-      if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) {
-        snapZone = null;
-      }
-    }}
-    ondrop={(e) => {
-      e.preventDefault();
-      const dragged = workspaceStore.draggedTab;
-      const zone = snapZone ?? "center";
-      snapZone = null;
-      workspaceStore.draggedTab = null;
-      if (dragged) {
-        workspaceStore.dropTabOnTarget(dragged.fromLeafId, dragged.tabId, node.id, zone);
-      }
-    }}
   >
     {#if !workspaceStore.zenMode}
-      <div class="tile-tabbar">
+      <div
+        class="tile-tabbar"
+        ondragover={(e) => {
+          if (!workspaceStore.draggedTab) return;
+          e.preventDefault();
+          snapZone = null;
+        }}
+        ondrop={(e) => {
+          if (!workspaceStore.draggedTab) return;
+          e.preventDefault();
+          const dragged = workspaceStore.draggedTab;
+          const targetIdx = dropTabIndex ?? node.tabs.length;
+          dropTabIndex = null;
+          workspaceStore.draggedTab = null;
+          workspaceStore.reorderOrMoveTab(dragged.fromLeafId, dragged.tabId, node.id, targetIdx);
+        }}
+      >
         <div class="tabs-scroll" role="tablist">
-          {#each node.tabs as tab}
+          {#each node.tabs as tab, tabIdx (tab.id)}
             <div
-              class={["tab-pill", tab.id === node.activeTabId && "active"]}
+              class={[
+                "tab-pill",
+                tab.id === node.activeTabId && "active",
+                dropTabIndex === tabIdx && "drop-target",
+              ]}
               draggable="true"
               role="tab"
               tabindex="0"
               aria-selected={tab.id === node.activeTabId}
-              ondragstart={() => {
+              ondragstart={(e) => {
+                // Essential for WebView2 / Chromium HTML5 drag activation!
+                e.dataTransfer?.setData("text/plain", tab.id);
+                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
                 workspaceStore.draggedTab = { fromLeafId: node.id, tabId: tab.id };
+              }}
+              ondragover={(e) => {
+                if (!workspaceStore.draggedTab) return;
+                e.preventDefault();
+                e.stopPropagation();
+                dropTabIndex = tabIdx;
+              }}
+              ondragleave={() => {
+                if (dropTabIndex === tabIdx) dropTabIndex = null;
+              }}
+              ondrop={(e) => {
+                if (!workspaceStore.draggedTab) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const dragged = workspaceStore.draggedTab;
+                dropTabIndex = null;
+                workspaceStore.draggedTab = null;
+                workspaceStore.reorderOrMoveTab(dragged.fromLeafId, dragged.tabId, node.id, tabIdx);
               }}
               ondragend={() => {
                 workspaceStore.draggedTab = null;
+                dropTabIndex = null;
                 snapZone = null;
               }}
               onclick={() => {
@@ -187,6 +200,17 @@
             >
               <ArkIcon name={tab.icon} size={13} {motionTier} />
               <span class="tab-label">{tab.title}</span>
+              <button
+                type="button"
+                class="tab-float"
+                title="Detach into Inner Floating Window"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  workspaceStore.popOutTabToFloating(node.id, tab.id);
+                }}
+              >
+                <ArkIcon name="ui-external-link" size={11} motionTier="off" />
+              </button>
               <button
                 type="button"
                 class="tab-close"
@@ -218,6 +242,13 @@
         </div>
 
         <div class="tile-controls">
+          <button
+            type="button"
+            title="Pop Out Active Tab as Inner Floating Window"
+            onclick={() => workspaceStore.popOutTabToFloating(node.id, node.activeTabId)}
+          >
+            <ArkIcon name="ui-external-link" size={13} {motionTier} />
+          </button>
           <button
             type="button"
             title="Split Right (Alt+\)"
@@ -252,43 +283,48 @@
       </div>
     {/if}
 
-    <div class="tile-stage">
+    <div
+      class="tile-stage"
+      ondragover={(e) => {
+        if (!workspaceStore.draggedTab) return;
+        e.preventDefault();
+        dropTabIndex = null;
+        snapZone = computeDropZone(e, e.currentTarget as HTMLElement);
+      }}
+      ondragleave={(e) => {
+        if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) {
+          snapZone = null;
+        }
+      }}
+      ondrop={(e) => {
+        if (!workspaceStore.draggedTab) return;
+        e.preventDefault();
+        const dragged = workspaceStore.draggedTab;
+        const zone = snapZone ?? "center";
+        snapZone = null;
+        workspaceStore.draggedTab = null;
+        workspaceStore.dropTabOnTarget(dragged.fromLeafId, dragged.tabId, node.id, zone);
+      }}
+    >
       {#if snapZone}
-        <div class="snap-indicator snap-{snapZone}"></div>
+        <div class="snap-indicator snap-{snapZone}">
+          <span>{snapZone === "center" ? "Move Tab Here" : `Split ${snapZone.toUpperCase()}`}</span>
+        </div>
       {/if}
 
       {#if (node.tabs.find((t) => t.id === node.activeTabId) ?? node.tabs[0])}
         {#each [node.tabs.find((t) => t.id === node.activeTabId) ?? node.tabs[0]] as activeTab (activeTab.id)}
-        {#if activeTab.kind === "bridge"}
-          <BridgeView {snapshot} {notes} {motionTier} {onOpenOmnibar} />
-        {:else if activeTab.kind === "library"}
-          <LibraryView {packages} {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "reader"}
-          <ReaderView tab={activeTab} {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "atlas"}
-          <AtlasView initialQuery={activeTab.initialQuery} {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "vault"}
-          <VaultView initialNotePath={activeTab.notePath} {notes} {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "learn"}
-          <LearnView {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "toolbox"}
-          <ToolboxView {motionTier} />
-        {:else if activeTab.kind === "packages"}
-          <PackagesView
+          <ViewRenderer
+            tab={activeTab}
             {snapshot}
             {hardware}
-            installed={packages}
+            {packages}
+            {notes}
             {motionTier}
+            {onOpenOmnibar}
             {onSetResourceMode}
             {onRefreshEngine}
           />
-        {:else if activeTab.kind === "porter"}
-          <PorterView installed={packages} {motionTier} {onRefreshEngine} />
-        {:else if activeTab.kind === "console"}
-          <ConsoleView {snapshot} {hardware} {onSetResourceMode} />
-        {:else if activeTab.kind === "settings"}
-          <SettingsView {motionTier} />
-        {/if}
         {/each}
       {/if}
     </div>
@@ -350,7 +386,7 @@
     border-color: var(--ark-accent);
   }
   .tile-tabbar {
-    height: 33px;
+    height: 34px;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -375,15 +411,21 @@
   .tab-pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 3px 6px 3px 9px;
+    gap: 5px;
+    padding: 3px 5px 3px 9px;
     border-radius: var(--ark-radius-sm);
     font-size: 12px;
     color: var(--ark-ink-muted);
-    cursor: pointer;
-    max-width: 195px;
+    cursor: grab;
+    max-width: 215px;
     flex-shrink: 0;
     border: 1px solid transparent;
+  }
+  .tab-pill:active {
+    cursor: grabbing;
+  }
+  .tab-pill.drop-target {
+    border-left: 2.5px solid var(--ark-accent);
   }
   .tab-pill:hover {
     color: var(--ark-ink);
@@ -400,13 +442,20 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .tab-float,
   .tab-close {
     padding: 2px;
-    opacity: 0.55;
+    opacity: 0;
     border-radius: 4px;
   }
+  .tab-pill:hover .tab-float,
+  .tab-pill:hover .tab-close,
+  .tab-pill.active .tab-close {
+    opacity: 0.65;
+  }
+  .tab-float:hover,
   .tab-close:hover {
-    opacity: 1;
+    opacity: 1 !important;
   }
   .new-tab-btn {
     padding: 4px;
@@ -455,13 +504,17 @@
   }
   .snap-indicator {
     position: absolute;
-    background: color-mix(in srgb, var(--ark-accent) 22%, transparent);
+    background: color-mix(in srgb, var(--ark-accent) 18%, transparent);
     border: 2px dashed var(--ark-accent);
     border-radius: var(--ark-radius-sm);
     pointer-events: none;
     z-index: 25;
+    display: grid;
+    place-items: center;
+    font-weight: 650;
+    font-size: 12.5px;
   }
-  .snap-center { inset: 10px; }
+  .snap-center { inset: 12px; }
   .snap-left { top: 8px; bottom: 8px; left: 8px; width: 45%; }
   .snap-right { top: 8px; bottom: 8px; right: 8px; width: 45%; }
   .snap-top { top: 8px; left: 8px; right: 8px; height: 45%; }

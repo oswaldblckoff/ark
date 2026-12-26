@@ -5,7 +5,7 @@ use ark_core::{
     InstalledPackageRecord, StorageRootProbe, ThermalState, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
-use ark_graph::{GraphSubgraph, PathStep};
+use ark_graph::{GraphNode, GraphSubgraph, PathStep};
 use ark_learn::{
     CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest, QuizGradeReport,
     ReviewRating,
@@ -28,6 +28,7 @@ use ark_toolbox::{
 use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
+    TrashedNoteSummary,
 };
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
@@ -166,17 +167,40 @@ fn set_custom_budget_limits(
 }
 
 #[tauri::command]
-fn install_overlay_package(
-    manifest: OverlayPackageManifest,
-    state: State<'_, AppState>,
+async fn install_overlay_package(
+    package_id: Option<String>,
+    manifest: Option<OverlayPackageManifest>,
+    app: tauri::AppHandle,
 ) -> Result<ActivatedPackage, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
-    guard
-        .install_overlay_manifest(&manifest)
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let resolved_manifest = if let Some(m) = manifest {
+            m
+        } else if let Some(raw_id) = package_id {
+            let parsed_id = PackageId::parse(raw_id).map_err(|e| e.to_string())?;
+            let guard = state
+                .engine
+                .lock()
+                .map_err(|_| "engine state mutex poisoned".to_owned())?;
+            let catalog = guard.catalog_packages(None).map_err(|e| e.to_string())?;
+            catalog
+                .into_iter()
+                .find(|item| item.package_id == parsed_id)
+                .ok_or_else(|| format!("package '{}' not found in mirror catalog", parsed_id))?
+        } else {
+            return Err("either packageId or manifest must be provided".to_owned());
+        };
+
+        let mut guard = state
+            .engine
+            .lock()
+            .map_err(|_| "engine state mutex poisoned".to_owned())?;
+        guard
+            .install_overlay_manifest(&resolved_manifest)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("installer worker failed: {e}"))?
 }
 
 // --- Atlas Mode: Knowledge Graph & Offline PMTiles Maps Commands ---
@@ -223,6 +247,21 @@ fn explore_knowledge_graph(
             max_nodes.unwrap_or(40),
             include_candidates.unwrap_or(true),
         )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn suggest_graph_nodes(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<GraphNode>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .suggest_graph_nodes(&query, limit.unwrap_or(10))
         .map_err(|e| e.to_string())
 }
 
@@ -704,14 +743,60 @@ fn read_vault_note_raw(entry_path: String, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-fn delete_vault_note(entry_path: String, state: State<'_, AppState>) -> Result<(), String> {
+fn delete_vault_note(
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<TrashedNoteSummary, String> {
     let mut guard = state
         .engine
         .lock()
         .map_err(|_| "engine state mutex poisoned".to_owned())?;
     guard
-        .delete_vault_note(&entry_path)
+        .trash_vault_note(&entry_path)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_vault_trash(state: State<'_, AppState>) -> Result<Vec<TrashedNoteSummary>, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.list_trashed_vault_notes().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_vault_trash_item(
+    trash_id: String,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .restore_trashed_vault_note(&trash_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn purge_vault_trash_item(trash_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard
+        .purge_trashed_vault_note(&trash_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn empty_vault_trash_cmd(state: State<'_, AppState>) -> Result<usize, String> {
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    guard.empty_vault_trash().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1179,6 +1264,7 @@ pub fn run() {
             mount_pmtiles_map,
             list_mounted_maps,
             explore_knowledge_graph,
+            suggest_graph_nodes,
             explain_knowledge_path,
             review_candidate_edge,
             pin_document_coordinates,
@@ -1211,6 +1297,10 @@ pub fn run() {
             list_vault_notes,
             read_vault_note_raw,
             delete_vault_note,
+            list_vault_trash,
+            restore_vault_trash_item,
+            purge_vault_trash_item,
+            empty_vault_trash_cmd,
             list_all_flashcards_cmd,
             delete_flashcard_cmd,
             remove_installed_package,

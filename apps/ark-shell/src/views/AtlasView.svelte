@@ -13,9 +13,12 @@
 
   let { initialQuery = "", motionTier, onRefreshEngine }: Props = $props();
 
-  let centerQuery = $state("Welcome to ARK Ecosystem");
+  let centerQuery = $state("");
   let includeCandidates = $state(true);
   let subgraph = $state<GraphSubgraph | null>(null);
+  let suggestions = $state<GraphNode[]>([]);
+  let showSuggestions = $state(false);
+  let activeSuggestIdx = $state(0);
 
   let fromConcept = $state("Welcome to ARK Ecosystem");
   let toConcept = $state("Hybrid Tiling & Knowledge Graph");
@@ -23,35 +26,103 @@
 
   let mapId = $state("world.basemap");
   let mapPath = $state("");
-  let mountedMaps = $state<{ map_id: string; min_zoom: number; max_zoom: number; tile_format: string }[]>([]);
+  let mountedMaps = $state<
+    { map_id: string; min_zoom: number; max_zoom: number; tile_format: string }[]
+  >([]);
   let lat = $state(40.4093);
   let lon = $state(49.8671);
   let radiusKm = $state(120);
-  let nearby = $state<{ pin: { package_id: string; entry_path: string; title: string; lat: number; lon: number }; distance_km: number }[]>([]);
+  let nearby = $state<
+    {
+      pin: { package_id: string; entry_path: string; title: string; lat: number; lon: number };
+      distance_km: number;
+    }[]
+  >([]);
   let statusMsg = $state<string | null>(null);
 
-  async function loadGraph() {
-    if (!centerQuery.trim()) return;
+  async function loadGraph(overrideQuery?: string) {
+    const q = (overrideQuery ?? centerQuery).trim();
+    statusMsg = null;
+    showSuggestions = false;
     try {
-      subgraph = await invoke<GraphSubgraph>("explore_knowledge_graph", {
-        centerQuery: centerQuery.trim(),
+      const res = await invoke<GraphSubgraph>("explore_knowledge_graph", {
+        centerQuery: q,
         maxDepth: 2,
-        maxNodes: 40,
+        maxNodes: 42,
         includeCandidates,
       });
+      subgraph = res;
+      const centerNode = res.nodes.find((n) => n.node_id === res.center_id);
+      if (centerNode && !q) {
+        centerQuery = centerNode.label;
+      }
+      if (res.nodes.length === 0 && q) {
+        statusMsg = `No graph concepts matched "${q}". Try typing a shorter prefix.`;
+      }
     } catch (err) {
       statusMsg = String(err);
     }
   }
 
+  async function fetchSuggestions() {
+    try {
+      suggestions = await invoke<GraphNode[]>("suggest_graph_nodes", {
+        query: centerQuery.trim(),
+        limit: 8,
+      });
+      activeSuggestIdx = 0;
+      showSuggestions = suggestions.length > 0;
+    } catch {
+      suggestions = [];
+    }
+  }
+
+  function pickSuggestion(node: GraphNode) {
+    centerQuery = node.label;
+    showSuggestions = false;
+    void loadGraph(node.label);
+  }
+
+  function handleQueryKeydown(e: KeyboardEvent) {
+    if (showSuggestions && suggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        activeSuggestIdx = (activeSuggestIdx + 1) % suggestions.length;
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        activeSuggestIdx = (activeSuggestIdx - 1 + suggestions.length) % suggestions.length;
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        pickSuggestion(suggestions[activeSuggestIdx]);
+        return;
+      }
+      if (e.key === "Escape") {
+        showSuggestions = false;
+        return;
+      }
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void loadGraph();
+    }
+  }
+
   async function explainConnection() {
     if (!fromConcept.trim() || !toConcept.trim()) return;
+    statusMsg = null;
     try {
       pathSteps = await invoke<PathStep[]>("explain_knowledge_path", {
         fromQuery: fromConcept.trim(),
         toQuery: toConcept.trim(),
         maxHops: 5,
       });
+      if (pathSteps.length === 0) {
+        statusMsg = "No direct or multi-hop graph path found between those two concepts.";
+      }
     } catch (err) {
       statusMsg = String(err);
     }
@@ -68,12 +139,17 @@
   }
 
   function selectNode(node: GraphNode) {
-    if (node.package_id && node.entry_path) {
+    if (node.node_id === subgraph?.center_id && node.package_id && node.entry_path) {
       workspaceStore.openDocument(node.package_id, node.entry_path, node.label, "split");
-    } else {
-      centerQuery = node.label;
-      void loadGraph();
+      return;
     }
+    if (node.package_id && node.entry_path && node.node_id !== subgraph?.center_id) {
+      centerQuery = node.label;
+      void loadGraph(node.label);
+      return;
+    }
+    centerQuery = node.label;
+    void loadGraph(node.label);
   }
 
   async function searchGeoNearby() {
@@ -104,8 +180,10 @@
   }
 
   $effect(() => {
-    if (initialQuery) centerQuery = initialQuery;
-    void loadGraph();
+    if (initialQuery) {
+      centerQuery = initialQuery;
+    }
+    void loadGraph(initialQuery || "");
     void searchGeoNearby();
   });
 </script>
@@ -118,22 +196,77 @@
         <strong>Hybrid Knowledge Graph</strong>
       </div>
       <label class="cand-toggle">
-        <input type="checkbox" bind:checked={includeCandidates} onchange={loadGraph} />
+        <input type="checkbox" bind:checked={includeCandidates} onchange={() => loadGraph()} />
         Auto-discovered candidate links
       </label>
     </div>
 
-    <div class="bar-row">
-      <input
-        bind:value={centerQuery}
-        onkeydown={(e) => e.key === "Enter" && loadGraph()}
-        placeholder="Center concept or article title…"
-        style="flex:1"
-      />
-      <button type="button" class="ark-btn-primary" onclick={loadGraph}>
+    <div class="bar-row search-wrap">
+      <div class="autocomplete-host">
+        <input
+          bind:value={centerQuery}
+          onfocus={fetchSuggestions}
+          oninput={fetchSuggestions}
+          onblur={() => setTimeout(() => (showSuggestions = false), 160)}
+          onkeydown={handleQueryKeydown}
+          placeholder="Search any concept prefix or substring (e.g. MA, MAİ, Tiling, ARK)…"
+          style="width:100%"
+        />
+
+        {#if showSuggestions && suggestions.length > 0}
+          <div class="suggest-dropdown">
+            {#each suggestions as item, idx}
+              <button
+                type="button"
+                class={["suggest-row", idx === activeSuggestIdx && "active"]}
+                onmousedown={(e) => {
+                  e.preventDefault();
+                  pickSuggestion(item);
+                }}
+              >
+                <ArkIcon
+                  name={item.kind === "personal_note"
+                    ? "src-note"
+                    : item.kind === "document"
+                      ? "src-book"
+                      : "node-concept"}
+                  size={13}
+                  {motionTier}
+                />
+                <span class="s-label">{item.label}</span>
+                <span class="s-kind ark-mono">{item.kind.replace("_", " ")}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <button type="button" class="ark-btn-primary" onclick={() => loadGraph()}>
         <ArkIcon name="act-search" size={14} {motionTier} />
         Explore
       </button>
+
+      {#if subgraph}
+        {#each [subgraph.nodes.find((n) => n.node_id === subgraph!.center_id)] as centerNode}
+          {#if centerNode && centerNode.package_id && centerNode.entry_path}
+            <button
+              type="button"
+              class="ark-btn"
+              title="Open Center Document in Split Reader"
+              onclick={() =>
+                workspaceStore.openDocument(
+                  centerNode.package_id!,
+                  centerNode.entry_path!,
+                  centerNode.label,
+                  "split",
+                )}
+            >
+              <ArkIcon name="src-book" size={14} {motionTier} />
+              Open Article
+            </button>
+          {/if}
+        {/each}
+      {/if}
     </div>
 
     {#if subgraph}
@@ -143,9 +276,19 @@
     <div class="why-box">
       <div class="bar-row">
         <ArkIcon name="act-explain-path" size={16} {motionTier} />
-        <input bind:value={fromConcept} placeholder="From concept…" style="flex:1" />
+        <input
+          bind:value={fromConcept}
+          onkeydown={(e) => e.key === "Enter" && explainConnection()}
+          placeholder="From concept (prefix ok)…"
+          style="flex:1"
+        />
         <span>→</span>
-        <input bind:value={toConcept} placeholder="To concept…" style="flex:1" />
+        <input
+          bind:value={toConcept}
+          onkeydown={(e) => e.key === "Enter" && explainConnection()}
+          placeholder="To concept (prefix ok)…"
+          style="flex:1"
+        />
         <button type="button" class="ark-btn" onclick={explainConnection}>
           Why Connected?
         </button>
@@ -154,9 +297,18 @@
         <div class="path-steps">
           {#each pathSteps as step}
             <div class="step-chip">
-              <b>{step.from_title}</b> → <b>{step.to_title}</b>
-              <span class="ark-mono">({step.origin} · {(step.confidence_permille / 10).toFixed(0)}%)</span>
-              <div style="font-size:11.5px;color:var(--ark-ink-muted)">{step.explanation}</div>
+              <div>
+                <b>{step.from_label}</b> → <b>{step.to_label}</b>
+                <span class="ark-mono" style="font-size:11.5px;color:var(--ark-ink-muted)">
+                  ({step.edge.relation} · {step.edge.origin}
+                  {#if step.edge.confidence !== null}
+                    · {(step.edge.confidence * 100).toFixed(0)}%
+                  {/if})
+                </span>
+              </div>
+              <div style="font-size:11.5px;color:var(--ark-ink-muted);margin-top:2px">
+                {step.edge.explanation}
+              </div>
             </div>
           {/each}
         </div>
@@ -188,7 +340,13 @@
       <ArkIcon name="map-locate" size={16} {motionTier} />
       <input type="number" step="0.01" bind:value={lat} placeholder="Lat" style="width:110px" />
       <input type="number" step="0.01" bind:value={lon} placeholder="Lon" style="width:110px" />
-      <input type="number" step="10" bind:value={radiusKm} placeholder="Radius km" style="width:105px" />
+      <input
+        type="number"
+        step="10"
+        bind:value={radiusKm}
+        placeholder="Radius km"
+        style="width:105px"
+      />
       <button type="button" class="ark-btn-primary" onclick={searchGeoNearby}>
         <ArkIcon name="map-pin" size={14} {motionTier} />
         Find Nearby Articles
@@ -259,6 +417,50 @@
     display: flex;
     align-items: center;
     gap: 5px;
+  }
+  .autocomplete-host {
+    position: relative;
+    flex: 1;
+    min-width: 220px;
+  }
+  .suggest-dropdown {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 4px);
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line-strong);
+    border-radius: var(--ark-radius-sm);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.25);
+    z-index: 30;
+    padding: 4px;
+    display: grid;
+    gap: 2px;
+  }
+  .suggest-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 5px;
+    text-align: left;
+    font-size: 12.5px;
+  }
+  .suggest-row.active,
+  .suggest-row:hover {
+    background: color-mix(in srgb, var(--ark-accent) 13%, var(--ark-bg-elev));
+  }
+  .s-label {
+    flex: 1;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .s-kind {
+    font-size: 10.5px;
+    color: var(--ark-ink-muted);
   }
   .why-box {
     border-top: 1px solid var(--ark-line);

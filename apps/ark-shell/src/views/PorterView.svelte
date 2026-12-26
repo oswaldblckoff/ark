@@ -1,34 +1,100 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import type { InstalledPackageRecord, MotionTier, OptionalModuleId } from "../lib/types";
+  import type {
+    HardwareTelemetry,
+    InstalledPackageRecord,
+    MotionTier,
+    OptionalModuleId,
+  } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
   interface Props {
     installed: InstalledPackageRecord[];
+    hardware: HardwareTelemetry | null;
     motionTier: MotionTier;
     onRefreshEngine: () => Promise<void>;
   }
 
-  let { installed, motionTier, onRefreshEngine }: Props = $props();
+  let { installed, hardware, motionTier, onRefreshEngine }: Props = $props();
 
-  type TargetDeviceClass = "mobile_android" | "mobile_ios" | "usb_portable" | "desktop" | "esp32_micro";
+  type TargetDeviceClass =
+    | "mobile_android"
+    | "mobile_ios"
+    | "usb_portable"
+    | "desktop"
+    | "esp32_micro";
 
-  const DEVICES: { id: TargetDeviceClass; label: string; sub: string; icon: string; defGib: number }[] = [
-    { id: "mobile_android", label: "Android Phone", sub: ".apk + Modules + Data", icon: "dev-mobile", defGib: 16 },
-    { id: "mobile_ios", label: "iOS / iPadOS", sub: "Mobile Knowledge Sync", icon: "dev-mobile", defGib: 16 },
-    { id: "usb_portable", label: "USB / SD Drive", sub: "Self-Seeding Ark Stick", icon: "dev-usb", defGib: 32 },
-    { id: "desktop", label: "Desktop PC", sub: "Win / macOS / Linux", icon: "dev-desktop", defGib: 64 },
-    { id: "esp32_micro", label: "ESP32 Micro", sub: "#![no_std] .arkmicro", icon: "dev-esp32", defGib: 0.125 },
+  const DEVICES: {
+    id: TargetDeviceClass;
+    label: string;
+    sub: string;
+    icon: string;
+    defGib: number;
+    ramMib: number;
+  }[] = [
+    {
+      id: "mobile_android",
+      label: "Android Phone",
+      sub: ".apk + Modules + Data",
+      icon: "dev-mobile",
+      defGib: 16,
+      ramMib: 512,
+    },
+    {
+      id: "mobile_ios",
+      label: "iOS / iPadOS",
+      sub: "Mobile Knowledge Sync",
+      icon: "dev-mobile",
+      defGib: 16,
+      ramMib: 512,
+    },
+    {
+      id: "usb_portable",
+      label: "USB / SD Stick",
+      sub: "Self-Seeding Ark Drive",
+      icon: "dev-usb",
+      defGib: 32,
+      ramMib: 512,
+    },
+    {
+      id: "desktop",
+      label: "Desktop PC",
+      sub: "Win / macOS / Linux",
+      icon: "dev-desktop",
+      defGib: 64,
+      ramMib: 1024,
+    },
+    {
+      id: "esp32_micro",
+      label: "ESP32 Micro",
+      sub: "#![no_std] .arkmicro",
+      icon: "dev-esp32",
+      defGib: 1,
+      ramMib: 0,
+    },
+  ];
+
+  const MODULE_OPTIONS: { id: OptionalModuleId; label: string; ramLabel: string }[] = [
+    { id: "full_text_search", label: "Full-Text Search (.arkidx)", ramLabel: "48 MiB RAM" },
+    { id: "personal_vault", label: "Personal Notes & Clipper", ramLabel: "16 MiB RAM" },
+    { id: "learn_flashcards", label: "ARK Learn (FSRS Cards)", ramLabel: "12 MiB RAM" },
+    { id: "offline_toolbox", label: "Offline Mini-Apps", ramLabel: "8 MiB RAM" },
+    { id: "knowledge_graph", label: "Knowledge Graph", ramLabel: "32 MiB RAM" },
+    { id: "offline_maps", label: "Offline Maps (PMTiles)", ramLabel: "24 MiB RAM" },
   ];
 
   let targetDevice = $state<TargetDeviceClass>("mobile_android");
   let limitGib = $state(16);
+  let microMib = $state(32);
+
   let includeInstaller = $state(true);
   let installerPath = $state("");
   let includeIndexes = $state(true);
   let includeVault = $state(true);
   let includeLearn = $state(true);
   let selectedPkgIds = $state<string[]>([]);
+  let didAutoInitPkgs = false;
+
   let enabledModules = $state<OptionalModuleId[]>([
     "full_text_search",
     "personal_vault",
@@ -37,35 +103,108 @@
   ]);
 
   let preview = $state<{
+    installer_bytes: number;
+    archives_bytes: number;
+    indexes_bytes: number;
+    personal_data_bytes: number;
     total_bundle_bytes: number;
     estimated_target_ram_bytes: number;
-    storage_meter: { utilization_permille: number; within_budget: boolean };
-    ram_meter: { utilization_permille: number; within_budget: boolean };
+    storage_meter: { used_bytes: number; limit_bytes: number; utilization_permille: number; within_budget: boolean };
+    ram_meter: { used_bytes: number; limit_bytes: number; utilization_permille: number; within_budget: boolean };
     fits_target: boolean;
     warnings: string[];
   } | null>(null);
 
   let exportDir = $state("");
   let importDir = $state("");
-  let lanSession = $state<{ pairing_url: string; manifest_url: string; pairing_token: string } | null>(null);
+  let lanSession = $state<{
+    pairing_url: string;
+    manifest_url: string;
+    pairing_token: string;
+  } | null>(null);
   let pullUrl = $state("");
 
   // ESP32 .arkmicro compiler & simulator
   let microOut = $state("");
-  let microMib = $state(32);
   let microPreviewKey = $state("Welcome to ARK Ecosystem");
   let microEinkText = $state("");
   let status = $state<string | null>(null);
 
+  const exportablePackages = $derived(
+    installed.filter((p) => p.id !== "ark:pkg:user.vault"),
+  );
+
+  // Auto-select mounted archives on first load so package sizing isn't 0
+  $effect(() => {
+    if (!didAutoInitPkgs && exportablePackages.length > 0) {
+      didAutoInitPkgs = true;
+      selectedPkgIds = exportablePackages.map((p) => p.id);
+      void refreshPreview();
+    }
+  });
+
   function fmt(b: number): string {
     if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GiB`;
     if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MiB`;
-    return `${Math.max(1, Math.round(b / 1024))} KiB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KiB`;
+    return `${b} B`;
+  }
+
+  function selectTargetDevice(devId: TargetDeviceClass) {
+    targetDevice = devId;
+    const meta = DEVICES.find((d) => d.id === devId);
+    if (devId === "esp32_micro") {
+      includeInstaller = false;
+      includeIndexes = false;
+      includeLearn = false;
+      enabledModules = [];
+    } else {
+      if (meta) limitGib = meta.defGib;
+      if (enabledModules.length === 0) {
+        includeInstaller = true;
+        includeIndexes = true;
+        includeLearn = true;
+        enabledModules = [
+          "full_text_search",
+          "personal_vault",
+          "learn_flashcards",
+          "offline_toolbox",
+        ];
+      }
+    }
+    void refreshPreview();
+  }
+
+  function togglePackage(id: string) {
+    selectedPkgIds = selectedPkgIds.includes(id)
+      ? selectedPkgIds.filter((x) => x !== id)
+      : [...selectedPkgIds, id];
+    void refreshPreview();
+  }
+
+  function toggleModule(id: OptionalModuleId) {
+    enabledModules = enabledModules.includes(id)
+      ? enabledModules.filter((x) => x !== id)
+      : [...enabledModules, id];
+    if (id === "full_text_search") {
+      includeIndexes = enabledModules.includes("full_text_search");
+    }
+    void refreshPreview();
   }
 
   function buildSelectionPayload() {
-    const pkgs = installed
-      .filter((p) => p.id !== "ark:pkg:user.vault" && selectedPkgIds.includes(p.id))
+    const isMicro = targetDevice === "esp32_micro";
+    const storageLimitBytes = isMicro
+      ? Math.round(microMib * 1024 ** 2)
+      : Math.round(limitGib * 1024 ** 3);
+    const ramLimitBytes = isMicro
+      ? 64 * 1024
+      : targetDevice === "desktop"
+        ? 1024 * 1024 ** 2
+        : 512 * 1024 ** 2;
+
+    const pkgs = exportablePackages
+      .filter((p) => selectedPkgIds.includes(p.id))
       .map((p) => ({
         package_id: p.id,
         name: p.display_name,
@@ -77,28 +216,32 @@
         archive_source_path: null,
         index_source_dir: null,
       }));
+
     return {
       profile_id: `ark:profile:porter.${targetDevice}`,
       profile_name: `ARK ${targetDevice} Bundle`,
       target_device: targetDevice,
-      target_storage_limit_bytes: Math.round(limitGib * 1024 ** 3),
-      target_ram_limit_bytes: targetDevice === "esp32_micro" ? 64 * 1024 : 512 * 1024 ** 2,
-      app_installer: includeInstaller
-        ? {
-            target_class: targetDevice,
-            file_name:
-              targetDevice === "mobile_android" ? "ark-android-arm64.apk" : "ark-portable-installer.bin",
-            version: "0.1.0",
-            size_bytes: installerPath.trim() ? 10 * 1024 ** 2 : 9 * 1024 ** 2,
-            source_path: installerPath.trim() || null,
-          }
-        : null,
-      enabled_modules: enabledModules,
+      target_storage_limit_bytes: storageLimitBytes,
+      target_ram_limit_bytes: ramLimitBytes,
+      app_installer:
+        !isMicro && includeInstaller
+          ? {
+              target_class: targetDevice,
+              file_name:
+                targetDevice === "mobile_android"
+                  ? "ark-android-arm64.apk"
+                  : "ark-portable-installer.bin",
+              version: "0.1.0",
+              size_bytes: 9 * 1024 ** 2,
+              source_path: installerPath.trim() || null,
+            }
+          : null,
+      enabled_modules: isMicro ? [] : enabledModules,
       packages: pkgs,
-      include_prebuilt_indexes: includeIndexes,
+      include_prebuilt_indexes: !isMicro && includeIndexes,
       include_personal_vault: includeVault,
-      estimated_vault_bytes: 2 * 1024 ** 2,
-      include_learn_progress: includeLearn,
+      estimated_vault_bytes: isMicro ? 256 * 1024 : 2 * 1024 ** 2,
+      include_learn_progress: !isMicro && includeLearn,
       estimated_learn_bytes: 512 * 1024,
     };
   }
@@ -114,7 +257,10 @@
   }
 
   async function exportBundle() {
-    if (!exportDir.trim()) return;
+    if (!exportDir.trim()) {
+      status = "Enter a destination folder or USB drive path first.";
+      return;
+    }
     try {
       const sel = buildSelectionPayload();
       if (sel.app_installer && !sel.app_installer.source_path) {
@@ -132,7 +278,10 @@
   }
 
   async function startWifiTransfer() {
-    if (!exportDir.trim()) return;
+    if (!exportDir.trim()) {
+      status = "Choose a staging/export folder path first to serve over Wi-Fi.";
+      return;
+    }
     try {
       await exportBundle();
       lanSession = await invoke("start_porter_lan_server", {
@@ -181,17 +330,21 @@
   }
 
   async function compileMicro() {
-    if (!microOut.trim()) return;
+    if (!microOut.trim()) {
+      status = "Specify an output .arkmicro file path (e.g. ./ark-micro.arkmicro).";
+      return;
+    }
     try {
-      const rep = await invoke<{ entry_count: number; final_file_bytes: number; crc32_hex: string }>(
-        "compile_esp32_arkmicro",
-        {
-          packageIds: selectedPkgIds,
-          includeVault: true,
-          sdBudgetBytes: Math.round(microMib * 1024 ** 2),
-          outputPath: microOut.trim(),
-        },
-      );
+      const rep = await invoke<{
+        entry_count: number;
+        final_file_bytes: number;
+        crc32_hex: string;
+      }>("compile_esp32_arkmicro", {
+        packageIds: selectedPkgIds,
+        includeVault,
+        sdBudgetBytes: Math.round(microMib * 1024 ** 2),
+        outputPath: microOut.trim(),
+      });
       status = `Compiled ESP32 .arkmicro: ${rep.entry_count} articles (${fmt(rep.final_file_bytes)}, CRC32 ${rep.crc32_hex})`;
       const eink = await invoke<{ title: string; page_text: string; total_pages: number }>(
         "preview_esp32_eink_page",
@@ -212,21 +365,35 @@
   $effect(() => {
     void refreshPreview();
   });
+
+  function pctOfLimit(bytes: number, limit: number): number {
+    if (limit <= 0) return 0;
+    return Math.min(100, (bytes / limit) * 100);
+  }
 </script>
 
 <div class="porter-page">
   <section class="panel">
-    <strong>1. Select Target Device &amp; Resource Limit Bar</strong>
+    <div class="panel-top">
+      <div>
+        <strong>1. Target Device &amp; Capacity Budget</strong>
+        <div class="sub-hint">
+          Pick the device you are transferring to and fit your chosen knowledge packages inside its storage bar.
+        </div>
+      </div>
+      {#if hardware}
+        <span class="ark-mono host-chip">
+          This PC Free Disk: {fmt(hardware.free_disk_bytes)}
+        </span>
+      {/if}
+    </div>
+
     <div class="dev-grid">
       {#each DEVICES as d}
         <button
           type="button"
           class={["dev-card", targetDevice === d.id && "active"]}
-          onclick={() => {
-            targetDevice = d.id;
-            limitGib = d.defGib;
-            void refreshPreview();
-          }}
+          onclick={() => selectTargetDevice(d.id)}
         >
           <ArkIcon name={d.icon} size={22} {motionTier} />
           <div>
@@ -237,76 +404,227 @@
       {/each}
     </div>
 
-    <div class="bar-config">
-      <label style="display:flex;align-items:center;gap:8px">
-        Target Storage Bar: <b>{limitGib >= 1 ? `${limitGib} GiB` : `${Math.round(limitGib * 1024)} MiB`}</b>
+    <div class="budget-stage">
+      {#if targetDevice === "esp32_micro"}
+        <div class="slider-header">
+          <span>ESP32 SD / Flash Budget: <b>{microMib} MiB</b></span>
+          <div class="quick-caps">
+            {#each [8, 16, 32, 64, 128, 256] as cap}
+              <button
+                type="button"
+                class={["cap-pill ark-mono", microMib === cap && "active"]}
+                onclick={() => {
+                  microMib = cap;
+                  void refreshPreview();
+                }}
+              >
+                {cap}M
+              </button>
+            {/each}
+          </div>
+        </div>
         <input
           type="range"
-          min="0.125"
+          min="4"
+          max="512"
+          step="4"
+          bind:value={microMib}
+          oninput={refreshPreview}
+        />
+      {:else}
+        <div class="slider-header">
+          <span>Target Storage Limit: <b>{limitGib} GiB</b></span>
+          <div class="quick-caps">
+            {#each [4, 8, 16, 32, 64, 128] as cap}
+              <button
+                type="button"
+                class={["cap-pill ark-mono", limitGib === cap && "active"]}
+                onclick={() => {
+                  limitGib = cap;
+                  void refreshPreview();
+                }}
+              >
+                {cap} GB
+              </button>
+            {/each}
+          </div>
+        </div>
+        <input
+          type="range"
+          min="2"
           max="128"
-          step="0.125"
+          step="1"
           bind:value={limitGib}
           oninput={refreshPreview}
         />
-      </label>
+      {/if}
 
       {#if preview}
-        <div class="target-meter">
+        <div class="segmented-meter">
           <div class="meter-head">
-            <span>Projected Bundle: <b>{fmt(preview.total_bundle_bytes)}</b></span>
-            <span class="ark-mono" style="color: {preview.fits_target ? 'var(--ark-ok)' : 'var(--ark-danger)'}">
-              {(preview.storage_meter.utilization_permille / 10).toFixed(1)}% · {preview.fits_target ? "FITS TARGET" : "OVER LIMIT"}
+            <span>
+              Total Selected: <b>{fmt(preview.total_bundle_bytes)}</b> of{" "}
+              <b>{fmt(preview.storage_meter.limit_bytes)}</b>
+            </span>
+            <span
+              class="fit-badge ark-mono"
+              style="color: {preview.fits_target ? 'var(--ark-ok)' : 'var(--ark-danger)'}"
+            >
+              {(preview.storage_meter.utilization_permille / 10).toFixed(1)}% ·{" "}
+              {preview.fits_target ? "FITS TARGET ✓" : "OVER BUDGET !"}
             </span>
           </div>
-          <div class="track">
+
+          <div class="seg-track">
             <div
-              class={["fill", !preview.fits_target && "over"]}
-              style="width: {Math.min(100, preview.storage_meter.utilization_permille / 10)}%"
+              class="seg seg-app"
+              style="width: {pctOfLimit(preview.installer_bytes, preview.storage_meter.limit_bytes)}%"
+              title="App Installer: {fmt(preview.installer_bytes)}"
+            ></div>
+            <div
+              class="seg seg-arch"
+              style="width: {pctOfLimit(preview.archives_bytes, preview.storage_meter.limit_bytes)}%"
+              title="Knowledge Archives: {fmt(preview.archives_bytes)}"
+            ></div>
+            <div
+              class="seg seg-idx"
+              style="width: {pctOfLimit(preview.indexes_bytes, preview.storage_meter.limit_bytes)}%"
+              title="Search Indexes: {fmt(preview.indexes_bytes)}"
+            ></div>
+            <div
+              class="seg seg-vault"
+              style="width: {pctOfLimit(preview.personal_data_bytes, preview.storage_meter.limit_bytes)}%"
+              title="Vault & Flashcards: {fmt(preview.personal_data_bytes)}"
             ></div>
           </div>
+
+          <div class="seg-legend">
+            <span><i class="dot seg-app"></i> App: {fmt(preview.installer_bytes)}</span>
+            <span><i class="dot seg-arch"></i> Archives: {fmt(preview.archives_bytes)}</span>
+            <span><i class="dot seg-idx"></i> Indexes: {fmt(preview.indexes_bytes)}</span>
+            <span><i class="dot seg-vault"></i> Vault/Learn: {fmt(preview.personal_data_bytes)}</span>
+            <span class="ram-readout ark-mono">
+              Est. Target RAM: {fmt(preview.estimated_target_ram_bytes)} / {fmt(preview.ram_meter.limit_bytes)}
+            </span>
+          </div>
+
+          {#if preview.warnings.length > 0}
+            <div class="warn-list">
+              {#each preview.warnings as w}
+                <div>⚠ {w}</div>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
+  </section>
 
-    <div class="checks">
-      <label class="chk">
-        <input type="checkbox" bind:checked={includeInstaller} onchange={refreshPreview} />
-        Bundle ARK Program Installer (.apk / binary)
-      </label>
-      <label class="chk">
-        <input type="checkbox" bind:checked={includeIndexes} onchange={refreshPreview} />
-        Pre-built .arkidx Search Indexes (saves phone battery)
-      </label>
-      <label class="chk">
-        <input type="checkbox" bind:checked={includeVault} onchange={refreshPreview} />
-        Personal Markdown Vault &amp; Web Clips
-      </label>
-      <label class="chk">
-        <input type="checkbox" bind:checked={includeLearn} onchange={refreshPreview} />
-        FSRS Flashcards &amp; Offline Courses
-      </label>
+  <section class="panel">
+    <div class="two-col-picker">
+      <div class="picker-col">
+        <div class="col-header">
+          <strong>2. Knowledge Packages ({selectedPkgIds.length}/{exportablePackages.length})</strong>
+          {#if exportablePackages.length > 0}
+            <button
+              type="button"
+              class="ark-btn"
+              style="font-size:11px;padding:2px 8px"
+              onclick={() => {
+                selectedPkgIds =
+                  selectedPkgIds.length === exportablePackages.length
+                    ? []
+                    : exportablePackages.map((p) => p.id);
+                void refreshPreview();
+              }}
+            >
+              {selectedPkgIds.length === exportablePackages.length ? "Clear All" : "Select All"}
+            </button>
+          {/if}
+        </div>
+
+        {#if exportablePackages.length === 0}
+          <div class="empty-pkgs">
+            No external archives downloaded yet. Personal Vault notes can still be transferred, or download Kiwix packages in <b>Packages &amp; Mirrors</b>.
+          </div>
+        {:else}
+          <div class="check-list">
+            {#each exportablePackages as pkg}
+              <label class="item-chk">
+                <input
+                  type="checkbox"
+                  checked={selectedPkgIds.includes(pkg.id)}
+                  onchange={() => togglePackage(pkg.id)}
+                />
+                <span class="item-name">{pkg.display_name}</span>
+                <span class="ark-mono item-size">{fmt(pkg.archive_bytes)}</span>
+              </label>
+            {/each}
+          </div>
+        {/if}
+
+        <label class="item-chk" style="margin-top:4px">
+          <input type="checkbox" bind:checked={includeVault} onchange={refreshPreview} />
+          <span class="item-name">Personal Markdown Vault &amp; Web Clips</span>
+          <span class="ark-mono item-size">{targetDevice === "esp32_micro" ? "~256 KiB" : "~2.0 MiB"}</span>
+        </label>
+      </div>
+
+      {#if targetDevice !== "esp32_micro"}
+        <div class="picker-col">
+          <div class="col-header">
+            <strong>3. Included App &amp; Engine Modules</strong>
+          </div>
+
+          <div class="check-list">
+            <label class="item-chk">
+              <input type="checkbox" bind:checked={includeInstaller} onchange={refreshPreview} />
+              <span class="item-name">Bundle ARK Program Installer (.apk / binary)</span>
+              <span class="ark-mono item-size">~9.0 MiB</span>
+            </label>
+
+            {#each MODULE_OPTIONS as mod}
+              <label class="item-chk">
+                <input
+                  type="checkbox"
+                  checked={enabledModules.includes(mod.id)}
+                  onchange={() => toggleModule(mod.id)}
+                />
+                <span class="item-name">{mod.label}</span>
+                <span class="ark-mono item-size">{mod.ramLabel}</span>
+              </label>
+            {/each}
+          </div>
+
+          {#if includeInstaller}
+            <input
+              bind:value={installerPath}
+              placeholder="Optional path to local ARK installer (.apk / .exe)…"
+              style="font-size:12px"
+            />
+          {/if}
+        </div>
+      {/if}
     </div>
-
-    {#if includeInstaller}
-      <input
-        bind:value={installerPath}
-        placeholder="Optional path to cached ARK installer (.apk / .exe / .AppImage) to embed in bundle…"
-      />
-    {/if}
   </section>
 
   {#if targetDevice === "esp32_micro"}
     <section class="panel">
       <div style="display:flex;align-items:center;gap:8px">
         <ArkIcon name="dev-esp32" size={18} {motionTier} />
-        <strong>ESP32 #![no_std] .arkmicro Compiler &amp; E-Ink Simulator</strong>
+        <strong>3. ESP32 #![no_std] .arkmicro Compiler &amp; E-Ink Simulator</strong>
       </div>
       <div class="row">
-        <label>
-          SD Budget: <b>{microMib} MiB</b>
-          <input type="range" min="1" max="512" bind:value={microMib} />
-        </label>
-        <input bind:value={microOut} placeholder="Output .arkmicro file path (e.g. D:/ark.arkmicro)" style="flex:1" />
+        <input
+          bind:value={microOut}
+          placeholder="Output .arkmicro file path (e.g. D:/ark.arkmicro)"
+          style="flex:1"
+        />
+        <input
+          bind:value={microPreviewKey}
+          placeholder="Article title to preview on E-Ink…"
+          style="width:230px"
+        />
         <button type="button" class="ark-btn-primary" onclick={compileMicro}>
           Compile .arkmicro
         </button>
@@ -317,9 +635,13 @@
     </section>
   {:else}
     <section class="panel">
-      <strong>2. Transfer via USB / SD Folder or Local Wi-Fi Pairing</strong>
+      <strong>4. Transfer via USB / SD Folder or Local Wi-Fi Pairing</strong>
       <div class="row">
-        <input bind:value={exportDir} placeholder="Export folder / USB stick path…" style="flex:1" />
+        <input
+          bind:value={exportDir}
+          placeholder="Destination USB drive or folder path…"
+          style="flex:1"
+        />
         <button type="button" class="ark-btn" onclick={exportBundle}>
           <ArkIcon name="act-export" size={15} {motionTier} />
           Export to USB
@@ -334,7 +656,9 @@
         <div class="lan-box">
           <div>
             <strong>Wi-Fi Pairing Portal Live (Zero Internet Required)</strong>
-            <div class="ark-mono" style="font-size:12.5px;margin-top:3px">{lanSession.pairing_url}</div>
+            <div class="ark-mono" style="font-size:12.5px;margin-top:3px">
+              {lanSession.pairing_url}
+            </div>
           </div>
           <div style="display:flex;gap:6px">
             <button
@@ -353,14 +677,18 @@
       <div class="row" style="border-top:1px solid var(--ark-line);padding-top:10px">
         <input bind:value={importDir} placeholder="Import from USB folder…" style="flex:1" />
         <button type="button" class="ark-btn" onclick={importFromDir}>Import USB</button>
-        <input bind:value={pullUrl} placeholder="http://192.168.x.x:port/pair/token" style="flex:1" />
+        <input
+          bind:value={pullUrl}
+          placeholder="http://192.168.x.x:port/pair/token"
+          style="flex:1"
+        />
         <button type="button" class="ark-btn" onclick={pullOverLan}>Pull Wi-Fi</button>
       </div>
     </section>
   {/if}
 
   {#if status}
-    <small style="color:var(--ark-ink-muted)">{status}</small>
+    <div class="status-bar">{status}</div>
   {/if}
 </div>
 
@@ -381,16 +709,36 @@
     display: grid;
     gap: 12px;
   }
+  .panel-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .sub-hint {
+    font-size: 12px;
+    color: var(--ark-ink-muted);
+    margin-top: 2px;
+  }
+  .host-chip {
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: var(--ark-radius-sm);
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    color: var(--ark-ink-muted);
+  }
   .dev-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
     gap: 8px;
   }
   .dev-card {
     text-align: left;
     padding: 10px 12px;
     background: var(--ark-bg-card);
-    border: 1px solid var(--ark-line);
+    border: 1.5px solid var(--ark-line);
     border-radius: var(--ark-radius-sm);
     align-items: center;
     gap: 10px;
@@ -406,11 +754,43 @@
     font-size: 11px;
     color: var(--ark-ink-muted);
   }
-  .target-meter {
+  .budget-stage {
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    padding: 12px 14px;
     display: grid;
-    gap: 5px;
-    margin-top: 8px;
-    font-size: 12.5px;
+    gap: 9px;
+  }
+  .slider-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .quick-caps {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .cap-pill {
+    padding: 2px 8px;
+    font-size: 11px;
+    border: 1px solid var(--ark-line);
+    border-radius: 5px;
+    background: var(--ark-bg-elev);
+  }
+  .cap-pill.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    border-color: var(--ark-accent);
+  }
+  .segmented-meter {
+    display: grid;
+    gap: 7px;
+    margin-top: 2px;
   }
   .meter-head,
   .lan-box {
@@ -419,37 +799,116 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+    font-size: 12.5px;
   }
-  .track {
-    height: 10px;
-    background: var(--ark-bg-card);
-    border: 1px solid var(--ark-line);
+  .fit-badge {
+    font-weight: 700;
+  }
+  .seg-track {
+    height: 13px;
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line-strong);
     border-radius: 99px;
     overflow: hidden;
+    display: flex;
   }
-  .fill {
+  .seg {
     height: 100%;
+    transition: width 0.18s ease;
+  }
+  .seg-app {
+    background: var(--ark-accent);
+  }
+  .seg-arch {
     background: var(--ark-ok);
   }
-  .fill.over {
-    background: var(--ark-danger);
+  .seg-idx {
+    background: var(--ark-warn);
   }
-  .checks,
+  .seg-vault {
+    background: var(--ark-ink-muted);
+  }
+  .seg-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+  }
+  .seg-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .ram-readout {
+    margin-left: auto;
+  }
+  .warn-list {
+    font-size: 11.5px;
+    color: var(--ark-warn);
+    display: grid;
+    gap: 2px;
+  }
+  .two-col-picker {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 14px;
+  }
+  .picker-col {
+    display: grid;
+    gap: 8px;
+    align-content: start;
+  }
+  .col-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+  }
+  .check-list {
+    display: grid;
+    gap: 5px;
+  }
+  .item-chk {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .item-name {
+    flex: 1;
+    font-weight: 550;
+  }
+  .item-size {
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+  }
+  .empty-pkgs {
+    padding: 12px;
+    background: var(--ark-bg-card);
+    border: 1px dashed var(--ark-line-strong);
+    border-radius: var(--ark-radius-sm);
+    font-size: 12px;
+    color: var(--ark-ink-muted);
+    line-height: 1.5;
+  }
   .row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-  }
-  .chk {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    background: var(--ark-bg-card);
-    border: 1px solid var(--ark-line);
-    border-radius: var(--ark-radius-sm);
-    font-size: 12px;
   }
   .lan-box {
     padding: 10px 12px;
@@ -465,6 +924,13 @@
     border: 2px solid #2A2428;
     border-radius: 6px;
     font-size: 12.5px;
-    max-width: 380px;
+    max-width: 390px;
+  }
+  .status-bar {
+    padding: 8px 12px;
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line-strong);
+    border-radius: var(--ark-radius-sm);
+    font-size: 12px;
   }
 </style>

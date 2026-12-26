@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { MotionTier, SavedNoteSummary } from "../lib/types";
+  import type { MotionTier, SavedNoteSummary, TrashedNoteSummary } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
   interface Props {
@@ -13,11 +13,20 @@
 
   let { initialNotePath, notes, motionTier, onRefreshEngine }: Props = $props();
 
+  let sideMode = $state<"active" | "trash">("active");
+  let trashedNotes = $state<TrashedNoteSummary[]>([]);
+
   let notePath = $state("ideas/field-note");
   let noteTitle = $state("New Field Note");
   let noteBody = $state("# Key Observations\n\nLink any knowledge concept using [[Welcome to ARK Ecosystem]].");
   let clipUrl = $state("");
   let status = $state<string | null>(null);
+
+  async function refreshTrash() {
+    try {
+      trashedNotes = await invoke<TrashedNoteSummary[]>("list_vault_trash");
+    } catch {}
+  }
 
   async function selectNote(item: SavedNoteSummary) {
     notePath = item.entry_path.replace(/^notes\//, "").replace(/\.md$/i, "");
@@ -31,7 +40,8 @@
   }
 
   function startNewNote() {
-    notePath = `notes/idea-${Date.now().toString(36).slice(-4)}`;
+    sideMode = "active";
+    notePath = `idea-${Date.now().toString(36).slice(-4)}`;
     noteTitle = "Untitled Note";
     noteBody = "";
     status = null;
@@ -41,7 +51,7 @@
     if (!noteTitle.trim()) return;
     try {
       const saved = await invoke<SavedNoteSummary>("save_vault_note", {
-        noteRelPath: notePath.trim() || "notes/untitled",
+        noteRelPath: notePath.trim() || "untitled",
         title: noteTitle.trim(),
         markdownBody: noteBody,
       });
@@ -52,11 +62,45 @@
     }
   }
 
-  async function removeNote(entryPath: string) {
+  async function moveToTrash(entryPath: string) {
     try {
       await invoke("delete_vault_note", { entryPath });
       await onRefreshEngine();
-      status = `Deleted ${entryPath}`;
+      await refreshTrash();
+      status = `Moved "${entryPath}" to Trash (can be restored anytime).`;
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
+  async function restoreFromTrash(trashId: string) {
+    try {
+      const restored = await invoke<SavedNoteSummary>("restore_vault_trash_item", { trashId });
+      await onRefreshEngine();
+      await refreshTrash();
+      status = `Restored "${restored.title}" from Trash.`;
+      await selectNote(restored);
+      sideMode = "active";
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
+  async function purgeFromTrash(trashId: string) {
+    try {
+      await invoke("purge_vault_trash_item", { trashId });
+      await refreshTrash();
+      status = "Permanently deleted item from Trash.";
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
+  async function emptyAllTrash() {
+    try {
+      const count = await invoke<number>("empty_vault_trash_cmd");
+      await refreshTrash();
+      status = `Emptied Trash (${count} item(s) permanently removed).`;
     } catch (err) {
       status = String(err);
     }
@@ -79,6 +123,7 @@
   }
 
   $effect(() => {
+    void refreshTrash();
     if (initialNotePath) {
       const match = notes.find((n) => n.entry_path === initialNotePath);
       if (match) void selectNote(match);
@@ -88,63 +133,134 @@
 
 <div class="vault-layout">
   <aside class="notes-sidebar">
-    <div class="side-head">
-      <strong>Personal Vault ({notes.length})</strong>
-      <button type="button" class="ark-btn" onclick={startNewNote}>
+    <div class="side-tabs">
+      <button
+        type="button"
+        class={["side-tab", sideMode === "active" && "active"]}
+        onclick={() => (sideMode = "active")}
+      >
+        <ArkIcon name="src-note" size={14} {motionTier} />
+        Notes ({notes.length})
+      </button>
+      <button
+        type="button"
+        class={["side-tab", sideMode === "trash" && "active"]}
+        onclick={() => {
+          sideMode = "trash";
+          void refreshTrash();
+        }}
+      >
+        <ArkIcon name="ui-trash" size={14} {motionTier} />
+        Trash ({trashedNotes.length})
+      </button>
+      <button type="button" class="ark-btn" title="New Note" onclick={startNewNote}>
         <ArkIcon name="ui-plus" size={14} {motionTier} />
-        New
       </button>
     </div>
 
-    <div class="clip-bar">
-      <input
-        bind:value={clipUrl}
-        onkeydown={(e) => e.key === "Enter" && clipWebPage()}
-        placeholder="https://… Web Clipper"
-      />
-      <button type="button" class="ark-btn" title="Save Web Page Offline" onclick={clipWebPage}>
-        <ArkIcon name="act-clip-web" size={15} {motionTier} />
-      </button>
-    </div>
+    {#if sideMode === "active"}
+      <div class="clip-bar">
+        <input
+          bind:value={clipUrl}
+          onkeydown={(e) => e.key === "Enter" && clipWebPage()}
+          placeholder="https://… Web Clipper"
+        />
+        <button type="button" class="ark-btn" title="Save Web Page Offline" onclick={clipWebPage}>
+          <ArkIcon name="act-clip-web" size={15} {motionTier} />
+        </button>
+      </div>
 
-    <div class="notes-list">
-      {#each notes as item}
-        <div class="note-row">
-          <button type="button" class="note-pick" onclick={() => selectNote(item)}>
-            <ArkIcon
-              name={item.kind === "clip" ? "src-webclip" : "src-note"}
-              size={16}
-              {motionTier}
-            />
-            <div class="note-meta">
-              <strong>{item.title}</strong>
-              <span class="ark-mono">{item.entry_path} · {item.outgoing_link_count} links</span>
-            </div>
-          </button>
+      <div class="notes-list">
+        {#each notes as item}
+          <div class="note-row">
+            <button type="button" class="note-pick" onclick={() => selectNote(item)}>
+              <ArkIcon
+                name={item.kind === "clip" ? "src-webclip" : "src-note"}
+                size={16}
+                {motionTier}
+              />
+              <div class="note-meta">
+                <strong>{item.title}</strong>
+                <span class="ark-mono">{item.entry_path} · {item.outgoing_link_count} links</span>
+              </div>
+            </button>
+            <button
+              type="button"
+              title="Open Rendered Note (Shift+Click to split)"
+              onclick={(e) =>
+                workspaceStore.openDocument(
+                  "ark:pkg:user.vault",
+                  item.entry_path,
+                  item.title,
+                  e.shiftKey ? "split" : "current",
+                )}
+            >
+              <ArkIcon name="src-book" size={14} {motionTier} />
+            </button>
+            <button
+              type="button"
+              title="Move to Trash"
+              onclick={() => moveToTrash(item.entry_path)}
+            >
+              <ArkIcon name="ui-trash" size={14} {motionTier} />
+            </button>
+          </div>
+        {:else}
+          <p class="empty-msg">Vault is empty. Click + to create a note.</p>
+        {/each}
+      </div>
+    {:else}
+      {#if trashedNotes.length > 0}
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px">
+          <span style="color:var(--ark-ink-muted)">Deleted notes stay safe here</span>
           <button
             type="button"
-            title="Open Rendered Note (Shift+Click to split)"
-            onclick={(e) =>
-              workspaceStore.openDocument(
-                "ark:pkg:user.vault",
-                item.entry_path,
-                item.title,
-                e.shiftKey ? "split" : "current",
-              )}
+            class="ark-btn"
+            style="color:var(--ark-danger);padding:3px 8px;font-size:11.5px"
+            onclick={emptyAllTrash}
           >
-            <ArkIcon name="src-book" size={14} {motionTier} />
-          </button>
-          <button type="button" title="Delete Note" onclick={() => removeNote(item.entry_path)}>
-            <ArkIcon name="ui-trash" size={14} {motionTier} />
+            Empty Trash
           </button>
         </div>
-      {/each}
-    </div>
+      {/if}
+
+      <div class="notes-list">
+        {#each trashedNotes as tr}
+          <div class="note-row">
+            <div class="note-pick" style="display:flex;align-items:center;gap:7px">
+              <ArkIcon name="src-note" size={15} {motionTier} />
+              <div class="note-meta">
+                <strong>{tr.title}</strong>
+                <span class="ark-mono">{tr.original_entry_path}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              title="Restore Note"
+              style="color:var(--ark-ok)"
+              onclick={() => restoreFromTrash(tr.trash_id)}
+            >
+              <ArkIcon name="ui-refresh" size={14} {motionTier} />
+            </button>
+            <button
+              type="button"
+              title="Delete Permanently"
+              style="color:var(--ark-danger)"
+              onclick={() => purgeFromTrash(tr.trash_id)}
+            >
+              <ArkIcon name="ui-close" size={14} {motionTier} />
+            </button>
+          </div>
+        {:else}
+          <p class="empty-msg">Recycle Bin is empty.</p>
+        {/each}
+      </div>
+    {/if}
   </aside>
 
   <section class="editor-pane">
     <div class="editor-top">
-      <input bind:value={notePath} class="ark-mono" placeholder="folder/slug" style="width:190px" />
+      <input bind:value={notePath} class="ark-mono" placeholder="folder/slug" style="width:185px" />
       <input bind:value={noteTitle} placeholder="Note Title" style="flex:1;font-weight:650" />
       <button type="button" class="ark-btn-primary" onclick={saveNote}>
         <ArkIcon name="ui-check" size={15} {motionTier} />
@@ -153,24 +269,23 @@
       <button
         type="button"
         class="ark-btn"
-        title="Preview Rendered Markdown Side-by-Side"
+        title="Open Rendered Reader Side-by-Side (Clickable [[WikiLinks]]!)"
         onclick={async () => {
           await saveNote();
-          const normalized = notePath.trim().startsWith("notes/")
-            ? `${notePath.trim().replace(/\.md$/i, "")}.md`
-            : `notes/${notePath.trim().replace(/\.md$/i, "")}.md`;
+          const clean = notePath.trim().replace(/\.md$/i, "");
+          const normalized = clean.startsWith("notes/") ? `${clean}.md` : `notes/${clean}.md`;
           workspaceStore.openDocument("ark:pkg:user.vault", normalized, noteTitle, "split");
         }}
       >
         <ArkIcon name="ui-sidebar" size={15} {motionTier} />
-        Split Preview
+        Read &amp; Follow Links
       </button>
     </div>
 
     <textarea
       bind:value={noteBody}
       class="md-area ark-mono"
-      placeholder="Write Markdown notes. Use [[Article Title]] to connect with encyclopaedias & graph, or geo:lat,lon to pin on maps…"
+      placeholder="Write Markdown notes. Use [[Concept Title]] or [Label](other-note.md) — click 'Read & Follow Links' to navigate them!"
     ></textarea>
 
     {#if status}
@@ -183,27 +298,38 @@
   .vault-layout {
     height: 100%;
     display: grid;
-    grid-template-columns: 280px 1fr;
+    grid-template-columns: 295px 1fr;
     overflow: hidden;
   }
   .notes-sidebar {
     border-right: 1px solid var(--ark-line);
     background: var(--ark-bg-elev);
-    padding: 12px;
+    padding: 11px;
     display: flex;
     flex-direction: column;
     gap: 10px;
     overflow-y: auto;
   }
-  .side-head,
+  .side-tabs,
   .clip-bar,
   .editor-top {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
-  .side-head {
-    justify-content: space-between;
+  .side-tab {
+    flex: 1;
+    justify-content: center;
+    font-size: 12px;
+    border: 1px solid var(--ark-line);
+    background: var(--ark-bg-card);
+    padding: 5px 7px;
+  }
+  .side-tab.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    border-color: var(--ark-accent);
+    font-weight: 600;
   }
   .clip-bar input {
     flex: 1;
@@ -245,6 +371,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .empty-msg {
+    font-size: 12px;
+    color: var(--ark-ink-muted);
+    text-align: center;
+    padding: 18px 8px;
+  }
   .editor-pane {
     padding: 14px 16px;
     display: flex;
@@ -269,7 +401,7 @@
       grid-template-columns: 1fr;
     }
     .notes-sidebar {
-      max-height: 200px;
+      max-height: 210px;
       border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }

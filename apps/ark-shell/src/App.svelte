@@ -14,6 +14,7 @@
   import Waybar from "./components/Waybar.svelte";
   import NavDock from "./components/NavDock.svelte";
   import TileTree from "./components/TileTree.svelte";
+  import FloatingWindowLayer from "./components/FloatingWindowLayer.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
 
   let snapshot = $state<EngineSnapshot | null>(null);
@@ -159,6 +160,17 @@
   {#if themeStore.config.dockPosition === "bottom"}
     <NavDock {motionTier} dueCardCount={snapshot?.flashcard_due_count ?? 0} />
   {/if}
+
+  <FloatingWindowLayer
+    {snapshot}
+    {hardware}
+    {packages}
+    {notes}
+    {motionTier}
+    onOpenOmnibar={() => (omnibarOpen = true)}
+    onSetResourceMode={setResourceMode}
+    onRefreshEngine={refreshEngine}
+  />
 
   <CommandPalette
     open={omnibarOpen}

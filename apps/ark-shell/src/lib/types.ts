@@ -68,10 +68,11 @@ export interface InstalledPackageRecord {
 export interface MirrorEndpoint {
   url: string;
   priority: number;
-  region: string;
+  region?: string | null;
 }
 
 export interface OverlayPackageManifest {
+  schema_version?: number;
   package_id: string;
   name: string;
   version: string;
@@ -85,6 +86,8 @@ export interface OverlayPackageManifest {
   download_bytes: number;
   installed_bytes: number;
   estimated_index_bytes: number;
+  estimated_ram_bytes?: number;
+  sha256_hex?: string;
   mirrors: MirrorEndpoint[];
 }
 
@@ -101,7 +104,13 @@ export interface InstallationPlan {
 export interface DocumentOutlineHeading {
   level: number;
   text: string;
-  anchor: string | null;
+  anchor: string;
+}
+
+export interface ExtractedDocLink {
+  target: string;
+  label: string;
+  kind: "internal_entry" | "wiki_concept" | "external_url";
 }
 
 export interface NormalizedDocument {
@@ -110,8 +119,8 @@ export interface NormalizedDocument {
   title: string;
   entry_path: string;
   safe_html: string;
-  headings: DocumentOutlineHeading[];
-  outgoing_links: { target: string; label: string }[];
+  outline: DocumentOutlineHeading[];
+  links: ExtractedDocLink[];
   provenance: {
     format: "zim" | "markdown" | "epub" | "pdf" | "pmtiles";
     source_title: string;
@@ -144,6 +153,15 @@ export interface SavedNoteSummary {
   source_url: string | null;
   updated_unix: number;
   outgoing_link_count: number;
+}
+
+export interface TrashedNoteSummary {
+  trash_id: string;
+  original_entry_path: string;
+  title: string;
+  kind: string;
+  source_url: string | null;
+  trashed_unix: number;
 }
 
 export interface BacklinkRecord {
@@ -180,12 +198,15 @@ export interface FlashcardRecord {
 }
 
 export interface PathStep {
-  from_title: string;
-  to_title: string;
-  relation: string;
-  origin: "explicit" | "auto_inferred";
-  confidence_permille: number;
-  explanation: string;
+  from_label: string;
+  to_label: string;
+  edge: {
+    relation: string;
+    origin: string;
+    status: "candidate" | "accepted" | "rejected";
+    confidence: number | null;
+    explanation: string;
+  };
 }
 
 export type ViewKind =
@@ -200,6 +221,8 @@ export type ViewKind =
   | "porter"
   | "console"
   | "settings";
+
+export type MiniToolId = "calc" | "units" | "cyber" | "ref" | "radix";
 
 export interface DocHistoryEntry {
   packageId: string;
@@ -216,8 +239,19 @@ export interface TileTab {
   entryPath?: string;
   notePath?: string;
   initialQuery?: string;
+  miniTool?: MiniToolId;
   history: DocHistoryEntry[];
   historyIndex: number;
+}
+
+export interface FloatingWindow {
+  id: string;
+  tab: TileTab;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
 }
 
 export interface TileLeaf {
@@ -244,6 +278,7 @@ export interface WorkspaceDesktop {
   root: TileNode;
   activeLeafId: string;
   zoomedLeafId: string | null;
+  floating: FloatingWindow[];
 }
 
 export type UiProfile = "everyday" | "operator";

@@ -19,6 +19,16 @@ pub struct SavedNoteSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedNoteSummary {
+    pub trash_id: String,
+    pub original_entry_path: String,
+    pub title: String,
+    pub kind: String,
+    pub source_url: Option<String>,
+    pub trashed_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklinkRecord {
     pub source_entry_path: String,
     pub source_title: String,
@@ -257,7 +267,223 @@ impl PersonalVault {
         Ok(raw)
     }
 
-    /// Deletes a note or web clip from disk and removes its metadata & outgoing links from SQLite.
+    /// Moves a note or web clip into the Vault Recycle Bin (`.trash/`) so it can be restored later.
+    pub fn trash_note(&self, entry_path: &str) -> Result<TrashedNoteSummary, ArkError> {
+        let vpath = VirtualPath::parse(entry_path.trim().trim_start_matches('/'))?;
+        let full_path = self.content_dir.join(vpath.as_str());
+        if !full_path.exists() {
+            return Err(ArkError::EntryNotFound {
+                package: "ark:pkg:user.vault".into(),
+                path: vpath.as_str().to_owned(),
+            });
+        }
+
+        let trashed_unix = now_unix_secs();
+        let slug: String = vpath
+            .as_str()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let trash_id = format!("{trashed_unix}_{slug}");
+        let trash_dir = self.content_dir.join(".trash");
+        fs::create_dir_all(&trash_dir)?;
+        let trash_file = trash_dir.join(format!("{trash_id}.md"));
+
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+
+        let (title, kind, source_url): (String, String, Option<String>) = guard
+            .query_row(
+                "SELECT title, kind, source_url FROM vault_notes WHERE entry_path = ?1",
+                params![vpath.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or_else(|_| (vpath.as_str().to_owned(), "note".to_owned(), None));
+
+        fs::rename(&full_path, &trash_file)?;
+        guard
+            .execute(
+                "DELETE FROM vault_notes WHERE entry_path = ?1",
+                params![vpath.as_str()],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("trash_note delete failed: {e}")))?;
+        guard
+            .execute(
+                "INSERT INTO vault_trash (trash_id, original_entry_path, title, kind, source_url, trashed_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    trash_id,
+                    vpath.as_str(),
+                    title,
+                    kind,
+                    source_url,
+                    i64::try_from(trashed_unix).unwrap_or(0)
+                ],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("trash_note insert failed: {e}")))?;
+
+        Ok(TrashedNoteSummary {
+            trash_id,
+            original_entry_path: vpath.as_str().to_owned(),
+            title,
+            kind,
+            source_url,
+            trashed_unix,
+        })
+    }
+
+    pub fn list_trashed_notes(&self) -> Result<Vec<TrashedNoteSummary>, ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT trash_id, original_entry_path, title, kind, source_url, trashed_unix
+                 FROM vault_trash
+                 ORDER BY trashed_unix DESC",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("list_trashed prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TrashedNoteSummary {
+                    trash_id: r.get(0)?,
+                    original_entry_path: r.get(1)?,
+                    title: r.get(2)?,
+                    kind: r.get(3)?,
+                    source_url: r.get(4)?,
+                    trashed_unix: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                })
+            })
+            .map_err(|e| ArkError::CatalogFailure(format!("list_trashed query failed: {e}")))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn restore_trashed_note(&self, trash_id: &str) -> Result<SavedNoteSummary, ArkError> {
+        let safe_id: String = trash_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let trash_file = self
+            .content_dir
+            .join(".trash")
+            .join(format!("{safe_id}.md"));
+        if !trash_file.exists() {
+            return Err(ArkError::EntryNotFound {
+                package: "ark:pkg:user.vault".into(),
+                path: format!(".trash/{safe_id}.md"),
+            });
+        }
+
+        let item: TrashedNoteSummary = {
+            let guard = self
+                .conn
+                .lock()
+                .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+            guard
+                .query_row(
+                    "SELECT trash_id, original_entry_path, title, kind, source_url, trashed_unix
+                     FROM vault_trash WHERE trash_id = ?1",
+                    params![safe_id],
+                    |r| {
+                        Ok(TrashedNoteSummary {
+                            trash_id: r.get(0)?,
+                            original_entry_path: r.get(1)?,
+                            title: r.get(2)?,
+                            kind: r.get(3)?,
+                            source_url: r.get(4)?,
+                            trashed_unix: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                        })
+                    },
+                )
+                .map_err(|_| ArkError::EntryNotFound {
+                    package: "ark:pkg:user.vault".into(),
+                    path: safe_id.clone(),
+                })?
+        };
+
+        let vpath = VirtualPath::parse(&item.original_entry_path)?;
+        let dst = self.content_dir.join(vpath.as_str());
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&trash_file, &dst)?;
+
+        let raw = fs::read_to_string(&dst).unwrap_or_default();
+        let links = extract_markdown_links(&raw);
+        let updated_unix = now_unix_secs();
+        self.record_vault_entry(
+            vpath.as_str(),
+            &item.title,
+            &item.kind,
+            item.source_url.as_deref(),
+            updated_unix,
+            &links,
+        )?;
+
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        let _ = guard.execute(
+            "DELETE FROM vault_trash WHERE trash_id = ?1",
+            params![safe_id],
+        );
+
+        Ok(SavedNoteSummary {
+            entry_path: vpath.as_str().to_owned(),
+            title: item.title,
+            kind: item.kind,
+            source_url: item.source_url,
+            updated_unix,
+            outgoing_link_count: links.len(),
+        })
+    }
+
+    pub fn purge_trashed_note(&self, trash_id: &str) -> Result<(), ArkError> {
+        let safe_id: String = trash_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let trash_file = self
+            .content_dir
+            .join(".trash")
+            .join(format!("{safe_id}.md"));
+        if trash_file.exists() {
+            let _ = fs::remove_file(&trash_file);
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        guard
+            .execute(
+                "DELETE FROM vault_trash WHERE trash_id = ?1",
+                params![safe_id],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("purge_trashed_note failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, ArkError> {
+        let trash_dir = self.content_dir.join(".trash");
+        if trash_dir.exists() {
+            let _ = fs::remove_dir_all(&trash_dir);
+            fs::create_dir_all(&trash_dir)?;
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        let deleted = guard
+            .execute("DELETE FROM vault_trash", [])
+            .map_err(|e| ArkError::CatalogFailure(format!("empty_trash failed: {e}")))?;
+        Ok(deleted)
+    }
+
+    /// Permanently deletes a note directly (bypassing Recycle Bin).
     pub fn delete_note(&self, entry_path: &str) -> Result<(), ArkError> {
         let vpath = VirtualPath::parse(entry_path.trim().trim_start_matches('/'))?;
         let full_path = self.content_dir.join(vpath.as_str());

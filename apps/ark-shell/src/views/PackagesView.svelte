@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     EngineSnapshot,
     HardwareTelemetry,
@@ -40,14 +41,22 @@
   ];
 
   let catalog = $state<OverlayPackageManifest[]>([]);
-  let selectedPkgs = $state<string[]>(["ark:pkg:kiwix.devdocs.all"]);
-  let selectedMods = $state<OptionalModuleId[]>(["full_text_search", "personal_vault", "learn_flashcards"]);
+  let selectedPkgs = $state<string[]>(["ark:pkg:kiwix.alpinelinux.en"]);
+  let selectedMods = $state<OptionalModuleId[]>([
+    "full_text_search",
+    "personal_vault",
+    "learn_flashcards",
+  ]);
   let customLimitGib = $state<number>(32);
   let plan = $state<InstallationPlan | null>(null);
+  let installingId = $state<string | null>(null);
 
-  let customMirrorPkg = $state("ark:pkg:kiwix.devdocs.all");
+  let customMirrorPkg = $state("ark:pkg:kiwix.alpinelinux.en");
   let customMirrorUrl = $state("");
   let status = $state<string | null>(null);
+  let isError = $state(false);
+
+  const installedIdSet = $derived(new Set(installed.map((p) => p.id)));
 
   function fmt(b: number): string {
     if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GiB`;
@@ -58,8 +67,12 @@
   async function loadCatalogAndPlan() {
     try {
       catalog = await invoke<OverlayPackageManifest[]>("get_seed_catalog");
+      if (catalog.length > 0 && !catalog.some((c) => c.package_id === customMirrorPkg)) {
+        customMirrorPkg = catalog[0].package_id;
+      }
       await recomputePlan();
     } catch (err) {
+      isError = true;
       status = String(err);
     }
   }
@@ -72,6 +85,7 @@
         buildIndexes: selectedMods.includes("full_text_search"),
       });
     } catch (err) {
+      isError = true;
       status = String(err);
     }
   }
@@ -89,6 +103,7 @@
       await onRefreshEngine();
       await recomputePlan();
     } catch (err) {
+      isError = true;
       status = String(err);
     }
   }
@@ -107,14 +122,22 @@
     void recomputePlan();
   }
 
-  async function installPackage(packageId: string) {
-    status = `Downloading & verifying ${packageId} (HTTP 206 resumable + SHA-256)…`;
+  async function installPackage(manifest: OverlayPackageManifest) {
+    installingId = manifest.package_id;
+    isError = false;
+    status = `Downloading "${manifest.name}" (${fmt(manifest.download_bytes)}) with SHA-256 verification & auto-indexing…`;
     try {
-      await invoke("install_overlay_package", { packageId });
+      await invoke("install_overlay_package", {
+        packageId: manifest.package_id,
+        manifest,
+      });
       await onRefreshEngine();
-      status = `Activated ${packageId}`;
+      status = `Installed, verified, and indexed "${manifest.name}". Ready in Library & Search!`;
     } catch (err) {
-      status = String(err);
+      isError = true;
+      status = `Download failed: ${String(err)}`;
+    } finally {
+      installingId = null;
     }
   }
 
@@ -122,8 +145,10 @@
     try {
       await invoke("remove_installed_package", { packageId });
       await onRefreshEngine();
-      status = `Unmounted ${packageId}`;
+      isError = false;
+      status = `Removed ${packageId}`;
     } catch (err) {
+      isError = true;
       status = String(err);
     }
   }
@@ -138,8 +163,10 @@
       });
       customMirrorUrl = "";
       await loadCatalogAndPlan();
-      status = "Saved custom mirror to SQLite registry.";
+      isError = false;
+      status = "Saved custom mirror URL to local SQLite registry.";
     } catch (err) {
+      isError = true;
       status = String(err);
     }
   }
@@ -150,6 +177,12 @@
 </script>
 
 <div class="pkg-page">
+  {#if status}
+    <div class={["status-banner", isError && "err"]}>
+      <span>{status}</span>
+    </div>
+  {/if}
+
   <section class="card">
     <div class="head">
       <div class="title-row">
@@ -184,7 +217,13 @@
 
       <label class="slider-lbl">
         Budget Ceiling: <b>{customLimitGib} GiB</b>
-        <input type="range" min="1" max="256" bind:value={customLimitGib} onchange={applyBudgetSlider} />
+        <input
+          type="range"
+          min="1"
+          max="256"
+          bind:value={customLimitGib}
+          onchange={applyBudgetSlider}
+        />
       </label>
     </div>
 
@@ -198,7 +237,9 @@
           <div class="meter-item">
             <div class="meter-top">
               <span>{row.label}</span>
-              <span class="ark-mono">{fmt(row.m.used_bytes)} / {fmt(row.m.limit_bytes)} ({(row.m.utilization_permille / 10).toFixed(1)}%)</span>
+              <span class="ark-mono">
+                {fmt(row.m.used_bytes)} / {fmt(row.m.limit_bytes)} ({(row.m.utilization_permille / 10).toFixed(1)}%)
+              </span>
             </div>
             <div class="track">
               <div
@@ -214,7 +255,11 @@
     <div class="mod-checks">
       {#each MODULES as m}
         <label class="chk-chip">
-          <input type="checkbox" checked={selectedMods.includes(m.id)} onchange={() => toggleMod(m.id)} />
+          <input
+            type="checkbox"
+            checked={selectedMods.includes(m.id)}
+            onchange={() => toggleMod(m.id)}
+          />
           {m.label}
         </label>
       {/each}
@@ -225,8 +270,11 @@
     <div class="head">
       <div class="title-row">
         <ArkIcon name="mirror-node" size={18} {motionTier} />
-        <strong>Open Knowledge Mirror Catalog (JSON + SQLite WAL)</strong>
+        <strong>Verified Open Knowledge Mirror Catalog (Kiwix .zim)</strong>
       </div>
+      <span style="font-size:11.5px;color:var(--ark-ink-muted)">
+        Tip: Try <b>Alpine Linux Wiki (3.1 MiB)</b> or <b>Rust Docs (5.9 MiB)</b> for an instant test download!
+      </span>
     </div>
 
     <div class="cat-grid">
@@ -250,14 +298,26 @@
             <span class="ark-mono" style="font-size:11.5px;color:var(--ark-ink-muted)">
               {fmt(item.download_bytes)} (+{fmt(item.estimated_index_bytes)} .arkidx) · {item.mirrors.length} mirror(s)
             </span>
-            <button
-              type="button"
-              class="ark-btn"
-              onclick={() => installPackage(item.package_id)}
-            >
-              <ArkIcon name="act-download" size={14} {motionTier} />
-              Download
-            </button>
+
+            {#if installedIdSet.has(item.package_id)}
+              <button
+                type="button"
+                class="ark-btn installed-btn"
+                onclick={() => workspaceStore.openView("library")}
+              >
+                Installed ✓ — Open Library
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="ark-btn-primary"
+                disabled={installingId !== null}
+                onclick={() => installPackage(item)}
+              >
+                <ArkIcon name="act-download" size={14} {motionTier} />
+                {installingId === item.package_id ? "Downloading…" : "Download"}
+              </button>
+            {/if}
           </div>
         </div>
       {/each}
@@ -269,7 +329,11 @@
           <option value={c.package_id}>{c.name}</option>
         {/each}
       </select>
-      <input bind:value={customMirrorUrl} placeholder="Add custom https:// or file:/// USB mirror URL…" style="flex:1" />
+      <input
+        bind:value={customMirrorUrl}
+        placeholder="Add custom https:// or file:/// USB mirror URL…"
+        style="flex:1"
+      />
       <button type="button" class="ark-btn" onclick={addMirror}>
         <ArkIcon name="ui-plus" size={14} {motionTier} />
         Add Mirror
@@ -290,7 +354,11 @@
               </span>
             </div>
             {#if pkg.id !== "ark:pkg:user.vault"}
-              <button type="button" title="Remove Package" onclick={() => removeInstalled(pkg.id)}>
+              <button
+                type="button"
+                title="Remove Package"
+                onclick={() => removeInstalled(pkg.id)}
+              >
                 <ArkIcon name="ui-trash" size={14} {motionTier} />
               </button>
             {/if}
@@ -298,10 +366,6 @@
         {/each}
       </div>
     </section>
-  {/if}
-
-  {#if status}
-    <small style="color:var(--ark-ink-muted)">{status}</small>
   {/if}
 </div>
 
@@ -313,6 +377,19 @@
     display: grid;
     gap: 14px;
     align-content: start;
+  }
+  .status-banner {
+    padding: 10px 14px;
+    border-radius: var(--ark-radius-sm);
+    background: color-mix(in srgb, var(--ark-ok) 15%, var(--ark-bg-elev));
+    border: 1px solid var(--ark-ok);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+  .status-banner.err {
+    background: color-mix(in srgb, var(--ark-danger) 14%, var(--ark-bg-elev));
+    border-color: var(--ark-danger);
+    color: var(--ark-danger);
   }
   .card {
     background: var(--ark-bg-elev);
@@ -417,5 +494,10 @@
     margin: 5px 0 8px;
     font-size: 12px;
     color: var(--ark-ink-muted);
+  }
+  .installed-btn {
+    border-color: var(--ark-ok);
+    color: var(--ark-ok);
+    font-weight: 600;
   }
 </style>

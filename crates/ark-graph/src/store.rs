@@ -35,12 +35,24 @@ pub struct PathStep {
 }
 
 fn normalize_concept_key(raw: &str) -> String {
-    raw.trim()
-        .replace('_', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut folded = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        match ch {
+            '_' => folded.push(' '),
+            // Turkic dotted/dotless I folding so "MAİN", "MAİ", "main", "mаin" normalize cleanly
+            'İ' | 'I' | 'ı' => folded.push('i'),
+            'Ё' | 'ё' => folded.push('е'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    // Strip combining diacritical marks (e.g. U+0307 from lowercase 'İ')
+                    if !('\u{0300}'..='\u{036f}').contains(&lc) {
+                        folded.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn concept_node_id(norm_key: &str) -> String {
@@ -505,8 +517,149 @@ impl PersistentKnowledgeGraph {
         Ok(())
     }
 
-    /// Explores a bounded bidirectional neighborhood around `center_id`, protecting weak devices
-    /// with strict `max_depth` and `max_nodes` ceilings.
+    fn resolve_best_node_id(conn: &Connection, query: &str) -> Result<Option<String>, ArkError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            // When query is empty, pick the most connected node so the graph opens populated!
+            return conn
+                .query_row(
+                    "SELECT n.node_id
+                     FROM graph_nodes n
+                     LEFT JOIN graph_edges e ON (e.from_id = n.node_id OR e.to_id = n.node_id)
+                     GROUP BY n.node_id
+                     ORDER BY COUNT(e.edge_id) DESC, LENGTH(n.label_norm) ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("default center lookup failed: {e}"))
+                });
+        }
+
+        let norm = normalize_concept_key(trimmed);
+        // 1. Exact node_id or normalized label match
+        if let Some(exact) = conn
+            .query_row(
+                "SELECT node_id FROM graph_nodes WHERE node_id = ?1 OR label_norm = ?2 LIMIT 1",
+                params![trimmed, norm],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ArkError::CatalogFailure(format!("exact center lookup failed: {e}")))?
+        {
+            return Ok(Some(exact));
+        }
+
+        if norm.is_empty() {
+            return Ok(None);
+        }
+
+        // 2. Prefix match (e.g. "MA" or "MAİ" -> "MAİN")
+        let escaped = norm.replace('%', "\\%").replace('_', "\\_");
+        let prefix_pat = format!("{escaped}%");
+        if let Some(pref) = conn
+            .query_row(
+                "SELECT node_id FROM graph_nodes
+                 WHERE label_norm LIKE ?1 ESCAPE '\\'
+                 ORDER BY LENGTH(label_norm) ASC, node_id ASC
+                 LIMIT 1",
+                params![prefix_pat],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ArkError::CatalogFailure(format!("prefix center lookup failed: {e}")))?
+        {
+            return Ok(Some(pref));
+        }
+
+        // 3. Substring / partial word match anywhere inside node title
+        let contains_pat = format!("%{escaped}%");
+        conn.query_row(
+            "SELECT node_id FROM graph_nodes
+             WHERE label_norm LIKE ?1 ESCAPE '\\'
+             ORDER BY LENGTH(label_norm) ASC, node_id ASC
+             LIMIT 1",
+            params![contains_pat],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| ArkError::CatalogFailure(format!("substring center lookup failed: {e}")))
+    }
+
+    /// Suggests matching graph nodes by exact, prefix, and substring queries for live autocomplete.
+    pub fn suggest_nodes(&self, query: &str, limit: usize) -> Result<Vec<GraphNode>, ArkError> {
+        let cap = limit.clamp(1, 30) as i64;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("graph sqlite mutex poisoned".into()))?;
+
+        let norm = normalize_concept_key(query);
+        if norm.is_empty() {
+            let mut stmt = guard
+                .prepare(
+                    "SELECT n.node_id, n.kind, n.label, n.package_id, n.entry_path
+                     FROM graph_nodes n
+                     LEFT JOIN graph_edges e ON (e.from_id = n.node_id OR e.to_id = n.node_id)
+                     GROUP BY n.node_id
+                     ORDER BY COUNT(e.edge_id) DESC, n.label ASC
+                     LIMIT ?1",
+                )
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("suggest_nodes prepare failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![cap], |r| {
+                    Ok(GraphNode {
+                        node_id: r.get(0)?,
+                        kind: NodeKind::from_db(&r.get::<_, String>(1)?),
+                        label: r.get(2)?,
+                        package_id: r.get(3)?,
+                        entry_path: r.get(4)?,
+                    })
+                })
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("suggest_nodes query failed: {e}"))
+                })?;
+            return Ok(rows.filter_map(Result::ok).collect());
+        }
+
+        let escaped = norm.replace('%', "\\%").replace('_', "\\_");
+        let prefix_pat = format!("{escaped}%");
+        let contains_pat = format!("%{escaped}%");
+        let mut stmt = guard
+            .prepare(
+                "SELECT node_id, kind, label, package_id, entry_path
+                 FROM graph_nodes
+                 WHERE label_norm LIKE ?2 ESCAPE '\\'
+                 ORDER BY
+                    CASE
+                        WHEN label_norm = ?1 THEN 0
+                        WHEN label_norm LIKE ?3 ESCAPE '\\' THEN 1
+                        ELSE 2
+                    END ASC,
+                    LENGTH(label_norm) ASC
+                 LIMIT ?4",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("suggest_nodes prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![norm, contains_pat, prefix_pat, cap], |r| {
+                Ok(GraphNode {
+                    node_id: r.get(0)?,
+                    kind: NodeKind::from_db(&r.get::<_, String>(1)?),
+                    label: r.get(2)?,
+                    package_id: r.get(3)?,
+                    entry_path: r.get(4)?,
+                })
+            })
+            .map_err(|e| ArkError::CatalogFailure(format!("suggest_nodes query failed: {e}")))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Explores a bounded bidirectional neighborhood around `center_id`, resolving partial prefixes,
+    /// substrings, and case-folded Unicode titles (such as `MA` / `MAİ` -> `MAİN`).
     pub fn explore_neighborhood(
         &self,
         center_id: &str,
@@ -522,16 +675,8 @@ impl PersistentKnowledgeGraph {
             .lock()
             .map_err(|_| ArkError::CatalogFailure("graph sqlite mutex poisoned".into()))?;
 
-        // Allow passing either an exact `ark:...` node ID or a human concept/document title!
-        let resolved_center: String = guard
-            .query_row(
-                "SELECT node_id FROM graph_nodes WHERE node_id = ?1 OR label_norm = ?2 LIMIT 1",
-                params![center_id, normalize_concept_key(center_id)],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| ArkError::CatalogFailure(format!("center lookup failed: {e}")))?
-            .unwrap_or_else(|| center_id.to_owned());
+        let resolved_center =
+            Self::resolve_best_node_id(&guard, center_id)?.unwrap_or_else(|| center_id.to_owned());
 
         let mut visited_nodes: HashMap<String, GraphNode> = HashMap::new();
         let mut seen_edges: HashSet<i64> = HashSet::new();
@@ -640,11 +785,21 @@ impl PersistentKnowledgeGraph {
         }
 
         let target_norm = normalize_concept_key(target_query);
-        let Some(target_node) = subgraph
+        let target_node = subgraph
             .nodes
             .iter()
             .find(|n| n.node_id == target_query || normalize_concept_key(&n.label) == target_norm)
-        else {
+            .or_else(|| {
+                if target_norm.is_empty() {
+                    None
+                } else {
+                    subgraph.nodes.iter().find(|n| {
+                        let ln = normalize_concept_key(&n.label);
+                        ln.starts_with(&target_norm) || ln.contains(&target_norm)
+                    })
+                }
+            });
+        let Some(target_node) = target_node else {
             return Ok(Vec::new());
         };
         let target_id = target_node.node_id.clone();
@@ -787,7 +942,7 @@ mod tests {
                 kind: LinkKind::WikiConcept,
             }],
             provenance: SourceProvenance {
-                package_id: pkg_vault,
+                package_id: pkg_vault.clone(),
                 format: PackageFormat::Markdown,
                 entry_path: "notes/camp-water.md".into(),
                 source_title: "Vault".into(),
@@ -819,5 +974,43 @@ mod tests {
             path[0].edge.explanation.contains("Auto-discovered link")
                 || path[0].edge.explanation.contains("concept")
         );
+
+        // Partial prefix and Turkic dotted-I ("MA", "MAİ", "main") must resolve "MAİN"!
+        let main_doc = NormalizedDocument {
+            document_id: DocumentId::parse("vault:main-hub").expect("doc"),
+            package_id: pkg_vault.clone(),
+            title: "MAİN".into(),
+            entry_path: "notes/main.md".into(),
+            mime_type: "text/html".into(),
+            safe_html: "<p>Hub</p>".into(),
+            outline: Vec::new(),
+            links: vec![ExtractedLink {
+                target: "Solar_Desalination".into(),
+                label: "Solar Desalination".into(),
+                kind: LinkKind::WikiConcept,
+            }],
+            provenance: SourceProvenance {
+                package_id: pkg_vault,
+                format: PackageFormat::Markdown,
+                entry_path: "notes/main.md".into(),
+                source_title: "Vault".into(),
+                license: None,
+                creator: None,
+                language: Some("az".into()),
+            },
+        };
+        graph.ingest_document(&main_doc).expect("ingest MAİN");
+
+        for partial in ["MA", "MAİ", "mai", "main"] {
+            let sub = graph
+                .explore_neighborhood(partial, 1, 20, true)
+                .expect("fuzzy explore");
+            assert!(
+                sub.nodes.iter().any(|n| n.label == "MAİN"),
+                "query '{partial}' did not resolve MAİN"
+            );
+        }
+        let suggestions = graph.suggest_nodes("MAİ", 5).expect("suggest");
+        assert_eq!(suggestions[0].label, "MAİN");
     }
 }

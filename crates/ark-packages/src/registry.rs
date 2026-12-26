@@ -50,12 +50,11 @@ impl MirrorCatalogStore {
             conn: Mutex::new(conn),
         };
         store.init_schema()?;
-        if store.package_count()? == 0 {
-            store.import_feed_json(
-                default_seed_feed_json(),
-                Some("builtin://default-mirrors.json"),
-            )?;
-        }
+        // Import or monotonically upgrade built-in seed feed (preserves custom mirrors & newer external generations)
+        let _ = store.import_feed_json(
+            default_seed_feed_json(),
+            Some("builtin://default-mirrors.json"),
+        );
         Ok(store)
     }
 
@@ -417,12 +416,12 @@ mod tests {
         let store = MirrorCatalogStore::open_in_memory_seeded().expect("open seeded SQLite store");
         assert!(store.package_count().expect("count") >= 5);
 
-        let devdocs = PackageId::parse("kiwix.devdocs.all").expect("valid id");
+        let devdocs = PackageId::parse("kiwix.devdocs.rust").expect("valid id");
         store
             .add_custom_mirror(
                 &devdocs,
                 &MirrorEndpoint {
-                    url: "file:///E:/offline-usb/devdocs_en_all.zim".into(),
+                    url: "file:///E:/offline-usb/devdocs_en_rust.zim".into(),
                     priority: 0,
                     region: Some("local-usb".into()),
                 },
@@ -433,7 +432,7 @@ mod tests {
         store
             .record_mirror_outcome(
                 &devdocs,
-                "https://download.kiwix.org/zim/devdocs/devdocs_en_all.zim",
+                "https://download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
                 false,
                 None,
             )
@@ -442,52 +441,59 @@ mod tests {
         let pkgs = store
             .list_packages(Some("computing"))
             .expect("filter computing");
-        assert_eq!(pkgs.len(), 1);
+        let rust_pkg = pkgs
+            .iter()
+            .find(|p| p.package_id == devdocs)
+            .expect("rust devdocs present");
         assert_eq!(
-            pkgs[0].mirrors[0].url,
-            "file:///E:/offline-usb/devdocs_en_all.zim"
+            rust_pkg.mirrors[0].url,
+            "file:///E:/offline-usb/devdocs_en_rust.zim"
         );
 
-        // Import generation 2 update and verify custom mirror survives feed refresh
-        let gen2 = r#"{
+        // Import generation 3 update and verify custom mirror survives feed refresh
+        let gen3 = r#"{
             "feed_id": "ark.official.seed",
             "feed_name": "ARK Curated Open Knowledge Mirrors",
-            "generation": 2,
-            "updated_at": "2026-12-26T00:00:00Z",
+            "generation": 3,
+            "updated_at": "2026-12-27T00:00:00Z",
             "packages": [{
                 "schema_version": 1,
-                "package_id": "ark:pkg:kiwix.devdocs.all",
-                "name": "DevDocs Programming Reference",
-                "version": "2026-05",
+                "package_id": "ark:pkg:kiwix.devdocs.rust",
+                "name": "Rust Programming Reference",
+                "version": "2026-11",
                 "description": "Updated API manuals",
                 "category": "computing",
                 "languages": ["en"],
                 "format": "zim",
-                "file_name": "devdocs_en_all.zim",
+                "file_name": "devdocs_en_rust.zim",
                 "publisher": "OpenZIM",
-                "license_spdx": "MPL-2.0",
-                "download_bytes": 730000000,
-                "installed_bytes": 730000000,
-                "estimated_index_bytes": 95000000,
+                "license_spdx": "MIT",
+                "download_bytes": 6300000,
+                "installed_bytes": 6300000,
+                "estimated_index_bytes": 4200000,
                 "estimated_ram_bytes": 12582912,
                 "sha256_hex": "1111111111111111111111111111111111111111111111111111111111111111",
                 "mirrors": [{
-                    "url": "https://mirror2.kiwix.org/devdocs_en_all.zim",
+                    "url": "https://mirror2.kiwix.org/devdocs_en_rust.zim",
                     "priority": 1,
                     "region": "eu"
                 }]
             }]
         }"#;
         store
-            .import_feed_json(gen2, None)
-            .expect("gen 2 feed imports");
+            .import_feed_json(gen3, None)
+            .expect("gen 3 feed imports");
 
-        let after_gen2 = store.list_packages(Some("computing")).expect("list");
-        assert_eq!(after_gen2[0].version, "2026-05");
-        assert_eq!(after_gen2[0].mirrors.len(), 2);
+        let after_gen3 = store.list_packages(Some("computing")).expect("list");
+        let updated_rust = after_gen3
+            .iter()
+            .find(|p| p.package_id == devdocs)
+            .expect("rust devdocs");
+        assert_eq!(updated_rust.version, "2026-11");
+        assert_eq!(updated_rust.mirrors.len(), 2);
 
-        // Attempting to replay older generation 1 must fail with rollback protection!
-        let replay_gen1 = default_seed_feed_json();
-        assert!(store.import_feed_json(replay_gen1, None).is_err());
+        // Attempting to replay older generation 2 must fail with rollback protection!
+        let replay_gen2 = default_seed_feed_json();
+        assert!(store.import_feed_json(replay_gen2, None).is_err());
     }
 }

@@ -9,7 +9,7 @@ use ark_formats::{
     EntrySummary, EpubPackageReader, MarkdownPackageReader, NormalizedDocument, PackageFormat,
     PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
 };
-use ark_graph::{GraphSubgraph, PathStep, PersistentKnowledgeGraph};
+use ark_graph::{GraphNode, GraphSubgraph, PathStep, PersistentKnowledgeGraph};
 use ark_learn::{
     CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore, OfflineCourseManifest,
     QuizGradeReport, ReviewRating,
@@ -39,7 +39,7 @@ use ark_types::{
 };
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, PersonalVault,
-    SavedNoteSummary,
+    SavedNoteSummary, TrashedNoteSummary,
 };
 pub use hardware::HardwareTelemetry;
 pub use mobile::{
@@ -358,6 +358,7 @@ impl ArkEngine {
             &activated.archive_path,
         ) {
             self.readers.insert(manifest.package_id.clone(), reader);
+            let _ = self.index_package(&manifest.package_id, 500, false);
         }
 
         Ok(activated)
@@ -507,6 +508,14 @@ impl ArkEngine {
     ) -> Result<GraphSubgraph, ArkError> {
         self.graph
             .explore_neighborhood(center_query, max_depth, max_nodes, include_candidates)
+    }
+
+    pub fn suggest_graph_nodes(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<GraphNode>, ArkError> {
+        self.graph.suggest_nodes(query, limit)
     }
 
     pub fn explain_graph_connection(
@@ -690,6 +699,52 @@ impl ArkEngine {
         }
         self.refresh_vault_reader_and_index()?;
         Ok(())
+    }
+
+    pub fn trash_vault_note(&mut self, entry_path: &str) -> Result<TrashedNoteSummary, ArkError> {
+        let item = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.trash_note(entry_path)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(item)
+    }
+
+    pub fn list_trashed_vault_notes(&self) -> Result<Vec<TrashedNoteSummary>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_trashed_notes(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn restore_trashed_vault_note(
+        &mut self,
+        trash_id: &str,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let restored = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.restore_trashed_note(trash_id)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(restored)
+    }
+
+    pub fn purge_trashed_vault_note(&self, trash_id: &str) -> Result<(), ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+        })?;
+        vault.purge_trashed_note(trash_id)
+    }
+
+    pub fn empty_vault_trash(&self) -> Result<usize, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+        })?;
+        vault.empty_trash()
     }
 
     pub fn list_all_flashcards(&self, limit: usize) -> Result<Vec<FlashcardRecord>, ArkError> {

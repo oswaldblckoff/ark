@@ -5,9 +5,12 @@
   import type {
     AnnotationRecord,
     BacklinkRecord,
+    EntrySummary,
+    ExtractedDocLink,
     MotionTier,
     NormalizedDocument,
     ReaderFontFamily,
+    SavedNoteSummary,
     TileTab,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
@@ -42,7 +45,7 @@
     toast = msg;
     setTimeout(() => {
       if (toast === msg) toast = null;
-    }, 2200);
+    }, 2400);
   }
 
   async function loadCurrentDocument(pkgId: string, entryPath: string) {
@@ -89,7 +92,7 @@
     const hostRect = articleEl.getBoundingClientRect();
     selectionQuote = text;
     menuPos = {
-      x: Math.max(16, Math.min(hostRect.width - 280, rect.left - hostRect.left)),
+      x: Math.max(16, Math.min(hostRect.width - 290, rect.left - hostRect.left)),
       y: Math.max(8, rect.top - hostRect.top - 44),
     };
   }
@@ -166,35 +169,209 @@
     notify("Copied to clipboard");
   }
 
-  async function handleBodyClick(e: MouseEvent) {
-    const link = (e.target as HTMLElement | null)?.closest("a[data-ark-entry]");
-    if (!link || !doc) return;
-    e.preventDefault();
-    const targetEntry = link.getAttribute("data-ark-entry");
-    if (!targetEntry) return;
+  function scrollToAnchor(anchorId: string) {
+    if (!articleEl) return;
+    const clean = decodeURIComponent(anchorId.replace(/^#/, ""));
+    const target = articleEl.querySelector(`[id="${CSS.escape(clean)}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
 
-    const mode = e.shiftKey ? "split" : e.ctrlKey || e.metaKey ? "tab" : "current";
+  function foldName(s: string): string {
+    return s
+      .trim()
+      .replace(/_/g, " ")
+      .replace(/\.md$/i, "")
+      .replace(/İ/g, "i")
+      .replace(/ı/g, "i")
+      .toLowerCase();
+  }
+
+  /** Universal smart link resolver supporting [[WikiLinks]], relative .md paths, ZIM/EPUB paths, and auto-note creation! */
+  async function resolveAndNavigateLink(
+    targetRaw: string,
+    kind: "wiki" | "entry",
+    mode: "current" | "tab" | "split",
+  ) {
+    if (!doc) return;
+    const decoded = decodeURIComponent(targetRaw).trim();
+    const humanTarget = decoded.replace(/_/g, " ").trim();
+
+    // 1. For internal relative entries (e.g. `./other.md` or `other` or `A/Linux`), try opening directly in current package
+    const curDir = doc.entry_path.includes("/")
+      ? doc.entry_path.slice(0, doc.entry_path.lastIndexOf("/"))
+      : "";
+    const cleanedRel = decoded.replace(/^\.\//, "");
+    const candidates = Array.from(
+      new Set(
+        [
+          cleanedRel,
+          `${cleanedRel}.md`,
+          curDir ? `${curDir}/${cleanedRel}` : "",
+          curDir ? `${curDir}/${cleanedRel}.md` : "",
+          `notes/${cleanedRel}`,
+          `notes/${cleanedRel}.md`,
+          `${cleanedRel}/index.md`,
+        ].filter(Boolean),
+      ),
+    );
+    if (kind === "entry" || doc.package_id !== "ark:pkg:user.vault") {
+      for (const candidate of candidates) {
+        try {
+          const found = await invoke<NormalizedDocument>("open_package_document", {
+            packageId: doc.package_id,
+            entryPath: candidate,
+          });
+          workspaceStore.openDocument(found.package_id, found.entry_path, found.title, mode);
+          return;
+        } catch {}
+      }
+    }
+
+    // 1b. If inside a mounted external package/folder, match against its entry list by folded title or filename
+    if (doc.package_id !== "ark:pkg:user.vault") {
+      try {
+        const pkgEntries = await invoke<EntrySummary[]>("list_package_entries", {
+          packageId: doc.package_id,
+          offset: 0,
+          limit: 500,
+        });
+        const needle = foldName(humanTarget);
+        const baseNeedle = needle.split("/").pop() ?? needle;
+        const hit = pkgEntries.find((e) => {
+          const tFold = foldName(e.title);
+          const pFold = foldName(e.entry_path);
+          const bFold = pFold.split("/").pop() ?? pFold;
+          return tFold === needle || pFold === needle || bFold === baseNeedle;
+        });
+        if (hit) {
+          workspaceStore.openDocument(doc.package_id, hit.entry_path, hit.title, mode);
+          return;
+        }
+      } catch {}
+    }
+
+    // 2. Check Personal Vault notes by title or filename (handles Cyrillic, Turkish İ, underscores, folders)
     try {
-      // Try opening directly within the same package first; if missing, search global catalog
-      await invoke("open_package_document", {
-        packageId: doc.package_id,
-        entryPath: targetEntry,
+      const vaultNotes = await invoke<SavedNoteSummary[]>("list_vault_notes");
+      const needle = foldName(humanTarget);
+      const baseNeedle = needle.split("/").pop() ?? needle;
+      const matchedNote = vaultNotes.find((n) => {
+        const titleFold = foldName(n.title);
+        const pathFold = foldName(n.entry_path);
+        const basePath = pathFold.split("/").pop() ?? pathFold;
+        return (
+          titleFold === needle ||
+          pathFold === needle ||
+          basePath === baseNeedle ||
+          titleFold.startsWith(needle)
+        );
       });
-      workspaceStore.openDocument(doc.package_id, targetEntry, undefined, mode);
-    } catch {
+      if (matchedNote) {
+        workspaceStore.openDocument(
+          "ark:pkg:user.vault",
+          matchedNote.entry_path,
+          matchedNote.title,
+          mode,
+        );
+        return;
+      }
+    } catch {}
+
+    // 3. Search across all mounted packages via Hybrid RRF search
+    try {
       const hits = await invoke<{ package_id: string; entry_path: string; title: string }[]>(
         "search_knowledge",
         {
-          queryText: targetEntry.replace(/_/g, " "),
+          text: humanTarget,
           mode: "hybrid",
-          limit: 1,
+          limit: 5,
         },
       );
-      if (hits[0]) {
-        workspaceStore.openDocument(hits[0].package_id, hits[0].entry_path, hits[0].title, mode);
-      } else {
-        notify(`Concept "${targetEntry}" not yet in Vault — create a note!`);
+      const needle = foldName(humanTarget);
+      const best =
+        hits.find((h) => foldName(h.title) === needle) ??
+        hits.find((h) => foldName(h.title).includes(needle)) ??
+        hits[0];
+      if (best) {
+        workspaceStore.openDocument(best.package_id, best.entry_path, best.title, mode);
+        return;
       }
+    } catch {}
+
+    // 4. Obsidian-style WikiLink auto-creation: if clicking [[New Topic]] that doesn't exist yet, create & open it!
+    if (kind === "wiki" && humanTarget.length > 0) {
+      try {
+        const slug = humanTarget
+          .toLowerCase()
+          .replace(/[^a-z0-9а-яё_-]+/gi, "-")
+          .replace(/^-|-$/g, "") || `note-${Date.now().toString(36)}`;
+        const created = await invoke<SavedNoteSummary>("save_vault_note", {
+          noteRelPath: `notes/${slug}`,
+          title: humanTarget,
+          markdownBody: `# ${humanTarget}\n\nLinked from [[${doc.title}]].\n`,
+        });
+        await onRefreshEngine();
+        notify(`Created linked note "${humanTarget}"`);
+        workspaceStore.openDocument("ark:pkg:user.vault", created.entry_path, created.title, mode);
+        return;
+      } catch {}
+    }
+
+    notify(`Target "${humanTarget}" was not found in mounted archives.`);
+  }
+
+  async function handleBodyClick(e: MouseEvent) {
+    const anchor = (e.target as HTMLElement | null)?.closest("a");
+    if (!anchor || !doc) return;
+
+    const mode = e.shiftKey ? "split" : e.ctrlKey || e.metaKey ? "tab" : "current";
+    const wikiAttr = anchor.getAttribute("data-ark-wiki");
+    if (wikiAttr) {
+      e.preventDefault();
+      await resolveAndNavigateLink(wikiAttr, "wiki", mode);
+      return;
+    }
+
+    const entryAttr = anchor.getAttribute("data-ark-entry");
+    if (entryAttr) {
+      e.preventDefault();
+      await resolveAndNavigateLink(entryAttr, "entry", mode);
+      return;
+    }
+
+    const rawHref = anchor.getAttribute("href") ?? "";
+    if (!rawHref) return;
+
+    if (rawHref.startsWith("#wiki:")) {
+      e.preventDefault();
+      await resolveAndNavigateLink(rawHref.slice(6), "wiki", mode);
+    } else if (rawHref.startsWith("#entry:")) {
+      e.preventDefault();
+      await resolveAndNavigateLink(rawHref.slice(7), "entry", mode);
+    } else if (rawHref.startsWith("#")) {
+      e.preventDefault();
+      scrollToAnchor(rawHref);
+    } else if (/^https?:\/\//i.test(rawHref)) {
+      e.preventDefault();
+      await navigator.clipboard.writeText(rawHref).catch(() => {});
+      notify(`External URL copied to clipboard: ${rawHref}`);
+    } else {
+      e.preventDefault();
+      await resolveAndNavigateLink(rawHref, "entry", mode);
+    }
+  }
+
+  function handleDrawerLink(lnk: ExtractedDocLink, e: MouseEvent) {
+    const mode = e.shiftKey ? "split" : "current";
+    if (lnk.kind === "wiki_concept") {
+      void resolveAndNavigateLink(lnk.target, "wiki", mode);
+    } else if (lnk.kind === "internal_entry") {
+      void resolveAndNavigateLink(lnk.target, "entry", mode);
+    } else {
+      void navigator.clipboard.writeText(lnk.target);
+      notify("External URL copied to clipboard");
     }
   }
 </script>
@@ -394,36 +571,42 @@
 
     {#if showConnections && doc}
       <aside class="conn-drawer">
-        {#if doc.headings.length > 0}
+        {#if doc.outline && doc.outline.length > 0}
           <div class="drawer-sec">
             <span class="sec-title">Outline</span>
-            <ul class="toc-list">
-              {#each doc.headings as h}
-                <li style="padding-left: {(h.level - 1) * 10}px">{h.text}</li>
+            <div class="toc-list">
+              {#each doc.outline as h}
+                <button
+                  type="button"
+                  class="toc-item"
+                  style="padding-left: {Math.max(6, (h.level - 1) * 11)}px"
+                  onclick={() => scrollToAnchor(h.anchor)}
+                >
+                  {h.text}
+                </button>
               {/each}
-            </ul>
+            </div>
           </div>
         {/if}
 
-        {#if doc.outgoing_links.length > 0}
+        {#if doc.links && doc.links.length > 0}
           <div class="drawer-sec">
-            <span class="sec-title">Connected Concepts ({doc.outgoing_links.length})</span>
+            <span class="sec-title">Links in Document ({doc.links.length})</span>
             <div class="link-chips">
-              {#each doc.outgoing_links.slice(0, 24) as lnk}
+              {#each doc.links.slice(0, 28) as lnk}
                 <button
                   type="button"
                   class="ark-btn"
                   style="font-size:11.5px;padding:3px 8px"
-                  onclick={(e) =>
-                    workspaceStore.openDocument(
-                      doc!.package_id,
-                      lnk.target,
-                      lnk.label || lnk.target,
-                      e.shiftKey ? "split" : "current",
-                    )}
+                  title="Click to follow · Shift+Click to open in split tile"
+                  onclick={(e) => handleDrawerLink(lnk, e)}
                 >
-                  <ArkIcon name="node-concept" size={12} {motionTier} />
-                  {lnk.label || lnk.target}
+                  <ArkIcon
+                    name={lnk.kind === "external_url" ? "ui-external-link" : "node-concept"}
+                    size={12}
+                    {motionTier}
+                  />
+                  {lnk.label || lnk.target.replace(/_/g, " ")}
                 </button>
               {/each}
             </div>
@@ -566,14 +749,29 @@
     letter-spacing: -0.02em;
   }
   .doc-html :global(a) {
-    color: var(--ark-ink);
+    color: var(--ark-accent);
     text-decoration: underline;
-    text-decoration-color: var(--ark-line-strong);
+    text-decoration-color: color-mix(in srgb, var(--ark-accent) 45%, transparent);
     text-underline-offset: 3px;
-    font-weight: 550;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .doc-html :global(a[data-ark-wiki])::before {
+    content: "[[";
+    opacity: 0.4;
+    font-weight: 400;
+    margin-right: 1px;
+  }
+  .doc-html :global(a[data-ark-wiki])::after {
+    content: "]]";
+    opacity: 0.4;
+    font-weight: 400;
+    margin-left: 1px;
   }
   .doc-html :global(a:hover) {
-    text-decoration-color: var(--ark-ink);
+    text-decoration-color: var(--ark-accent);
+    background: color-mix(in srgb, var(--ark-accent) 10%, transparent);
+    border-radius: 3px;
   }
   .doc-html :global(pre),
   .doc-html :global(code) {
@@ -635,7 +833,7 @@
     align-items: center;
   }
   .conn-drawer {
-    width: 245px;
+    width: 250px;
     border-left: 1px solid var(--ark-line);
     background: var(--ark-bg-elev);
     padding: 12px;
@@ -657,13 +855,18 @@
     color: var(--ark-ink-muted);
   }
   .toc-list {
-    list-style: none;
-    padding: 0;
-    margin: 0;
     display: grid;
-    gap: 4px;
+    gap: 2px;
+  }
+  .toc-item {
+    width: 100%;
+    text-align: left;
     font-size: 12px;
     color: var(--ark-ink-muted);
+    padding: 3px 6px;
+  }
+  .toc-item:hover {
+    color: var(--ark-ink);
   }
   .link-chips {
     display: flex;
