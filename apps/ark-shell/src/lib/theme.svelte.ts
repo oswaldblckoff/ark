@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DockPosition, ReaderFontFamily, ThemePalette, UiCustomization, UiProfile } from "./types";
 
@@ -166,6 +167,8 @@ export function hexToNormalizedRgb(hex: string): [number, number, number] {
 
 class ThemeController {
   config = $state<UiCustomization>(loadInitial());
+  private portableSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private hydrating = false;
 
   get activePalette(): ThemePalette {
     if (this.config.themeId === "custom" && this.config.customPalette) {
@@ -178,12 +181,53 @@ class ThemeController {
     return hexToNormalizedRgb(this.activePalette.ink);
   }
 
+  async hydrateFromPortableConfig() {
+    try {
+      const raw = await invoke<string | null>("read_portable_config", { key: "ui-settings" });
+      if (!raw) {
+        // Seed current config into the portable workspace folder on first boot
+        void invoke("write_portable_config", {
+          key: "ui-settings",
+          jsonValue: JSON.stringify(this.config),
+        }).catch(() => {});
+        return;
+      }
+      const parsed = JSON.parse(raw) as Partial<UiCustomization>;
+      this.hydrating = true;
+      this.config = {
+        ...structuredClone(DEFAULT_CONFIG),
+        ...parsed,
+        topBar: {
+          ...DEFAULT_CONFIG.topBar,
+          ...(parsed.topBar ?? {}),
+        },
+      };
+      this.persistAndApply();
+    } catch {
+      // Browser preview fallback
+    } finally {
+      this.hydrating = false;
+    }
+  }
+
+  private schedulePortableWrite() {
+    if (this.hydrating || typeof window === "undefined") return;
+    if (this.portableSaveTimer) clearTimeout(this.portableSaveTimer);
+    this.portableSaveTimer = setTimeout(() => {
+      void invoke("write_portable_config", {
+        key: "ui-settings",
+        jsonValue: JSON.stringify(this.config),
+      }).catch(() => {});
+    }, 250);
+  }
+
   persistAndApply() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.config));
     } catch {
       // Ignore storage quota errors
     }
+    this.schedulePortableWrite();
     if (typeof document === "undefined") return;
     const p = this.activePalette;
     const root = document.documentElement;

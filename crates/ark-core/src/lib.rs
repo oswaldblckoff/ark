@@ -95,6 +95,7 @@ pub struct EngineSnapshot {
     pub mirror_catalog_count: usize,
     pub vault_enabled: bool,
     pub micro_format_version: u16,
+    pub data_root_path: Option<String>,
     pub budget_report: BudgetReport,
 }
 
@@ -197,8 +198,141 @@ impl ArkEngine {
             learn,
             lan_server: None,
         };
+        let _ = engine.scan_and_mount_installed_packages();
         let _ = engine.refresh_vault_reader_and_index();
         Ok(engine)
+    }
+
+    pub fn data_root(&self) -> Option<&Path> {
+        self.data_root.as_deref()
+    }
+
+    pub fn flush_all_databases(&self) {
+        if let Some(ref v) = self.vault {
+            let _ = v.flush_wal();
+        }
+        let _ = self.learn.flush_wal();
+    }
+
+    fn sanitize_config_key(key: &str) -> Result<String, ArkError> {
+        let safe: String = key
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        if safe.is_empty() {
+            return Err(ArkError::InvalidManifest(
+                "config key must not be empty".into(),
+            ));
+        }
+        Ok(safe)
+    }
+
+    pub fn read_portable_config_json(&self, key: &str) -> Result<Option<String>, ArkError> {
+        let Some(root) = &self.data_root else {
+            return Ok(None);
+        };
+        let safe = Self::sanitize_config_key(key)?;
+        let path = root.join("config").join(format!("{safe}.json"));
+        if !path.exists() {
+            return Ok(None);
+        }
+        let content = std::fs::read_to_string(path)?;
+        Ok(Some(content))
+    }
+
+    pub fn write_portable_config_json(&self, key: &str, raw_json: &str) -> Result<(), ArkError> {
+        let Some(root) = &self.data_root else {
+            return Ok(());
+        };
+        let safe = Self::sanitize_config_key(key)?;
+        let dir = root.join("config");
+        std::fs::create_dir_all(&dir)?;
+        let dst = dir.join(format!("{safe}.json"));
+        let tmp = dst.with_extension("json.tmp");
+        std::fs::write(&tmp, raw_json)?;
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    }
+
+    /// Walks `<data_root>/packages/*/*/manifest.arkpack.json` on startup so every downloaded
+    /// `.zim`, `.epub`, `.pdf`, or `.pmtiles` archive automatically remounts across restarts
+    /// and portable workspace switches.
+    pub fn scan_and_mount_installed_packages(&mut self) -> Result<usize, ArkError> {
+        let Some(root) = self.data_root.clone() else {
+            return Ok(0);
+        };
+        let packages_root = root.join("packages");
+        if !packages_root.exists() {
+            return Ok(0);
+        }
+        let mut mounted = 0usize;
+        let Ok(pkg_dirs) = std::fs::read_dir(&packages_root) else {
+            return Ok(0);
+        };
+        for pkg_entry in pkg_dirs.flatten() {
+            let pkg_path = pkg_entry.path();
+            if !pkg_path.is_dir() {
+                continue;
+            }
+            let Ok(ver_dirs) = std::fs::read_dir(&pkg_path) else {
+                continue;
+            };
+            for ver_entry in ver_dirs.flatten() {
+                let ver_path = ver_entry.path();
+                if !ver_path.is_dir() {
+                    continue;
+                }
+                let manifest_path = ver_path.join("manifest.arkpack.json");
+                if !manifest_path.exists() {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                    continue;
+                };
+                let Ok(manifest) = serde_json::from_str::<OverlayPackageManifest>(&raw) else {
+                    continue;
+                };
+                let archive_path = ver_path.join(&manifest.file_name);
+                if !archive_path.exists() {
+                    continue;
+                }
+                if self.packages.contains_key(&manifest.package_id) {
+                    continue;
+                }
+                self.package_paths
+                    .insert(manifest.package_id.clone(), archive_path.clone());
+                self.packages.insert(
+                    manifest.package_id.clone(),
+                    InstalledPackageRecord {
+                        id: manifest.package_id.clone(),
+                        display_name: manifest.name.clone(),
+                        version: manifest.version.clone(),
+                        format: manifest.format.as_str().to_owned(),
+                        archive_bytes: manifest.installed_bytes,
+                        index_bytes: 0,
+                        license_spdx: manifest.license_spdx.clone(),
+                    },
+                );
+                if manifest.format == PackageFormat::Pmtiles {
+                    if let Ok(map_reader) =
+                        PmTilesReader::open_file(manifest.package_id.clone(), &archive_path)
+                    {
+                        self.maps
+                            .insert(manifest.package_id.clone(), Arc::new(map_reader));
+                        mounted += 1;
+                    }
+                } else if let Ok(reader) = Self::open_reader_for_format(
+                    manifest.package_id.clone(),
+                    manifest.format,
+                    &archive_path,
+                ) {
+                    self.readers.insert(manifest.package_id.clone(), reader);
+                    mounted += 1;
+                }
+            }
+        }
+        Ok(mounted)
     }
 
     pub fn detect_hardware(&self) -> HardwareTelemetry {
@@ -764,6 +898,46 @@ impl ArkEngine {
         vault.empty_trash()
     }
 
+    pub fn create_vault_folder(&self, folder_rel_path: &str) -> Result<String, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+        })?;
+        vault.create_folder(folder_rel_path)
+    }
+
+    pub fn list_vault_folders(&self) -> Result<Vec<String>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_folders(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn move_vault_note(
+        &mut self,
+        from_entry_path: &str,
+        to_rel_path: &str,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let moved = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.move_note(from_entry_path, to_rel_path)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(moved)
+    }
+
+    pub fn delete_vault_folder(&mut self, folder_rel_path: &str) -> Result<usize, ArkError> {
+        let trashed = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.delete_folder(folder_rel_path)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(trashed)
+    }
+
     pub fn list_all_flashcards(&self, limit: usize) -> Result<Vec<FlashcardRecord>, ArkError> {
         self.learn.list_all_flashcards(limit)
     }
@@ -1324,6 +1498,10 @@ impl ArkEngine {
             mirror_catalog_count: self.mirror_store.package_count().unwrap_or(0),
             vault_enabled: self.vault.is_some(),
             micro_format_version: ark_micro::MICRO_FORMAT_VERSION,
+            data_root_path: self
+                .data_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             budget_report: self.evaluate_budget(0, 0, baseline_ram_bytes),
         }
     }

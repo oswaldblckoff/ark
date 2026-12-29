@@ -1,8 +1,8 @@
 {
   "feed_id": "ark.official.seed",
   "feed_name": "ARK Curated Open Knowledge Mirrors",
-  "generation": 2,
-  "updated_at": "2026-12-26T00:00:00Z",
+  "generation": 3,
+  "updated_at": "2026-12-29T00:00:00Z",
   "packages": [
     {
       "schema_version": 1,
@@ -36,6 +36,31 @@
     },
     {
       "schema_version": 1,
+      "package_id": "ark:pkg:maps.protomaps.firenze",
+      "name": "Protomaps OpenStreetMap — Florence Vector Map (Starter)",
+      "version": "2026-12",
+      "description": "Compact 6.3 MB offline OpenStreetMap vector tile archive (.pmtiles v3) to test zero-copy offline maps immediately.",
+      "category": "maps",
+      "languages": ["en", "it"],
+      "format": "pmtiles",
+      "file_name": "protomaps_firenze.pmtiles",
+      "publisher": "Protomaps / OpenStreetMap Contributors",
+      "license_spdx": "ODbL-1.0",
+      "download_bytes": 6601156,
+      "installed_bytes": 6601156,
+      "estimated_index_bytes": 0,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "7190f3d807a62f4f012b574007c96b809f6842f45a6b0c508639331fc68fd30a",
+      "mirrors": [
+        {
+          "url": "https://protomaps.github.io/PMTiles/protomaps(vector)ODbL_firenze.pmtiles",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
       "package_id": "ark:pkg:kiwix.devdocs.rust",
       "name": "Rust Language & Standard Library Reference (DevDocs)",
       "version": "2026-10",
@@ -56,6 +81,11 @@
           "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
           "priority": 1,
           "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     },
@@ -81,6 +111,11 @@
           "url": "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
           "priority": 1,
           "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     },
@@ -106,6 +141,11 @@
           "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
           "priority": 1,
           "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     },
@@ -131,6 +171,11 @@
           "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
           "priority": 1,
           "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     },
@@ -156,6 +201,11 @@
           "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
           "priority": 1,
           "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     }

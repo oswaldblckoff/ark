@@ -96,6 +96,8 @@
   $effect(() => {
     themeStore.persistAndApply();
     void refreshEngine();
+    void themeStore.hydrateFromPortableConfig();
+    void workspaceStore.hydrateFromPortableConfig();
 
     const syncVisibility = () => {
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;

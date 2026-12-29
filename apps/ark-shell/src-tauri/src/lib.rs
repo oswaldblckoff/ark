@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ark_core::{
@@ -39,6 +40,74 @@ const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 #[derive(Debug)]
 pub struct AppState {
     engine: Mutex<ArkEngine>,
+    default_data_dir: PathBuf,
+    pointer_file_path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspacePointer {
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceStorageInfo {
+    pub current_data_dir: String,
+    pub default_data_dir: String,
+    pub is_custom: bool,
+    pub pointer_file_path: String,
+    pub free_disk_bytes: u64,
+}
+
+fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
+    if let Ok(app_data) = std::env::var("APPDATA")
+        && !app_data.trim().is_empty()
+    {
+        return PathBuf::from(app_data)
+            .join("ARK")
+            .join("workspace-pointer.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("ark")
+            .join("workspace-pointer.json");
+    }
+    base_dir.join("ark-workspace-pointer.json")
+}
+
+fn copy_dir_recursive_skip_existing(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        // Skip volatile SQLite shm/wal lock files once checkpointed
+        if name_str.ends_with("-shm") || name_str.ends_with(".tmp") {
+            continue;
+        }
+        let dst_path = dst.join(&file_name);
+        if src_path.is_dir() {
+            copied += copy_dir_recursive_skip_existing(&src_path, &dst_path)?;
+        } else {
+            let need_copy = match (std::fs::metadata(&src_path), std::fs::metadata(&dst_path)) {
+                (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            if need_copy {
+                std::fs::copy(&src_path, &dst_path)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 impl AppState {
@@ -58,8 +127,11 @@ impl Default for AppState {
             FALLBACK_STORAGE_BUDGET_BYTES
         };
         let budget = ResourceBudget::preset(ResourceMode::Balanced, initial_storage);
+        let fallback_dir = std::env::temp_dir().join("ark-default");
         Self {
             engine: Mutex::new(ArkEngine::new(budget)),
+            pointer_file_path: fallback_dir.join("workspace-pointer.json"),
+            default_data_dir: fallback_dir,
         }
     }
 }
@@ -674,6 +746,138 @@ fn empty_vault_trash_cmd(state: State<'_, AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
+fn create_vault_folder_cmd(
+    folder_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let guard = state.lock_engine();
+    guard
+        .create_vault_folder(&folder_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_vault_folders_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let guard = state.lock_engine();
+    guard.list_vault_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn move_vault_note_cmd(
+    from_entry_path: String,
+    to_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .move_vault_note(&from_entry_path, &to_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_vault_folder_cmd(
+    folder_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .delete_vault_folder(&folder_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceStorageInfo, String> {
+    let guard = state.lock_engine();
+    let current = guard
+        .data_root()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.default_data_dir.clone());
+    let hw = HardwareTelemetry::detect(Some(&current));
+    Ok(WorkspaceStorageInfo {
+        current_data_dir: current.to_string_lossy().into_owned(),
+        default_data_dir: state.default_data_dir.to_string_lossy().into_owned(),
+        is_custom: current != state.default_data_dir,
+        pointer_file_path: state.pointer_file_path.to_string_lossy().into_owned(),
+        free_disk_bytes: hw.free_disk_bytes,
+    })
+}
+
+#[tauri::command]
+fn switch_workspace_data_dir(
+    new_dir: String,
+    migrate_existing: bool,
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, String> {
+    let trimmed = new_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Target workspace folder path cannot be empty.".to_owned());
+    }
+    let dst_dir = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|e| format!("Cannot create target folder '{}': {e}", dst_dir.display()))?;
+
+    let mut guard = state.lock_engine();
+    guard.flush_all_databases();
+    let old_dir = guard.data_root().map(Path::to_path_buf);
+
+    if migrate_existing
+        && let Some(src_root) = old_dir.as_ref()
+        && src_root != &dst_dir
+    {
+        for sub in ["vault", "packages", "indexes", "catalogs", "config"] {
+            let _ = copy_dir_recursive_skip_existing(&src_root.join(sub), &dst_dir.join(sub));
+        }
+    }
+
+    let hw = HardwareTelemetry::detect(Some(&dst_dir));
+    let storage_limit = if hw.free_disk_bytes > 0 {
+        hw.free_disk_bytes
+    } else {
+        FALLBACK_STORAGE_BUDGET_BYTES
+    };
+    let next_budget = ResourceBudget::preset(guard.resource_budget().mode, storage_limit);
+    let next_engine = ArkEngine::open_with_data_dir(next_budget, &dst_dir).map_err(|e| {
+        format!(
+            "Failed to initialize workspace in '{}': {e}",
+            dst_dir.display()
+        )
+    })?;
+
+    if let Some(parent) = state.pointer_file_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pointer = WorkspacePointer {
+        data_dir: dst_dir.to_string_lossy().into_owned(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&pointer) {
+        let _ = std::fs::write(&state.pointer_file_path, json);
+    }
+
+    *guard = next_engine;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn read_portable_config(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let guard = state.lock_engine();
+    guard
+        .read_portable_config_json(&key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_portable_config(
+    key: String,
+    json_value: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard
+        .write_portable_config_json(&key, &json_value)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_all_flashcards_cmd(
     limit: Option<usize>,
     state: State<'_, AppState>,
@@ -796,13 +1000,22 @@ fn index_mounted_package(
 fn search_knowledge(
     text: String,
     mode: Option<SearchMode>,
+    package_filter: Option<Vec<String>>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FusedSearchResult>, String> {
+    let mut parsed_filter = Vec::new();
+    if let Some(list) = package_filter {
+        for raw in list {
+            if let Ok(id) = PackageId::parse(raw) {
+                parsed_filter.push(id);
+            }
+        }
+    }
     let query = SearchQuery {
         text,
         mode: mode.unwrap_or(SearchMode::Hybrid),
-        package_filter: Vec::new(),
+        package_filter: parsed_filter,
         languages: Vec::new(),
         limit: limit.unwrap_or(25).min(100),
     };
@@ -1030,10 +1243,17 @@ pub fn run() {
     } else {
         cwd
     };
-    let data_dir = base_dir.join("ark-data");
+    let default_data_dir = base_dir.join("ark-data");
+    let pointer_file_path = resolve_pointer_file_path(&base_dir);
+    let data_dir = std::fs::read_to_string(&pointer_file_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<WorkspacePointer>(&raw).ok())
+        .map(|p| PathBuf::from(p.data_dir))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| default_data_dir.clone());
     let first_boot = !data_dir.join("vault").join("vault.sqlite").exists();
 
-    let hw = HardwareTelemetry::detect(None);
+    let hw = HardwareTelemetry::detect(Some(&data_dir));
     let storage_limit = if hw.free_disk_bytes > 0 {
         hw.free_disk_bytes
     } else {
@@ -1064,6 +1284,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(AppState {
             engine: Mutex::new(engine),
+            default_data_dir,
+            pointer_file_path,
         })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -1118,6 +1340,14 @@ pub fn run() {
             restore_vault_trash_item,
             purge_vault_trash_item,
             empty_vault_trash_cmd,
+            create_vault_folder_cmd,
+            list_vault_folders_cmd,
+            move_vault_note_cmd,
+            delete_vault_folder_cmd,
+            get_workspace_storage_info,
+            switch_workspace_data_dir,
+            read_portable_config,
+            write_portable_config,
             list_all_flashcards_cmd,
             delete_flashcard_cmd,
             remove_installed_package,

@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { themeStore } from "./theme.svelte";
 import type {
   FloatingWindow,
@@ -200,6 +201,7 @@ class WorkspaceController {
   zenMode = $state<boolean>(false);
   pendingSession = $state<SavedSessionSummary | null>(null);
   pointerDrag = $state<PointerTabDrag | null>(null);
+  private portableSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     const stored = readStoredSession();
@@ -236,16 +238,62 @@ class WorkspaceController {
     );
   }
 
-  saveSession() {
+  async hydrateFromPortableConfig() {
     try {
-      localStorage.setItem(
-        SESSION_KEY,
-        JSON.stringify({
-          desktops: this.desktops,
-          activeWorkspaceIndex: this.activeWorkspaceIndex,
-        }),
-      );
+      const raw = await invoke<string | null>("read_portable_config", {
+        key: "workspace-session",
+      });
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        desktops?: WorkspaceDesktop[];
+        activeWorkspaceIndex?: number;
+      };
+      if (!Array.isArray(parsed.desktops) || parsed.desktops.length !== 4) return;
+      for (const d of parsed.desktops) {
+        if (!Array.isArray(d.floating)) d.floating = [];
+      }
+      if (themeStore.config.autoRestoreSession) {
+        this.desktops = parsed.desktops;
+        this.activeWorkspaceIndex = parsed.activeWorkspaceIndex ?? 0;
+        this.pendingSession = null;
+      } else {
+        const allTabs = parsed.desktops.flatMap((d) => [
+          ...collectLeaves(d.root).flatMap((l) => l.tabs),
+          ...d.floating.map((f) => f.tab),
+        ]);
+        const nonBridge = allTabs.filter((t) => t.kind !== "bridge");
+        if (nonBridge.length > 0) {
+          this.pendingSession = {
+            tileCount: parsed.desktops.reduce(
+              (s, d) => s + collectLeaves(d.root).length + d.floating.length,
+              0,
+            ),
+            tabTitles: nonBridge.slice(0, 4).map((t) => t.title),
+            desktops: parsed.desktops,
+            activeWorkspaceIndex: parsed.activeWorkspaceIndex ?? 0,
+          };
+        }
+      }
+    } catch {
+      // Browser preview fallback
+    }
+  }
+
+  saveSession() {
+    const serialized = JSON.stringify({
+      desktops: this.desktops,
+      activeWorkspaceIndex: this.activeWorkspaceIndex,
+    });
+    try {
+      localStorage.setItem(SESSION_KEY, serialized);
     } catch {}
+    if (this.portableSaveTimer) clearTimeout(this.portableSaveTimer);
+    this.portableSaveTimer = setTimeout(() => {
+      void invoke("write_portable_config", {
+        key: "workspace-session",
+        jsonValue: serialized,
+      }).catch(() => {});
+    }, 300);
   }
 
   restorePendingSession() {

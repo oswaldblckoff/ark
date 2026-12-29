@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { BUILTIN_THEMES, themeStore } from "../lib/theme.svelte";
+  import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     DockPosition,
     EngineSnapshot,
     MotionTier,
     ReaderFontFamily,
     ResourceMode,
+    WorkspaceStorageInfo,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
@@ -13,17 +16,35 @@
     snapshot: EngineSnapshot | null;
     motionTier: MotionTier;
     onSetResourceMode: (mode: ResourceMode) => void;
+    onRefreshEngine?: () => Promise<void>;
   }
 
-  let { snapshot, motionTier, onSetResourceMode }: Props = $props();
+  let { snapshot, motionTier, onSetResourceMode, onRefreshEngine }: Props = $props();
 
-  type SettingsSection = "appearance" | "reading" | "performance" | "advanced" | "about";
+  type SettingsSection =
+    | "storage"
+    | "appearance"
+    | "reading"
+    | "performance"
+    | "advanced"
+    | "about";
   let section = $state<SettingsSection>("appearance");
+
+  let storageInfo = $state<WorkspaceStorageInfo | null>(null);
+  let targetFolderInput = $state("");
+  let migrateExisting = $state(true);
+  let switchingFolder = $state(false);
 
   let dotfileText = $state("");
   let feedback = $state<string | null>(null);
 
   const SECTIONS: { id: SettingsSection; label: string; desc: string; icon: string }[] = [
+    {
+      id: "storage",
+      label: "Storage & Folder",
+      desc: "Keep ALL data in any custom folder",
+      icon: "res-disk",
+    },
     {
       id: "appearance",
       label: "Appearance",
@@ -55,6 +76,46 @@
       icon: "nav-library",
     },
   ];
+
+  function fmtDisk(b: number): string {
+    if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(1)} GiB`;
+    return `${Math.round(b / 1024 ** 2)} MiB`;
+  }
+
+  async function loadStorageInfo() {
+    try {
+      storageInfo = await invoke<WorkspaceStorageInfo>("get_workspace_storage_info");
+      if (!targetFolderInput) {
+        targetFolderInput = storageInfo.current_data_dir;
+      }
+    } catch {}
+  }
+
+  async function applyNewWorkspaceFolder() {
+    const target = targetFolderInput.trim();
+    if (!target) return;
+    switchingFolder = true;
+    feedback = "Switching workspace folder and syncing portable config…";
+    try {
+      await invoke("switch_workspace_data_dir", {
+        newDir: target,
+        migrateExisting,
+      });
+      await loadStorageInfo();
+      await themeStore.hydrateFromPortableConfig();
+      await workspaceStore.hydrateFromPortableConfig();
+      if (onRefreshEngine) await onRefreshEngine();
+      feedback = `All ARK data, settings, notes, packages, and lessons now live in: ${target}`;
+    } catch (err) {
+      feedback = `Could not switch folder: ${String(err)}`;
+    } finally {
+      switchingFolder = false;
+    }
+  }
+
+  $effect(() => {
+    void loadStorageInfo();
+  });
 
   function exportDotfile() {
     dotfileText = themeStore.exportDotfileJson();
@@ -106,7 +167,64 @@
   </aside>
 
   <div class="settings-content">
-    {#if section === "appearance"}
+    {#if section === "storage"}
+      <header class="sec-header">
+        <h2>Portable Workspace Folder</h2>
+        <p>Everything you create or download — notes, nested folders, Wikipedia archives, offline maps, flashcards, themes, and settings — lives inside ONE folder of your choice.</p>
+      </header>
+
+      <section class="group-card">
+        <div class="group-title">
+          <strong>Active Data Directory</strong>
+          <span>Move or copy this folder anywhere (external SSD, NAS, another PC) and point ARK to it.</span>
+        </div>
+
+        {#if storageInfo}
+          <div class="stat-pill">
+            <span>Currently Active ({storageInfo.is_custom ? "Custom External Folder" : "Default Folder"})</span>
+            <strong class="ark-mono" style="word-break:break-all;font-size:12.5px">
+              {storageInfo.current_data_dir}
+            </strong>
+            <span class="ark-mono">Free space on drive: {fmtDisk(storageInfo.free_disk_bytes)}</span>
+          </div>
+        {/if}
+
+        <div style="display:grid;gap:8px">
+          <label for="ark-workspace-dir-input" style="font-size:12.5px;font-weight:600">
+            New External Folder Path
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input
+              id="ark-workspace-dir-input"
+              bind:value={targetFolderInput}
+              class="ark-mono"
+              placeholder="e.g. D:\MyARK or E:\Portable\ARK-Data"
+              style="flex:1;min-width:240px"
+            />
+            <button
+              type="button"
+              class="ark-btn-primary"
+              disabled={switchingFolder}
+              onclick={applyNewWorkspaceFolder}
+            >
+              {switchingFolder ? "Switching…" : "Use This Folder"}
+            </button>
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <div>
+            <strong>Copy my existing notes, packages, lessons &amp; settings into the new folder</strong>
+            <span>Uncheck if you are pointing ARK to a folder that already contains an ARK workspace.</span>
+          </div>
+          <input type="checkbox" bind:checked={migrateExisting} />
+        </label>
+
+        <div style="font-size:11.5px;color:var(--ark-ink-muted);line-height:1.5">
+          Inside this folder ARK stores: <code>vault/</code> (notes &amp; nested folders), <code>packages/</code> (downloaded wikis &amp; maps), <code>indexes/</code> (search &amp; graph), <code>catalogs/</code> (mirror registry), and <code>config/</code> (themes &amp; tab layout).
+        </div>
+      </section>
+    {:else if section === "appearance"}
       <header class="sec-header">
         <h2>Appearance &amp; Workspace Style</h2>
         <p>Choose how ARK looks and how clean or detailed you want the interface to feel.</p>

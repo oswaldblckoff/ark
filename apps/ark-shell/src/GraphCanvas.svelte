@@ -1,5 +1,6 @@
 <script lang="ts">
   import { themeStore } from "./lib/theme.svelte";
+  import type { MotionTier } from "./lib/types";
 
   export interface GraphNode {
     node_id: string;
@@ -29,10 +30,12 @@
 
   let {
     subgraph,
+    motionTier = "essential",
     onSelectNode,
     onReviewEdge,
   }: {
     subgraph: GraphSubgraph;
+    motionTier?: MotionTier;
     onSelectNode: (node: GraphNode) => void;
     onReviewEdge: (edgeId: number, accept: boolean) => void;
   } = $props();
@@ -43,95 +46,248 @@
 
   // Viewport CSS dimensions (synced via ResizeObserver for crisp HiDPI rendering)
   let viewWidth = $state(860);
-  let viewHeight = $state(410);
+  let viewHeight = $state(420);
 
-  // Interactive camera & node drag state
+  // Interactive camera state
   let panX = $state(0);
   let panY = $state(0);
   let zoom = $state(1);
-  let manualCoords = $state<Record<string, { x: number; y: number }>>({});
   let hoveredNodeId = $state<string | null>(null);
   let isPanning = $state(false);
   let draggingNodeId = $state<string | null>(null);
-  let lastCenterId = "";
+  let physicsAwake = $state(false);
 
-  interface PositionedNode extends GraphNode {
+  // Internal mutable physics simulation arrays (outside reactive runes for smooth 60fps!)
+  interface SimNode extends GraphNode {
     x: number;
     y: number;
+    vx: number;
+    vy: number;
+    pinned: boolean;
   }
 
-  // Reset camera & custom node offsets when the center topic changes
-  $effect(() => {
-    if (subgraph.center_id !== lastCenterId) {
-      lastCenterId = subgraph.center_id;
+  let simNodes: SimNode[] = [];
+  let simMap = new Map<string, SimNode>();
+  let rafId: number | null = null;
+  let lastGraphSig = "";
+
+  function syncSimulationFromSubgraph() {
+    const sig = `${subgraph.center_id}|${subgraph.nodes.map((n) => n.node_id).sort().join(",")}|${subgraph.edges.length}`;
+    if (sig === lastGraphSig && simNodes.length === subgraph.nodes.length) {
+      return;
+    }
+    const isNewCenter = !lastGraphSig.startsWith(`${subgraph.center_id}|`);
+    lastGraphSig = sig;
+
+    const prevMap = simMap;
+    const nextNodes: SimNode[] = [];
+    const nextMap = new Map<string, SimNode>();
+    const others = subgraph.nodes.filter((n) => n.node_id !== subgraph.center_id);
+    const total = Math.max(others.length, 1);
+    const baseRadius = Math.min(viewWidth, viewHeight) * 0.28;
+
+    subgraph.nodes.forEach((node) => {
+      const prev = prevMap.get(node.node_id);
+      if (prev && !isNewCenter) {
+        const reused: SimNode = {
+          ...node,
+          x: prev.x,
+          y: prev.y,
+          vx: prev.vx,
+          vy: prev.vy,
+          pinned: prev.pinned,
+        };
+        nextNodes.push(reused);
+        nextMap.set(node.node_id, reused);
+        return;
+      }
+
+      if (node.node_id === subgraph.center_id) {
+        const centerNode: SimNode = { ...node, x: 0, y: 0, vx: 0, vy: 0, pinned: false };
+        nextNodes.push(centerNode);
+        nextMap.set(node.node_id, centerNode);
+        return;
+      }
+
+      const idx = others.findIndex((o) => o.node_id === node.node_id);
+      const angle = (2 * Math.PI * Math.max(idx, 0)) / total - Math.PI / 2;
+      const r = total <= 6 ? baseRadius : idx % 2 === 0 ? baseRadius * 0.85 : baseRadius * 1.25;
+      const n: SimNode = {
+        ...node,
+        x: Math.cos(angle) * r,
+        y: Math.sin(angle) * r * 0.82,
+        vx: 0,
+        vy: 0,
+        pinned: false,
+      };
+      nextNodes.push(n);
+      nextMap.set(node.node_id, n);
+    });
+
+    simNodes = nextNodes;
+    simMap = nextMap;
+
+    if (isNewCenter) {
       panX = 0;
       panY = 0;
       zoom = 1;
-      manualCoords = {};
       hoveredNodeId = null;
     }
-  });
 
-  // Observe container size for razor-sharp HiDPI canvas sizing
-  $effect(() => {
-    if (!stageEl || listMode) return;
-    const updateSize = () => {
-      if (!stageEl) return;
-      const rect = stageEl.getBoundingClientRect();
-      if (rect.width > 40) viewWidth = Math.round(rect.width);
-      if (rect.height > 40) viewHeight = Math.round(rect.height);
-    };
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(stageEl);
-    return () => ro.disconnect();
-  });
-
-  // Base layout in world coordinates centered around (0, 0)
-  const positioned = $derived.by<PositionedNode[]>(() => {
-    if (subgraph.nodes.length === 0) return [];
-
-    const others = subgraph.nodes.filter((n) => n.node_id !== subgraph.center_id);
-    const baseRadius = Math.min(viewWidth, viewHeight) * 0.32;
-
-    return subgraph.nodes.map((node) => {
-      const override = manualCoords[node.node_id];
-      if (override) {
-        return { ...node, x: override.x, y: override.y };
+    if (motionTier === "off") {
+      // Settle statically without burning animation frames in Eco mode
+      for (let i = 0; i < 85; i += 1) {
+        stepPhysics();
       }
-      if (node.node_id === subgraph.center_id) {
-        return { ...node, x: 0, y: 0 };
-      }
-      const idx = others.findIndex((o) => o.node_id === node.node_id);
-      const total = Math.max(others.length, 1);
-      const angle = (2 * Math.PI * Math.max(idx, 0)) / total - Math.PI / 2;
-      const ring = total <= 8 ? baseRadius : idx % 2 === 0 ? baseRadius * 0.82 : baseRadius * 1.18;
-      return {
-        ...node,
-        x: Math.cos(angle) * ring,
-        y: Math.sin(angle) * (ring * 0.86),
-      };
-    });
-  });
+      drawCanvas();
+    } else {
+      wakePhysics();
+    }
+  }
 
-  const hoveredNode = $derived(
-    hoveredNodeId ? positioned.find((n) => n.node_id === hoveredNodeId) ?? null : null,
-  );
+  /**
+   * Inertial force-directed physics step:
+   * - Coulomb node-node repulsion prevents overlap
+   * - Hooke's law edge springs pull linked neighbors together when dragging any node!
+   * - Soft center gravity keeps disconnected clusters inside view
+   * - Velocity damping gives natural organic momentum & smooth settle
+   */
+  function stepPhysics(): number {
+    const count = simNodes.length;
+    if (count === 0) return 0;
+
+    const repulsionStrength = 6200;
+    const springRestLength = 122;
+    const springK = 0.048;
+    const centerGravity = 0.0085;
+    const damping = 0.84;
+    const maxSpeed = 24;
+
+    // 1. Repulsion between all pairs
+    for (let i = 0; i < count; i += 1) {
+      const a = simNodes[i];
+      for (let j = i + 1; j < count; j += 1) {
+        const b = simNodes[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let distSq = dx * dx + dy * dy;
+        if (distSq < 1) {
+          dx = (i % 2 === 0 ? 1 : -1) * 1.5;
+          dy = (j % 2 === 0 ? -1 : 1) * 1.5;
+          distSq = dx * dx + dy * dy;
+        }
+        const dist = Math.sqrt(distSq);
+        const force = repulsionStrength / distSq;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+
+        if (!a.pinned && a.node_id !== draggingNodeId) {
+          a.vx -= fx;
+          a.vy -= fy;
+        }
+        if (!b.pinned && b.node_id !== draggingNodeId) {
+          b.vx += fx;
+          b.vy += fy;
+        }
+      }
+    }
+
+    // 2. Hooke's law spring attraction along every edge
+    for (const edge of subgraph.edges) {
+      const a = simMap.get(edge.from_id);
+      const b = simMap.get(edge.to_id);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(Math.hypot(dx, dy), 0.1);
+      const stretch = dist - springRestLength;
+      const k = edge.status === "candidate" ? springK * 0.65 : springK;
+      const fx = (dx / dist) * stretch * k;
+      const fy = (dy / dist) * stretch * k;
+
+      if (!a.pinned && a.node_id !== draggingNodeId) {
+        a.vx += fx;
+        a.vy += fy;
+      }
+      if (!b.pinned && b.node_id !== draggingNodeId) {
+        b.vx -= fx;
+        b.vy -= fy;
+      }
+    }
+
+    // 3. Soft center pull & velocity integration
+    let totalEnergy = 0;
+    for (const n of simNodes) {
+      if (n.pinned || n.node_id === draggingNodeId) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
+      const pull = n.node_id === subgraph.center_id ? centerGravity * 2.2 : centerGravity;
+      n.vx -= n.x * pull;
+      n.vy -= n.y * pull;
+
+      n.vx *= damping;
+      n.vy *= damping;
+
+      const speed = Math.hypot(n.vx, n.vy);
+      if (speed > maxSpeed) {
+        n.vx = (n.vx / speed) * maxSpeed;
+        n.vy = (n.vy / speed) * maxSpeed;
+      }
+
+      n.x += n.vx;
+      n.y += n.vy;
+      totalEnergy += speed * speed;
+    }
+
+    return totalEnergy;
+  }
+
+  function tickLoop() {
+    rafId = null;
+    if (listMode) {
+      physicsAwake = false;
+      return;
+    }
+    const energy = stepPhysics();
+    drawCanvas();
+
+    if (energy > 0.045 || draggingNodeId !== null) {
+      physicsAwake = true;
+      rafId = requestAnimationFrame(tickLoop);
+    } else {
+      physicsAwake = false;
+    }
+  }
+
+  function wakePhysics() {
+    if (motionTier === "off") {
+      stepPhysics();
+      drawCanvas();
+      return;
+    }
+    if (rafId === null && !listMode) {
+      physicsAwake = true;
+      rafId = requestAnimationFrame(tickLoop);
+    }
+  }
 
   function screenToWorld(clientX: number, clientY: number): { wx: number; wy: number } {
     if (!canvasEl) return { wx: 0, wy: 0 };
     const rect = canvasEl.getBoundingClientRect();
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    const wx = (sx - viewWidth / 2 - panX) / zoom;
-    const wy = (sy - viewHeight / 2 - panY) / zoom;
-    return { wx, wy };
+    return {
+      wx: (sx - viewWidth / 2 - panX) / zoom,
+      wy: (sy - viewHeight / 2 - panY) / zoom,
+    };
   }
 
-  function findNodeAtWorld(wx: number, wy: number): PositionedNode | null {
+  function findNodeAtWorld(wx: number, wy: number): SimNode | null {
     const hitRadius = 18 / Math.max(zoom, 0.5);
-    for (let i = positioned.length - 1; i >= 0; i -= 1) {
-      const n = positioned[i];
+    for (let i = simNodes.length - 1; i >= 0; i -= 1) {
+      const n = simNodes[i];
       if (Math.hypot(n.x - wx, n.y - wy) <= hitRadius) {
         return n;
       }
@@ -141,7 +297,7 @@
 
   function adjustZoom(factor: number, focalScreenX?: number, focalScreenY?: number) {
     const prevZoom = zoom;
-    const nextZoom = Math.min(3.2, Math.max(0.35, Number((prevZoom * factor).toFixed(3))));
+    const nextZoom = Math.min(3.2, Math.max(0.32, Number((prevZoom * factor).toFixed(3))));
     if (nextZoom === prevZoom) return;
 
     if (focalScreenX !== undefined && focalScreenY !== undefined) {
@@ -152,13 +308,35 @@
       panY -= dy * (ratio - 1);
     }
     zoom = nextZoom;
+    drawCanvas();
   }
 
-  function resetCamera() {
+  function resetCameraAndReheat() {
     panX = 0;
     panY = 0;
     zoom = 1;
-    manualCoords = {};
+    const others = simNodes.filter((n) => n.node_id !== subgraph.center_id);
+    const baseRadius = Math.min(viewWidth, viewHeight) * 0.28;
+    simNodes.forEach((n) => {
+      n.pinned = false;
+      n.vx = 0;
+      n.vy = 0;
+      if (n.node_id === subgraph.center_id) {
+        n.x = 0;
+        n.y = 0;
+      } else {
+        const idx = others.findIndex((o) => o.node_id === n.node_id);
+        const angle = (2 * Math.PI * Math.max(idx, 0)) / Math.max(others.length, 1) - Math.PI / 2;
+        n.x = Math.cos(angle) * baseRadius;
+        n.y = Math.sin(angle) * baseRadius * 0.82;
+      }
+    });
+    if (motionTier === "off") {
+      for (let i = 0; i < 65; i += 1) stepPhysics();
+      drawCanvas();
+    } else {
+      wakePhysics();
+    }
   }
 
   function handleWheel(e: WheelEvent) {
@@ -167,8 +345,7 @@
     const rect = canvasEl.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.13 : 0.88;
-    adjustZoom(factor, sx, sy);
+    adjustZoom(e.deltaY < 0 ? 1.14 : 0.87, sx, sy);
   }
 
   function handlePointerDown(e: PointerEvent) {
@@ -182,20 +359,20 @@
 
     if (hit) {
       draggingNodeId = hit.node_id;
+      hit.vx = 0;
+      hit.vy = 0;
       const origX = hit.x;
       const origY = hit.y;
+      wakePhysics();
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startClientX;
         const dy = ev.clientY - startClientY;
         movedDistance = Math.hypot(dx, dy);
-        manualCoords = {
-          ...manualCoords,
-          [hit.node_id]: {
-            x: origX + dx / zoom,
-            y: origY + dy / zoom,
-          },
-        };
+        hit.x = origX + dx / zoom;
+        hit.y = origY + dy / zoom;
+        // Keep physics alive so linked nodes stretch and trail smoothly!
+        wakePhysics();
       };
       const onUp = () => {
         window.removeEventListener("pointermove", onMove);
@@ -203,6 +380,9 @@
         draggingNodeId = null;
         if (movedDistance < 5) {
           onSelectNode(hit);
+        } else {
+          // Release cleanly with spring elasticity
+          wakePhysics();
         }
       };
       window.addEventListener("pointermove", onMove);
@@ -215,6 +395,7 @@
       const onMove = (ev: PointerEvent) => {
         panX = startPanX + (ev.clientX - startClientX);
         panY = startPanY + (ev.clientY - startClientY);
+        drawCanvas();
       };
       const onUp = () => {
         window.removeEventListener("pointermove", onMove);
@@ -230,7 +411,11 @@
     if (isPanning || draggingNodeId) return;
     const { wx, wy } = screenToWorld(e.clientX, e.clientY);
     const hit = findNodeAtWorld(wx, wy);
-    hoveredNodeId = hit ? hit.node_id : null;
+    const nextId = hit ? hit.node_id : null;
+    if (nextId !== hoveredNodeId) {
+      hoveredNodeId = nextId;
+      drawCanvas();
+    }
   }
 
   function drawCanvas() {
@@ -252,8 +437,8 @@
 
     // Subtle spatial dot matrix in background
     const step = Math.max(20, Math.round(32 * zoom));
-    const offsetX = ((viewWidth / 2 + panX) % step + step) % step;
-    const offsetY = ((viewHeight / 2 + panY) % step + step) % step;
+    const offsetX = (((viewWidth / 2 + panX) % step) + step) % step;
+    const offsetY = (((viewHeight / 2 + panY) % step) + step) % step;
     ctx.fillStyle = pal.line;
     for (let gx = offsetX; gx < viewWidth; gx += step) {
       for (let gy = offsetY; gy < viewHeight; gy += step) {
@@ -261,21 +446,20 @@
       }
     }
 
-    // Apply camera transform
     ctx.save();
     ctx.translate(viewWidth / 2 + panX, viewHeight / 2 + panY);
     ctx.scale(zoom, zoom);
 
-    const byId = new Map(positioned.map((n) => [n.node_id, n]));
+    const activeFocusId = draggingNodeId ?? hoveredNodeId;
 
     // Draw edges
     for (const edge of subgraph.edges) {
-      const a = byId.get(edge.from_id);
-      const b = byId.get(edge.to_id);
+      const a = simMap.get(edge.from_id);
+      const b = simMap.get(edge.to_id);
       if (!a || !b) continue;
 
-      const isConnectedToHover =
-        hoveredNodeId !== null && (edge.from_id === hoveredNodeId || edge.to_id === hoveredNodeId);
+      const isConnected =
+        activeFocusId !== null && (edge.from_id === activeFocusId || edge.to_id === activeFocusId);
 
       ctx.beginPath();
       if (edge.status === "candidate") {
@@ -283,27 +467,30 @@
         ctx.strokeStyle = pal.warn;
       } else {
         ctx.setLineDash([]);
-        ctx.strokeStyle = isConnectedToHover ? pal.accent : pal.lineStrong;
+        ctx.strokeStyle = isConnected ? pal.accent : pal.lineStrong;
       }
-      ctx.lineWidth = (isConnectedToHover ? 2.3 : 1.4) / Math.pow(zoom, 0.35);
+      ctx.globalAlpha = activeFocusId && !isConnected ? 0.28 : 1;
+      ctx.lineWidth = (isConnected ? 2.4 : 1.45) / Math.pow(zoom, 0.35);
       ctx.moveTo(a.x, a.y);
       ctx.lineTo(b.x, b.y);
       ctx.stroke();
     }
 
     ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
 
     // Draw nodes and crisp vector labels
-    for (const node of positioned) {
+    for (const node of simNodes) {
       const isCenter = node.node_id === subgraph.center_id;
-      const isHovered = node.node_id === hoveredNodeId || node.node_id === draggingNodeId;
-      const radius = isCenter ? 12 : isHovered ? 9.5 : 7.5;
+      const isActive = node.node_id === hoveredNodeId || node.node_id === draggingNodeId;
+      const radius = isCenter ? 12.5 : isActive ? 10 : 7.8;
 
-      if (isCenter || isHovered) {
+      // Soft halo for center or active dragged node
+      if (isCenter || isActive) {
         ctx.beginPath();
-        ctx.arc(node.x, node.y, radius + 5, 0, Math.PI * 2);
-        ctx.fillStyle = pal.line;
-        ctx.globalAlpha = 0.45;
+        ctx.arc(node.x, node.y, radius + 6, 0, Math.PI * 2);
+        ctx.fillStyle = isCenter ? pal.accent : pal.lineStrong;
+        ctx.globalAlpha = 0.22;
         ctx.fill();
         ctx.globalAlpha = 1;
       }
@@ -326,20 +513,19 @@
       const labelText = node.label.length > 34 ? `${node.label.slice(0, 33)}…` : node.label;
       ctx.font = isCenter
         ? '650 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif'
-        : isHovered
+        : isActive
           ? '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif'
           : '500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif';
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
 
-      // Subtle pill halo behind text for maximum legibility over edges
-      const textMetrics = ctx.measureText(labelText);
+      const metrics = ctx.measureText(labelText);
       const padX = 5;
-      const boxW = textMetrics.width + padX * 2;
+      const boxW = metrics.width + padX * 2;
       const boxH = 16;
       const boxY = node.y - radius - 20;
       ctx.fillStyle = pal.bgCard;
-      ctx.globalAlpha = 0.86;
+      ctx.globalAlpha = 0.88;
       ctx.fillRect(node.x - boxW / 2, boxY, boxW, boxH);
       ctx.globalAlpha = 1;
 
@@ -350,17 +536,41 @@
     ctx.restore();
   }
 
+  const hoveredNode = $derived(hoveredNodeId ? simMap.get(hoveredNodeId) ?? null : null);
+
+  // Sync physics whenever subgraph or container dimensions change
   $effect(() => {
-    positioned;
+    subgraph;
+    motionTier;
+    syncSimulationFromSubgraph();
+  });
+
+  $effect(() => {
+    themeStore.activePalette;
     viewWidth;
     viewHeight;
-    panX;
-    panY;
-    zoom;
-    hoveredNodeId;
-    draggingNodeId;
-    themeStore.activePalette;
     if (!listMode) drawCanvas();
+  });
+
+  // Observe container size for razor-sharp HiDPI sizing
+  $effect(() => {
+    if (!stageEl || listMode) return;
+    const updateSize = () => {
+      if (!stageEl) return;
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.width > 40) viewWidth = Math.round(rect.width);
+      if (rect.height > 40) viewHeight = Math.round(rect.height);
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(stageEl);
+    return () => {
+      ro.disconnect();
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
   });
 </script>
 
@@ -368,12 +578,15 @@
   <div class="graph-bar">
     <span class="legend">
       <b>{subgraph.nodes.length}</b> nodes · <b>{subgraph.edges.length}</b> links ·
-      <span style="color:var(--ark-ink-muted)">━━ Explicit</span> ·
-      <span style="color:var(--ark-warn)">╌╌ Candidate</span>
-      <span class="hint">· Drag canvas to pan · Drag nodes to arrange · Scroll to zoom</span>
+      <span class="dot-key" style="background:var(--ark-ok)"></span> Personal Notes ·
+      <span class="dot-key" style="background:var(--ark-warn)"></span> Concepts ·
+      <span class="dot-key" style="background:var(--ark-ink-muted)"></span> Archives
+      {#if physicsAwake}
+        <span class="live-chip ark-mono">PHYSICS</span>
+      {/if}
     </span>
     <button type="button" class="ark-btn" onclick={() => (listMode = !listMode)}>
-      {listMode ? "Interactive Graph" : `Review Links (${subgraph.edges.length})`}
+      {listMode ? "Physics Graph" : `Review Links (${subgraph.edges.length})`}
     </button>
   </div>
 
@@ -391,26 +604,30 @@
         onwheel={handleWheel}
         onpointerdown={handlePointerDown}
         onpointermove={handlePointerMove}
-        onpointerleave={() => (hoveredNodeId = null)}
+        onpointerleave={() => {
+          hoveredNodeId = null;
+          drawCanvas();
+        }}
       ></canvas>
+
+      <div class="drag-hint">
+        Grab any node — connected nodes pull together with spring physics · Scroll to zoom
+      </div>
 
       <div class="hud-controls">
         <button type="button" title="Zoom In" onclick={() => adjustZoom(1.2)}>+</button>
         <span class="ark-mono zoom-readout">{Math.round(zoom * 100)}%</span>
         <button type="button" title="Zoom Out" onclick={() => adjustZoom(0.83)}>−</button>
-        <button type="button" title="Reset Camera & Layout" onclick={resetCamera}>Reset</button>
+        <button type="button" title="Reset Camera & Spring Layout" onclick={resetCameraAndReheat}>
+          Reset
+        </button>
       </div>
 
       {#if hoveredNode}
         <div class="node-tooltip">
           <strong>{hoveredNode.label}</strong>
           <span class="ark-mono">
-            {hoveredNode.kind.replace("_", " ")}
-            {#if hoveredNode.package_id}
-              · click to open · drag to move
-            {:else}
-              · click to center · drag to move
-            {/if}
+            {hoveredNode.kind.replace("_", " ")} · drag to pull neighbors · click to focus/open
           </span>
         </div>
       {/if}
@@ -466,16 +683,38 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
-  .hint {
+  .legend {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
     color: var(--ark-ink-muted);
-    font-size: 11.5px;
+  }
+  .legend b {
+    color: var(--ark-ink);
+  }
+  .dot-key {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-left: 4px;
+  }
+  .live-chip {
+    font-size: 9.5px;
+    padding: 1px 6px;
+    margin-left: 5px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--ark-ok) 16%, var(--ark-bg-card));
+    color: var(--ark-ok);
+    font-weight: 700;
   }
   .canvas-stage {
     position: relative;
     width: 100%;
-    height: 410px;
+    height: 420px;
     border-radius: var(--ark-radius);
     overflow: hidden;
     border: 1px solid var(--ark-line);
@@ -493,6 +732,17 @@
   }
   .graph-canvas.hover-node {
     cursor: pointer;
+  }
+  .drag-hint {
+    position: absolute;
+    left: 12px;
+    top: 10px;
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+    background: color-mix(in srgb, var(--ark-bg-elev) 82%, transparent);
+    padding: 3px 8px;
+    border-radius: 5px;
+    pointer-events: none;
   }
   .hud-controls {
     position: absolute;
@@ -538,7 +788,6 @@
   .node-tooltip span {
     font-size: 10.5px;
     color: var(--ark-ink-muted);
-    text-transform: capitalize;
   }
   .edge-list {
     list-style: none;

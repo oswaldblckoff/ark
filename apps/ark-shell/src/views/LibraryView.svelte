@@ -19,20 +19,45 @@
   let { packages, motionTier, onRefreshEngine }: Props = $props();
 
   let query = $state("");
+  let dirFilter = $state("");
   let searchMode = $state<SearchMode>("hybrid");
+  let sourceScope = $state<"all" | "notes" | "archives">("all");
   let results = $state<FusedSearchResult[]>([]);
   let selectedPkgId = $state<string>("");
   let entries = $state<EntrySummary[]>([]);
+  let entryOffset = $state(0);
+  let hasMoreEntries = $state(false);
+  const PAGE_SIZE = 80;
 
   let showMountBar = $state(false);
   let mountId = $state("local.archive");
   let mountPath = $state("");
   let busyMsg = $state<string | null>(null);
 
+  const visiblePackages = $derived(
+    packages.filter((p) => {
+      if (sourceScope === "notes") return p.id === "ark:pkg:user.vault";
+      if (sourceScope === "archives") return p.id !== "ark:pkg:user.vault";
+      return true;
+    }),
+  );
+
+  const filteredEntries = $derived.by(() => {
+    const clean = entries.filter((e) => !e.is_redirect);
+    const needle = dirFilter.trim().toLowerCase();
+    if (!needle) return clean;
+    return clean.filter(
+      (e) =>
+        (e.title || "").toLowerCase().includes(needle) ||
+        e.entry_path.toLowerCase().includes(needle),
+    );
+  });
+
   function iconForFormat(fmt: string): string {
     if (fmt === "zim") return "src-wiki";
     if (fmt === "pdf") return "src-pdf";
     if (fmt === "epub") return "src-book";
+    if (fmt === "pmtiles") return "map-layers";
     return "src-note";
   }
 
@@ -42,6 +67,16 @@
     return `${Math.max(1, Math.round(b / 1024))} KiB`;
   }
 
+  function computePackageFilter(): string[] | null {
+    if (selectedPkgId) return [selectedPkgId];
+    if (sourceScope === "notes") return ["ark:pkg:user.vault"];
+    if (sourceScope === "archives") {
+      const ids = packages.filter((p) => p.id !== "ark:pkg:user.vault").map((p) => p.id);
+      return ids.length > 0 ? ids : null;
+    }
+    return null;
+  }
+
   async function runSearch() {
     if (!query.trim()) {
       results = [];
@@ -49,30 +84,44 @@
     }
     try {
       results = await invoke<FusedSearchResult[]>("search_knowledge", {
-        queryText: query.trim(),
+        text: query.trim(),
         mode: searchMode,
-        packageFilter: selectedPkgId ? [selectedPkgId] : null,
-        limit: 30,
+        packageFilter: computePackageFilter(),
+        limit: 40,
       });
     } catch (err) {
       busyMsg = String(err);
     }
   }
 
-  async function browsePackage(pkgId: string) {
+  async function loadEntries(pkgId: string, reset = true) {
+    const nextOffset = reset ? 0 : entryOffset;
+    try {
+      const batch = await invoke<EntrySummary[]>("list_package_entries", {
+        packageId: pkgId,
+        offset: nextOffset,
+        limit: PAGE_SIZE,
+      });
+      entries = reset ? batch : [...entries, ...batch];
+      entryOffset = nextOffset + batch.length;
+      hasMoreEntries = batch.length === PAGE_SIZE;
+    } catch {
+      if (reset) entries = [];
+      hasMoreEntries = false;
+    }
+  }
+
+  async function selectSource(pkgId: string) {
     selectedPkgId = selectedPkgId === pkgId ? "" : pkgId;
+    dirFilter = "";
     if (!selectedPkgId) {
       entries = [];
-      return;
+      hasMoreEntries = false;
+    } else {
+      await loadEntries(selectedPkgId, true);
     }
-    try {
-      entries = await invoke<EntrySummary[]>("list_package_entries", {
-        packageId: selectedPkgId,
-        offset: 0,
-        limit: 80,
-      });
-    } catch {
-      entries = [];
+    if (query.trim()) {
+      void runSearch();
     }
   }
 
@@ -87,15 +136,19 @@
       showMountBar = false;
       mountPath = "";
       busyMsg = null;
-      await browsePackage(id.startsWith("ark:pkg:") ? id : `ark:pkg:${id}`);
+      const fullId = id.startsWith("ark:pkg:") ? id : `ark:pkg:${id}`;
+      selectedPkgId = fullId;
+      await loadEntries(fullId, true);
     } catch (err) {
       busyMsg = String(err);
     }
   }
 
   $effect(() => {
-    if (!selectedPkgId && packages.length > 0) {
-      void browsePackage(packages[0].id);
+    if (!selectedPkgId && packages.length > 0 && !query.trim()) {
+      const firstId = packages[0].id;
+      selectedPkgId = firstId;
+      void loadEntries(firstId, true);
     }
   });
 </script>
@@ -103,22 +156,45 @@
 <div class="lib-layout">
   <aside class="pkg-col">
     <div class="col-head">
-      <strong>Mounted Archives</strong>
+      <div>
+        <strong>Sources ({packages.length})</strong>
+        <div class="col-sub">Notes, books &amp; wikis</div>
+      </div>
       <button
         type="button"
         class="ark-btn"
-        title="Mount local .zim, .epub, .pdf, or Markdown folder"
+        style="padding:4px 8px;font-size:11.5px"
+        title="Add a local .zim, .epub, .pdf, or Markdown folder"
         onclick={() => (showMountBar = !showMountBar)}
       >
-        <ArkIcon name="act-import" size={14} {motionTier} />
-        Mount
+        <ArkIcon name="ui-plus" size={13} {motionTier} />
+        Add File
       </button>
+    </div>
+
+    <div class="scope-pills">
+      {#each [
+        { id: "all", label: "All" },
+        { id: "notes", label: "Notes" },
+        { id: "archives", label: "Archives" },
+      ] as sc}
+        <button
+          type="button"
+          class={["scope-btn", sourceScope === sc.id && "active"]}
+          onclick={() => {
+            sourceScope = sc.id as typeof sourceScope;
+            if (query.trim()) void runSearch();
+          }}
+        >
+          {sc.label}
+        </button>
+      {/each}
     </div>
 
     {#if showMountBar}
       <div class="mount-box">
-        <input bind:value={mountId} placeholder="Package ID (e.g. wiki.local)" />
-        <input bind:value={mountPath} placeholder="Path to .zim / .epub / .pdf / folder" />
+        <input bind:value={mountId} placeholder="Short ID (e.g. physics.book)" />
+        <input bind:value={mountPath} placeholder="Full path to .zim / .epub / .pdf / folder" />
         <button type="button" class="ark-btn-primary" onclick={mountLocalArchive}>
           Mount &amp; Index
         </button>
@@ -126,25 +202,41 @@
     {/if}
 
     <div class="pkg-list">
-      {#each packages as pkg}
+      {#each visiblePackages as pkg}
         <button
           type="button"
           class={["pkg-item", selectedPkgId === pkg.id && "active"]}
-          onclick={() => browsePackage(pkg.id)}
+          onclick={() => selectSource(pkg.id)}
         >
-          <ArkIcon name={iconForFormat(pkg.format)} size={18} {motionTier} />
+          <ArkIcon name={iconForFormat(pkg.format)} size={17} {motionTier} />
           <div class="pkg-meta">
             <strong>{pkg.display_name}</strong>
             <span>{pkg.format.toUpperCase()} · {fmtBytes(pkg.archive_bytes)}</span>
           </div>
         </button>
       {:else}
-        <p class="muted">No archives mounted yet. Click Mount or install from Packages.</p>
+        <p class="muted">No sources match this filter.</p>
       {/each}
     </div>
+
+    <button
+      type="button"
+      class="catalog-cta"
+      onclick={() => workspaceStore.openView("packages")}
+    >
+      <ArkIcon name="act-download" size={14} {motionTier} />
+      Download More Wikis &amp; Maps →
+    </button>
   </aside>
 
   <section class="content-col">
+    <header class="lib-header">
+      <div>
+        <h2>Unified Library</h2>
+        <p>Search across your personal notes and gigabytes of offline books or Wikipedia articles in milliseconds.</p>
+      </div>
+    </header>
+
     <div class="search-row">
       <div class="search-box">
         <ArkIcon name="act-search" size={16} {motionTier} />
@@ -152,12 +244,25 @@
           bind:value={query}
           oninput={runSearch}
           onkeydown={(e) => e.key === "Enter" && runSearch()}
-          placeholder="Full-text search across titles, headings, and document bodies (RU / EN)…"
+          placeholder="Search inside titles & full text of {selectedPkgId ? 'selected source' : 'all sources'}…"
         />
+        {#if query}
+          <button
+            type="button"
+            class="clear-x"
+            title="Clear search"
+            onclick={() => {
+              query = "";
+              results = [];
+            }}
+          >
+            ✕
+          </button>
+        {/if}
       </div>
       <select bind:value={searchMode} onchange={runSearch}>
-        <option value="hybrid">Hybrid (BM25 + Fuzzy)</option>
-        <option value="lexical">Lexical (BM25)</option>
+        <option value="hybrid">Smart Search (Hybrid)</option>
+        <option value="lexical">Exact Words (BM25)</option>
         <option value="exact">Exact Phrase</option>
       </select>
     </div>
@@ -168,8 +273,8 @@
 
     {#if query.trim()}
       <div class="list-head">
-        <span>Search Results ({results.length})</span>
-        <small>Click to read · Shift+Click to open in split tile</small>
+        <span>Found <b>{results.length}</b> matching document(s)</span>
+        <small>Click to read · Shift+Click to open side-by-side</small>
       </div>
       <div class="hit-list">
         {#each results as hit}
@@ -188,18 +293,27 @@
               >
                 <ArkIcon
                   name={hit.package_id.includes("vault") ? "src-note" : "src-wiki"}
-                  size={16}
+                  size={15}
                   {motionTier}
                 />
                 {hit.title}
               </button>
               <div class="hit-actions">
-                <span class="ark-mono">{hit.package_id.replace("ark:pkg:", "")}</span>
+                <span class="src-badge ark-mono">
+                  {hit.package_id === "ark:pkg:user.vault"
+                    ? "My Note"
+                    : hit.package_id.replace("ark:pkg:", "")}
+                </span>
                 <button
                   type="button"
                   title="Open side-by-side in split tile"
                   onclick={() =>
-                    workspaceStore.openDocument(hit.package_id, hit.entry_path, hit.title, "split")}
+                    workspaceStore.openDocument(
+                      hit.package_id,
+                      hit.entry_path,
+                      hit.title,
+                      "split",
+                    )}
                 >
                   <ArkIcon name="ui-sidebar" size={14} {motionTier} />
                 </button>
@@ -208,34 +322,78 @@
             <p class="snippet">{@html hit.snippet}</p>
           </div>
         {:else}
-          <p class="muted">No matching documents found.</p>
+          <div class="empty-box">
+            No matching documents found for “{query}”. Try switching to <b>Smart Search</b> or clearing the source filter.
+          </div>
         {/each}
       </div>
-    {:else}
-      <div class="list-head">
-        <span>
-          {selectedPkgId ? `Directory · ${selectedPkgId.replace("ark:pkg:", "")}` : "Select an archive"}
-        </span>
-        <small>{entries.length} entries listed</small>
+    {:else if selectedPkgId}
+      <div class="dir-bar">
+        <div class="list-head">
+          <span>
+            Browsing <b>{packages.find((p) => p.id === selectedPkgId)?.display_name ?? selectedPkgId}</b>
+            ({filteredEntries.length} shown)
+          </span>
+        </div>
+        <input
+          bind:value={dirFilter}
+          placeholder="Filter titles in this list…"
+          style="width:220px;font-size:12px"
+        />
       </div>
+
       <div class="entry-grid">
-        {#each entries.filter((e) => !e.is_redirect) as ent}
-          <button
-            type="button"
-            class="entry-row"
-            onclick={(e) =>
-              workspaceStore.openDocument(
-                selectedPkgId,
-                ent.entry_path,
-                ent.title,
-                e.shiftKey ? "split" : "current",
-              )}
-          >
-            <ArkIcon name="src-book" size={15} {motionTier} />
-            <span class="entry-title">{ent.title || ent.entry_path}</span>
-            <span class="entry-path ark-mono">{ent.entry_path}</span>
-          </button>
+        {#each filteredEntries as ent}
+          <div class="entry-row-wrap">
+            <button
+              type="button"
+              class="entry-row"
+              onclick={(e) =>
+                workspaceStore.openDocument(
+                  selectedPkgId,
+                  ent.entry_path,
+                  ent.title,
+                  e.shiftKey ? "split" : "current",
+                )}
+            >
+              <ArkIcon
+                name={selectedPkgId === "ark:pkg:user.vault" ? "src-note" : "src-book"}
+                size={15}
+                {motionTier}
+              />
+              <span class="entry-title">{ent.title || ent.entry_path}</span>
+              <span class="entry-path ark-mono">{ent.entry_path}</span>
+            </button>
+            <button
+              type="button"
+              class="split-open-btn"
+              title="Open in side-by-side split pane"
+              onclick={() =>
+                workspaceStore.openDocument(selectedPkgId, ent.entry_path, ent.title, "split")}
+            >
+              <ArkIcon name="ui-sidebar" size={13} {motionTier} />
+            </button>
+          </div>
+        {:else}
+          <div class="empty-box">
+            No articles found in this source.
+          </div>
         {/each}
+      </div>
+
+      {#if hasMoreEntries}
+        <button
+          type="button"
+          class="ark-btn"
+          style="justify-content:center"
+          onclick={() => loadEntries(selectedPkgId, false)}
+        >
+          Load More Entries…
+        </button>
+      {/if}
+    {:else}
+      <div class="empty-box">
+        Pick a source on the left to browse its articles, or type above to search everything at once.
       </div>
     {/if}
   </section>
@@ -245,7 +403,7 @@
   .lib-layout {
     height: 100%;
     display: grid;
-    grid-template-columns: 250px 1fr;
+    grid-template-columns: 268px 1fr;
     overflow: hidden;
   }
   .pkg-col {
@@ -254,18 +412,39 @@
     padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
     overflow-y: auto;
   }
-  .col-head,
-  .list-head {
+  .col-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 6px;
   }
-  .list-head {
-    font-size: 12px;
+  .col-sub {
+    font-size: 11px;
     color: var(--ark-ink-muted);
+  }
+  .scope-pills {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 2px;
+    padding: 2px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+  }
+  .scope-btn {
+    justify-content: center;
+    padding: 4px;
+    font-size: 11.5px;
+    border-radius: 5px;
+    color: var(--ark-ink-muted);
+  }
+  .scope-btn.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    font-weight: 600;
   }
   .mount-box {
     display: grid;
@@ -278,6 +457,8 @@
   .pkg-list {
     display: grid;
     gap: 5px;
+    flex: 1;
+    align-content: start;
   }
   .pkg-item {
     width: 100%;
@@ -289,7 +470,7 @@
   }
   .pkg-item.active {
     border-color: var(--ark-accent);
-    background: color-mix(in srgb, var(--ark-accent) 10%, var(--ark-bg-card));
+    background: color-mix(in srgb, var(--ark-accent) 11%, var(--ark-bg-card));
   }
   .pkg-meta {
     display: grid;
@@ -302,27 +483,50 @@
     white-space: nowrap;
   }
   .pkg-meta span {
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--ark-ink-muted);
   }
+  .catalog-cta {
+    width: 100%;
+    justify-content: center;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px dashed var(--ark-line-strong);
+    background: var(--ark-bg-card);
+    border-radius: var(--ark-radius-sm);
+    margin-top: auto;
+  }
   .content-col {
-    padding: 14px 18px;
+    padding: 16px 20px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
+  .lib-header h2 {
+    margin: 0;
+    font-size: 18px;
+    letter-spacing: -0.01em;
+  }
+  .lib-header p {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--ark-ink-muted);
+  }
   .search-row {
     display: flex;
     gap: 8px;
+    flex-wrap: wrap;
   }
   .search-box {
     flex: 1;
+    min-width: 240px;
     display: flex;
     align-items: center;
     gap: 8px;
     background: var(--ark-bg-elev);
-    border: 1px solid var(--ark-line);
+    border: 1px solid var(--ark-line-strong);
     border-radius: var(--ark-radius-sm);
     padding: 0 10px;
   }
@@ -330,6 +534,29 @@
     flex: 1;
     border: 0;
     background: transparent;
+  }
+  .clear-x {
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+    padding: 2px 5px;
+  }
+  .dir-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .list-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    color: var(--ark-ink-muted);
+    gap: 10px;
+  }
+  .list-head b {
+    color: var(--ark-ink);
   }
   .notice {
     padding: 8px 12px;
@@ -341,7 +568,7 @@
   .hit-list,
   .entry-grid {
     display: grid;
-    gap: 7px;
+    gap: 6px;
   }
   .hit-card {
     padding: 11px 13px;
@@ -368,6 +595,13 @@
     font-size: 11px;
     color: var(--ark-ink-muted);
   }
+  .src-badge {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+  }
   .snippet {
     margin: 5px 0 0;
     font-size: 12.5px;
@@ -379,13 +613,22 @@
     padding: 0 2px;
     border-radius: 3px;
   }
+  .entry-row-wrap {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
   .entry-row {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     justify-content: flex-start;
     padding: 8px 11px;
     background: var(--ark-bg-elev);
     border: 1px solid var(--ark-line);
     text-align: left;
+  }
+  .entry-row:hover {
+    border-color: var(--ark-line-strong);
   }
   .entry-title {
     flex: 1;
@@ -397,6 +640,25 @@
   .entry-path {
     font-size: 11px;
     color: var(--ark-ink-muted);
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .split-open-btn {
+    padding: 8px;
+    border: 1px solid var(--ark-line);
+    background: var(--ark-bg-elev);
+    border-radius: var(--ark-radius-sm);
+    color: var(--ark-ink-muted);
+  }
+  .empty-box {
+    padding: 20px;
+    text-align: center;
+    border: 1px dashed var(--ark-line-strong);
+    border-radius: var(--ark-radius);
+    color: var(--ark-ink-muted);
+    font-size: 12.5px;
   }
   .muted {
     color: var(--ark-ink-muted);
@@ -407,7 +669,7 @@
       grid-template-columns: 1fr;
     }
     .pkg-col {
-      max-height: 190px;
+      max-height: 210px;
       border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }
