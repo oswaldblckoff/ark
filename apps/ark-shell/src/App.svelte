@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { themeStore } from "./lib/theme.svelte";
   import { collectLeaves, workspaceStore } from "./lib/workspace.svelte";
@@ -17,12 +18,14 @@
   import FloatingWindowLayer from "./components/FloatingWindowLayer.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import ArkIcon from "./components/ArkIcon.svelte";
+  import ArkLottie from "./components/ArkLottie.svelte";
 
   let snapshot = $state<EngineSnapshot | null>(null);
   let hardware = $state<HardwareTelemetry | null>(null);
   let packages = $state<InstalledPackageRecord[]>([]);
   let notes = $state<SavedNoteSummary[]>([]);
   let omnibarOpen = $state(false);
+  let showSplash = $state(themeStore.config.showSplashOnBoot);
 
   const motionTier = $derived<MotionTier>(snapshot?.motion_tier ?? "essential");
   const leavesCount = $derived(collectLeaves(workspaceStore.currentDesktop.root).length);
@@ -93,11 +96,17 @@
     }
   }
 
-  $effect(() => {
+  onMount(() => {
     themeStore.persistAndApply();
     void refreshEngine();
     void themeStore.hydrateFromPortableConfig();
     void workspaceStore.hydrateFromPortableConfig();
+
+    const splashTimer = showSplash
+      ? setTimeout(() => {
+          showSplash = false;
+        }, 1650)
+      : null;
 
     const syncVisibility = () => {
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
@@ -131,6 +140,7 @@
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
+      if (splashTimer) clearTimeout(splashTimer);
       formObserver.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("keydown", handleGlobalShortcuts);
@@ -209,6 +219,21 @@
     onSetResourceMode={setResourceMode}
     onRefreshEngine={() => void refreshEngine()}
   />
+
+  {#if showSplash && motionTier !== "off"}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="boot-splash" onclick={() => (showSplash = false)}>
+      <ArkLottie
+        name="special-ark-splash"
+        size={180}
+        loop={false}
+        {motionTier}
+        onComplete={() => (showSplash = false)}
+      />
+      <span class="splash-cap">ARK · Preserve. Connect. Explore.</span>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -252,5 +277,24 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .boot-splash {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 10px;
+    background: color-mix(in srgb, var(--ark-bg) 96%, transparent);
+    backdrop-filter: blur(8px);
+    cursor: pointer;
+  }
+  .splash-cap {
+    font-size: 12.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ark-ink-muted);
+    font-weight: 650;
   }
 </style>

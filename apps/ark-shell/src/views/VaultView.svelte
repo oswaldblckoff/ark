@@ -3,6 +3,7 @@
   import { workspaceStore } from "../lib/workspace.svelte";
   import type { MotionTier, SavedNoteSummary, TrashedNoteSummary } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import ArkLottie from "../components/ArkLottie.svelte";
   import FolderTreeNode, { type TreeBranch } from "../components/FolderTreeNode.svelte";
 
   interface Props {
@@ -411,6 +412,13 @@
             </button>
           </div>
         {/each}
+
+        {#if notes.length === 0 && folders.length === 0}
+          <div style="display:grid;justify-items:center;gap:4px;padding:18px 8px">
+            <ArkLottie name="special-empty-vault" size={72} loop={false} {motionTier} />
+            <span class="empty-msg" style="padding:0">Vault is empty — click + Note to begin.</span>
+          </div>
+        {/if}
       </div>
 
       <div class="clip-bar">
