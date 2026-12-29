@@ -341,7 +341,44 @@ class WorkspaceController {
       this.spawnFloatingTab(createTab(kind, opts));
       return;
     }
+
+    const desktop = this.currentDesktop;
+    const allLeaves = collectLeaves(desktop.root);
+
+    const matchesTab = (t: TileTab): boolean =>
+      t.kind === kind &&
+      (kind !== "reader" ||
+        (t.packageId === opts.packageId && t.entryPath === opts.entryPath)) &&
+      (kind !== "toolbox" || !opts.miniTool || t.miniTool === opts.miniTool);
+
+    // Deduplicate across ALL leaves on the current desktop unless user explicitly asked for a new tab
+    if (!opts.inNewTab) {
+      for (const candidateLeaf of allLeaves) {
+        const existing = candidateLeaf.tabs.find(matchesTab);
+        if (existing) {
+          if (opts.notePath !== undefined) existing.notePath = opts.notePath;
+          if (opts.initialQuery !== undefined) existing.initialQuery = opts.initialQuery;
+          if (opts.subTab !== undefined) existing.subTab = opts.subTab;
+          if (opts.miniTool !== undefined) existing.miniTool = opts.miniTool;
+          candidateLeaf.activeTabId = existing.id;
+          desktop.activeLeafId = candidateLeaf.id;
+          this.saveSession();
+          return;
+        }
+      }
+    }
+
     if (opts.inSplit) {
+      // If another split pane already exists on this desktop, open into it instead of endlessly slicing
+      const otherLeaf = allLeaves.find((l) => l.id !== this.activeLeaf.id);
+      if (otherLeaf && !opts.inNewTab) {
+        const tab = createTab(kind, opts);
+        otherLeaf.tabs.push(tab);
+        otherLeaf.activeTabId = tab.id;
+        desktop.activeLeafId = otherLeaf.id;
+        this.saveSession();
+        return;
+      }
       const tab = createTab(kind, opts);
       this.splitLeaf(this.activeLeaf.id, opts.inSplit, tab);
       return;
@@ -349,23 +386,6 @@ class WorkspaceController {
 
     const leaf = this.activeLeaf;
     if (!opts.inNewTab) {
-      const existing = leaf.tabs.find(
-        (t) =>
-          t.kind === kind &&
-          (kind !== "reader" ||
-            (t.packageId === opts.packageId && t.entryPath === opts.entryPath)) &&
-          (kind !== "toolbox" || t.miniTool === opts.miniTool),
-      );
-      if (existing) {
-        if (opts.notePath !== undefined) existing.notePath = opts.notePath;
-        if (opts.initialQuery !== undefined) existing.initialQuery = opts.initialQuery;
-        if (opts.subTab !== undefined) existing.subTab = opts.subTab;
-        if (opts.miniTool !== undefined) existing.miniTool = opts.miniTool;
-        leaf.activeTabId = existing.id;
-        this.saveSession();
-        return;
-      }
-
       const cur = this.activeTab;
       if (cur && cur.kind === "bridge") {
         const replacement = createTab(kind, opts);
@@ -398,7 +418,46 @@ class WorkspaceController {
       });
       return;
     }
+
+    const desktop = this.currentDesktop;
+    const allLeaves = collectLeaves(desktop.root);
+
+    // 1. If this exact document is already open anywhere on the current desktop, focus it!
+    for (const leaf of allLeaves) {
+      const exact = leaf.tabs.find(
+        (t) => t.kind === "reader" && t.packageId === packageId && t.entryPath === entryPath,
+      );
+      if (exact) {
+        leaf.activeTabId = exact.id;
+        desktop.activeLeafId = leaf.id;
+        this.saveSession();
+        return;
+      }
+    }
+
+    const navigateReaderTab = (leaf: TileLeaf, readerTab: TileTab) => {
+      const trimmedHistory = readerTab.history.slice(0, readerTab.historyIndex + 1);
+      trimmedHistory.push({ packageId, entryPath, title });
+      readerTab.history = trimmedHistory;
+      readerTab.historyIndex = trimmedHistory.length - 1;
+      readerTab.packageId = packageId;
+      readerTab.entryPath = entryPath;
+      if (title) readerTab.title = title;
+      leaf.activeTabId = readerTab.id;
+      desktop.activeLeafId = leaf.id;
+      this.saveSession();
+    };
+
+    // 2. For split mode: reuse an existing reader in another pane if present, else split cleanly
     if (mode === "split") {
+      const otherLeaf = allLeaves.find((l) => l.id !== this.activeLeaf.id);
+      if (otherLeaf) {
+        const existingReader = otherLeaf.tabs.find((t) => t.kind === "reader");
+        if (existingReader) {
+          navigateReaderTab(otherLeaf, existingReader);
+          return;
+        }
+      }
       this.openView("reader", {
         packageId,
         entryPath,
@@ -408,17 +467,25 @@ class WorkspaceController {
       return;
     }
 
-    const cur = this.activeTab;
-    if (mode === "current" && cur && cur.kind === "reader") {
-      const trimmedHistory = cur.history.slice(0, cur.historyIndex + 1);
-      trimmedHistory.push({ packageId, entryPath, title });
-      cur.history = trimmedHistory;
-      cur.historyIndex = trimmedHistory.length - 1;
-      cur.packageId = packageId;
-      cur.entryPath = entryPath;
-      if (title) cur.title = title;
-      this.saveSession();
-      return;
+    // 3. For normal click ("current"): reuse active reader OR an existing reader tab on this desktop
+    if (mode === "current") {
+      const cur = this.activeTab;
+      if (cur && cur.kind === "reader") {
+        navigateReaderTab(this.activeLeaf, cur);
+        return;
+      }
+      const existingInActive = this.activeLeaf.tabs.find((t) => t.kind === "reader");
+      if (existingInActive) {
+        navigateReaderTab(this.activeLeaf, existingInActive);
+        return;
+      }
+      for (const leaf of allLeaves) {
+        const existingReader = leaf.tabs.find((t) => t.kind === "reader");
+        if (existingReader) {
+          navigateReaderTab(leaf, existingReader);
+          return;
+        }
+      }
     }
 
     this.openView("reader", {

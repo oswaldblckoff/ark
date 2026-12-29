@@ -14,6 +14,7 @@
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
   import ArkLottie from "../components/ArkLottie.svelte";
+  import SidebarResizer from "../components/SidebarResizer.svelte";
 
   interface Props {
     packages: InstalledPackageRecord[];
@@ -33,6 +34,11 @@
 
   let subTab = $state<"documents" | "saved" | "graph">("documents");
   let savedAnnotations = $state<AnnotationRecord[]>([]);
+  let sidebarWidth = $state(
+    Math.min(520, Math.max(210, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.library") : 0) || 270)),
+  );
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
 
   // --- Documents & Full-Text Search State ---
   let query = $state("");
@@ -129,20 +135,35 @@
     return null;
   }
 
-  async function runSearch() {
-    if (!query.trim()) {
+  async function runSearch(immediate = false) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const q = query.trim();
+    if (!q) {
+      searchSeq += 1;
       results = [];
       return;
     }
-    try {
-      results = await invoke<FusedSearchResult[]>("search_knowledge", {
-        text: query.trim(),
-        mode: searchMode,
-        packageFilter: computePackageFilter(),
-        limit: 40,
-      });
-    } catch (err) {
-      busyMsg = String(err);
+    const exec = async () => {
+      const seq = ++searchSeq;
+      try {
+        const res = await invoke<FusedSearchResult[]>("search_knowledge", {
+          text: q,
+          mode: searchMode,
+          packageFilter: computePackageFilter(),
+          limit: 40,
+        });
+        if (seq === searchSeq) results = res;
+      } catch (err) {
+        if (seq === searchSeq) busyMsg = String(err);
+      }
+    };
+    if (immediate) {
+      await exec();
+    } else {
+      searchTimer = setTimeout(() => void exec(), 120);
     }
   }
 
@@ -410,7 +431,7 @@
   </div>
 
   {#if subTab === "documents"}
-    <div class="lib-layout">
+    <div class="lib-layout" style="--sidebar-w: {sidebarWidth}px;">
       <aside class="pkg-col">
         <div class="col-head">
           <div>
@@ -493,14 +514,24 @@
         </button>
       </aside>
 
+      <SidebarResizer
+        width={sidebarWidth}
+        minWidth={210}
+        maxWidth={520}
+        defaultWidth={270}
+        storageKey="ark.sidebar.library"
+        label="Resize sources sidebar"
+        onResize={(w) => (sidebarWidth = w)}
+      />
+
       <section class="content-col">
         <div class="search-row">
           <div class="search-box">
             <ArkIcon name="act-search" size={16} {motionTier} />
             <input
               bind:value={query}
-              oninput={runSearch}
-              onkeydown={(e) => e.key === "Enter" && runSearch()}
+              oninput={() => void runSearch(false)}
+              onkeydown={(e) => e.key === "Enter" && void runSearch(true)}
               placeholder="Search words inside titles & full article bodies (RU / EN)…"
             />
             {#if query}
@@ -516,7 +547,7 @@
               </button>
             {/if}
           </div>
-          <select bind:value={searchMode} onchange={runSearch}>
+          <select bind:value={searchMode} onchange={() => void runSearch(true)}>
             <option value="hybrid">Smart Search (Hybrid)</option>
             <option value="lexical">Exact Words (BM25)</option>
             <option value="exact">Exact Phrase</option>
@@ -860,18 +891,20 @@
   .lib-layout {
     flex: 1;
     min-height: 0;
-    display: grid;
-    grid-template-columns: 268px 1fr;
+    display: flex;
     overflow: hidden;
   }
   .pkg-col {
-    border-right: 1px solid var(--ark-line);
+    width: var(--sidebar-w, 270px);
+    min-width: 0;
+    flex-shrink: 0;
     background: var(--ark-bg-elev);
     padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 9px;
     overflow-y: auto;
+    overflow-x: hidden;
   }
   .col-head {
     display: flex;
@@ -1207,11 +1240,11 @@
   }
   @media (max-width: 720px) {
     .lib-layout {
-      grid-template-columns: 1fr;
+      flex-direction: column;
     }
     .pkg-col {
+      width: 100%;
       max-height: 190px;
-      border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }
   }

@@ -12,6 +12,7 @@
     WorkspaceStorageInfo,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import SidebarResizer from "../components/SidebarResizer.svelte";
 
   interface Props {
     snapshot: EngineSnapshot | null;
@@ -35,6 +36,9 @@
   let targetFolderInput = $state("");
   let migrateExisting = $state(true);
   let switchingFolder = $state(false);
+  let sidebarWidth = $state(
+    Math.min(360, Math.max(195, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.settings") : 0) || 235)),
+  );
 
   let dotfileText = $state("");
   let feedback = $state<string | null>(null);
@@ -145,7 +149,7 @@
   }
 </script>
 
-<div class="settings-shell">
+<div class="settings-shell" style="--sidebar-w: {sidebarWidth}px;">
   <aside class="settings-nav">
     <div class="nav-heading">Settings</div>
     {#each SECTIONS as item}
@@ -176,6 +180,16 @@
       </button>
     </div>
   </aside>
+
+  <SidebarResizer
+    width={sidebarWidth}
+    minWidth={195}
+    maxWidth={360}
+    defaultWidth={235}
+    storageKey="ark.sidebar.settings"
+    label="Resize settings navigation"
+    onResize={(w) => (sidebarWidth = w)}
+  />
 
   <div class="settings-content">
     {#if section === "storage"}
@@ -688,18 +702,19 @@
 <style>
   .settings-shell {
     height: 100%;
-    display: grid;
-    grid-template-columns: 235px 1fr;
+    display: flex;
     overflow: hidden;
   }
   @media (max-width: 720px) {
     .settings-shell {
-      grid-template-columns: 1fr;
+      flex-direction: column;
     }
   }
   .settings-nav {
+    width: var(--sidebar-w, 235px);
+    min-width: 0;
+    flex-shrink: 0;
     background: var(--ark-bg-elev);
-    border-right: 1px solid var(--ark-line);
     padding: 14px 10px;
     display: flex;
     flex-direction: column;

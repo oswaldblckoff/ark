@@ -1638,7 +1638,7 @@ mod tests {
         fs::create_dir_all(&ext_pack_dir).expect("create ext dir");
         fs::write(
             ext_pack_dir.join("gobustan.md"),
-            "---\ntitle: Gobustan Petroglyphs\n---\n# Ancient Rock Art\nLocated at geo:40.1128,49.3781 near the Caspian coast.",
+            "---\ntitle: Stonehenge Monument\n---\n# Ancient Megalith\nLocated at geo:51.1789,-1.8262 on the Salisbury Plain.",
         )
         .expect("write external article");
 
@@ -1654,12 +1654,12 @@ mod tests {
             .expect("mount ext");
         engine.index_package(&ext_id, 50, false).expect("index ext");
 
-        // Save a Personal Vault note referencing `[[Gobustan Petroglyphs]]`!
+        // Save a Personal Vault note referencing `[[Stonehenge Monument]]`!
         engine
             .save_vault_note(
-                "trips/caspian",
-                "Caspian Field Trip",
-                "Planning visit to [[Gobustan Petroglyphs]] with offline maps.",
+                "trips/salisbury",
+                "Salisbury Field Trip",
+                "Planning visit to [[Stonehenge Monument]] with offline maps.",
             )
             .expect("save vault note");
 
@@ -1669,21 +1669,21 @@ mod tests {
 
         // Verify cross-package path between Personal Note and External Encyclopedia Article!
         let path = engine
-            .explain_graph_connection("Caspian Field Trip", "Gobustan Petroglyphs", 3)
+            .explain_graph_connection("Salisbury Field Trip", "Stonehenge Monument", 3)
             .expect("explain path");
         assert!(!path.is_empty());
 
         // Verify geo-coordinates extracted from article are searchable on the offline map!
         let near = engine
-            .query_map_near(40.11, 49.38, 10.0, 10)
-            .expect("query map near Gobustan");
+            .query_map_near(51.18, -1.83, 10.0, 10)
+            .expect("query map near Stonehenge");
         assert_eq!(near.len(), 1);
-        assert_eq!(near[0].pin.title, "Gobustan Petroglyphs");
+        assert_eq!(near[0].pin.title, "Stonehenge Monument");
 
         // Verify hybrid search fuses both the external article (rank #1) and the personal note (rank #2)
         let hits = engine
             .search(&SearchQuery {
-                text: "Caspian coast".into(),
+                text: "Salisbury Plain".into(),
                 mode: SearchMode::Hybrid,
                 package_filter: Vec::new(),
                 languages: Vec::new(),
@@ -1691,7 +1691,7 @@ mod tests {
             })
             .expect("search");
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].title, "Gobustan Petroglyphs");
+        assert_eq!(hits[0].title, "Stonehenge Monument");
 
         let _ = fs::remove_dir_all(&tmp);
     }

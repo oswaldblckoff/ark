@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn extracts_geo_tags_and_queries_haversine_radius() {
         let tags =
-            extract_geo_tags("<p>Coordinates: geo:40.4093,49.8671 and [geo: 40.3777, 49.8920]</p>");
+            extract_geo_tags("<p>Coordinates: geo:51.4769,0.0005 and [geo: 51.5074, -0.1278]</p>");
         assert_eq!(tags.len(), 2);
 
         let store = GeoKnowledgeStore::open_in_memory().expect("open geo store");
@@ -376,21 +376,21 @@ mod tests {
         store
             .add_user_pin(
                 &pkg,
-                "A/Baku",
-                "Baku Old City",
-                40.3661,
-                49.8352,
-                Some("Maiden Tower"),
+                "A/Greenwich",
+                "Royal Observatory Greenwich",
+                51.4769,
+                0.0005,
+                Some("Prime Meridian"),
             )
-            .expect("pin Baku");
+            .expect("pin Greenwich");
         store
-            .add_user_pin(&pkg, "A/Tbilisi", "Tbilisi", 41.7151, 44.8271, None)
-            .expect("pin Tbilisi");
+            .add_user_pin(&pkg, "A/Paris", "Paris", 48.8566, 2.3522, None)
+            .expect("pin Paris");
 
         let nearby = store
-            .query_near_point(40.4093, 49.8671, 25.0, 10)
+            .query_near_point(51.4769, 0.0005, 25.0, 10)
             .expect("search within 25km");
         assert_eq!(nearby.len(), 1);
-        assert_eq!(nearby[0].pin.title, "Baku Old City");
+        assert_eq!(nearby[0].pin.title, "Royal Observatory Greenwich");
     }
 }

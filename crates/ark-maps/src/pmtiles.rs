@@ -497,7 +497,7 @@ mod tests {
         // Two tiles: (0,0,0) -> id 0, and (2,2,1) -> id = 5 + hilbert(2,2,1)
         let id_b = zxy_to_tile_id(2, 2, 1).expect("valid zxy");
         let tile_a_gz = gzip_bytes(b"MVT_WORLD_ROOT_TILE");
-        let tile_b_gz = gzip_bytes(b"MVT_CAUCASUS_REGION_TILE");
+        let tile_b_gz = gzip_bytes(b"MVT_EUROPE_REGION_TILE");
 
         let mut raw_dir = Vec::new();
         push_varint(&mut raw_dir, 2); // 2 entries
@@ -547,8 +547,8 @@ mod tests {
         file[110..114].copy_from_slice(&(1800000000i32).to_le_bytes());
         file[114..118].copy_from_slice(&(850000000i32).to_le_bytes());
         file[118] = 5;
-        file[119..123].copy_from_slice(&(498_671_000i32).to_le_bytes());
-        file[123..127].copy_from_slice(&(404_093_000i32).to_le_bytes());
+        file[119..123].copy_from_slice(&(5_000i32).to_le_bytes());
+        file[123..127].copy_from_slice(&(514_769_000i32).to_le_bytes());
 
         file
     }
@@ -566,13 +566,13 @@ mod tests {
     #[test]
     fn reads_pmtiles_v3_header_metadata_and_hilbert_vector_tiles_zero_copy() {
         let bytes = build_synthetic_pmtiles_v3();
-        let map_id = PackageId::parse("maps.caucasus").expect("valid id");
+        let map_id = PackageId::parse("maps.europe").expect("valid id");
         let src = Arc::new(MemoryArchiveSource::new(bytes));
 
         let reader = PmTilesReader::open_source(map_id, src).expect("open pmtiles v3");
         assert_eq!(reader.info().tile_type, PmTileType::Mvt);
         assert_eq!(reader.info().max_zoom, 14);
-        assert!((reader.info().bounds.center_lat - 40.4093).abs() < 0.0001);
+        assert!((reader.info().bounds.center_lat - 51.4769).abs() < 0.0001);
         assert!(
             reader
                 .read_metadata_json()
@@ -591,7 +591,7 @@ mod tests {
             .read_tile(2, 2, 1)
             .expect("read z2")
             .expect("tile exists");
-        assert_eq!(region_tile.bytes, b"MVT_CAUCASUS_REGION_TILE");
+        assert_eq!(region_tile.bytes, b"MVT_EUROPE_REGION_TILE");
 
         assert!(reader.read_tile(3, 7, 7).expect("missing tile").is_none());
     }
