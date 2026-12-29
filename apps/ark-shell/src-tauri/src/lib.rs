@@ -41,9 +41,15 @@ use tauri::{Emitter, Manager, State};
 const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
+struct ActiveDownloadFlags {
+    cancel: Arc<AtomicBool>,
+    discard: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
 pub struct AppState {
     engine: Mutex<ArkEngine>,
-    active_downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_downloads: Mutex<HashMap<String, ActiveDownloadFlags>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
 }
@@ -231,16 +237,38 @@ fn set_custom_budget_limits(
 }
 
 #[tauri::command]
-fn cancel_overlay_download(package_id: String, state: State<'_, AppState>) -> Result<bool, String> {
-    let map = state
-        .active_downloads
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(flag) = map.get(&package_id) {
-        flag.store(true, Ordering::Relaxed);
-        return Ok(true);
+fn cancel_overlay_download(
+    package_id: String,
+    discard_partial: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let should_discard = discard_partial.unwrap_or(false);
+    let was_active = {
+        let map = state
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(flags) = map.get(&package_id) {
+            if should_discard {
+                flags.discard.store(true, Ordering::Relaxed);
+            }
+            flags.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+
+    if should_discard && !was_active {
+        let parsed = PackageId::parse(&package_id).map_err(|e| e.to_string())?;
+        let guard = state.lock_engine();
+        let removed = guard
+            .discard_package_staging(&parsed)
+            .map_err(|e| e.to_string())?;
+        return Ok(removed);
     }
-    Ok(false)
+
+    Ok(was_active)
 }
 
 #[tauri::command]
@@ -275,12 +303,19 @@ async fn install_overlay_package(
 
         let pkg_key = resolved_manifest.package_id.to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let discard_flag = Arc::new(AtomicBool::new(false));
         {
             let mut active = state
                 .active_downloads
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            active.insert(pkg_key.clone(), Arc::clone(&cancel_flag));
+            active.insert(
+                pkg_key.clone(),
+                ActiveDownloadFlags {
+                    cancel: Arc::clone(&cancel_flag),
+                    discard: Arc::clone(&discard_flag),
+                },
+            );
         }
 
         let app_for_cb = app.clone();
@@ -298,11 +333,18 @@ async fn install_overlay_package(
         let activated = match result {
             Ok(act) => act,
             Err(err) => {
-                let mut active = state
-                    .active_downloads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                active.remove(&pkg_key);
+                let should_discard = discard_flag.load(Ordering::Relaxed);
+                {
+                    let mut active = state
+                        .active_downloads
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    active.remove(&pkg_key);
+                }
+                if should_discard {
+                    let _ = installer.abort_staging_for_package(&resolved_manifest.package_id);
+                    return Err("Download cancelled and partial file removed".to_owned());
+                }
                 return Err(err.to_string());
             }
         };
@@ -383,11 +425,16 @@ fn explore_knowledge_graph(
     state: State<'_, AppState>,
 ) -> Result<GraphSubgraph, String> {
     let guard = state.lock_engine();
+    let default_max = if center_query.trim().is_empty() {
+        140
+    } else {
+        60
+    };
     guard
         .explore_graph(
             &center_query,
             max_depth.unwrap_or(2),
-            max_nodes.unwrap_or(40),
+            max_nodes.unwrap_or(default_max),
             include_candidates.unwrap_or(true),
         )
         .map_err(|e| e.to_string())

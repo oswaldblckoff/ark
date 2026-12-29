@@ -515,6 +515,14 @@ impl ArkEngine {
         Ok(installer)
     }
 
+    /// Discards any paused/in-flight `.part` staging files for `package_id`.
+    pub fn discard_package_staging(&self, package_id: &PackageId) -> Result<bool, ArkError> {
+        match self.installer {
+            Some(ref inst) => inst.abort_staging_for_package(package_id),
+            None => Ok(false),
+        }
+    }
+
     /// Registers, mounts, and indexes an already-downloaded & SHA-256-verified overlay package.
     pub fn finalize_overlay_install(
         &mut self,

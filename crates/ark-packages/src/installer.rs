@@ -208,6 +208,29 @@ impl PackageInstaller {
         Ok(())
     }
 
+    /// Removes any staged partial download directory (`.part` + `tx.json`) for `package_id`.
+    pub fn abort_staging_for_package(&self, package_id: &PackageId) -> Result<bool, ArkError> {
+        if !self.staging_root.exists() {
+            return Ok(false);
+        }
+        let prefix = format!("{}@", Self::pkg_slug(package_id));
+        let mut removed = false;
+        for entry in fs::read_dir(&self.staging_root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                let p = entry.path();
+                if p.is_dir() {
+                    fs::remove_dir_all(p)?;
+                } else {
+                    fs::remove_file(p)?;
+                }
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Downloads (or resumes) a package across prioritized mirrors, verifies SHA-256 integrity,
     /// and atomically activates it into `packages/<id>/<version>/`.
     /// On SHA-256 mismatch, quarantines/purges the corrupt staging payload and leaves prior versions intact.

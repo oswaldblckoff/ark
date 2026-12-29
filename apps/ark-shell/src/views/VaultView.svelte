@@ -1211,6 +1211,7 @@
     padding: 18px 8px;
   }
   .editor-pane {
+    flex: 1;
     padding: 10px 14px;
     display: flex;
     flex-direction: column;

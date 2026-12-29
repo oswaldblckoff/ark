@@ -658,8 +658,133 @@ impl PersistentKnowledgeGraph {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    /// Returns a global overview of the entire installed knowledge graph (prioritizing personal notes,
+    /// highest-degree hub concepts, and connected documents across all mounted packages).
+    pub fn explore_global_overview(
+        &self,
+        max_nodes: usize,
+        include_candidates: bool,
+    ) -> Result<GraphSubgraph, ArkError> {
+        let capped_nodes = max_nodes.clamp(2, 250);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("graph sqlite mutex poisoned".into()))?;
+
+        let total_nodes: i64 = guard
+            .query_row("SELECT COUNT(*) FROM graph_nodes", [], |r| r.get(0))
+            .unwrap_or(0);
+        let truncated = total_nodes > capped_nodes as i64;
+
+        let mut node_stmt = guard
+            .prepare(
+                "SELECT n.node_id, n.kind, n.label, n.package_id, n.entry_path,
+                        COUNT(e.edge_id) AS deg
+                 FROM graph_nodes n
+                 LEFT JOIN graph_edges e
+                   ON (e.from_id = n.node_id OR e.to_id = n.node_id)
+                  AND e.status != 'rejected'
+                 GROUP BY n.node_id
+                 ORDER BY
+                    CASE WHEN n.kind = 'personal_note' THEN 0 ELSE 1 END ASC,
+                    deg DESC,
+                    LENGTH(n.label_norm) ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("global nodes prepare failed: {e}")))?;
+
+        let mut nodes_out: Vec<GraphNode> = Vec::new();
+        let mut included_ids: HashSet<String> = HashSet::new();
+        let mut best_center = String::new();
+        let mut best_deg: i64 = -1;
+
+        let node_rows = node_stmt
+            .query_map(params![capped_nodes as i64], |r| {
+                Ok((
+                    GraphNode {
+                        node_id: r.get(0)?,
+                        kind: NodeKind::from_db(&r.get::<_, String>(1)?),
+                        label: r.get(2)?,
+                        package_id: r.get(3)?,
+                        entry_path: r.get(4)?,
+                    },
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| ArkError::CatalogFailure(format!("global nodes query failed: {e}")))?;
+
+        for (node, deg) in node_rows.flatten() {
+            if deg > best_deg {
+                best_deg = deg;
+                best_center = node.node_id.clone();
+            }
+            included_ids.insert(node.node_id.clone());
+            nodes_out.push(node);
+        }
+
+        if nodes_out.is_empty() {
+            return Ok(GraphSubgraph {
+                center_id: String::new(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                truncated: false,
+            });
+        }
+
+        let mut edge_stmt = guard
+            .prepare(
+                "SELECT edge_id, from_id, to_id, relation, origin, status, confidence, explanation
+                 FROM graph_edges
+                 WHERE status != 'rejected'",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("global edges prepare failed: {e}")))?;
+
+        let edge_rows = edge_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<f32>>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(|e| ArkError::CatalogFailure(format!("global edges query failed: {e}")))?;
+
+        let mut edges_out: Vec<GraphEdge> = Vec::new();
+        for item in edge_rows.flatten() {
+            let status = EdgeStatus::from_db(&item.5);
+            if !include_candidates && status == EdgeStatus::Candidate {
+                continue;
+            }
+            if included_ids.contains(&item.1) && included_ids.contains(&item.2) {
+                edges_out.push(GraphEdge {
+                    edge_id: Some(item.0),
+                    from_id: item.1,
+                    to_id: item.2,
+                    relation: RelationKind::from_db(&item.3),
+                    origin: EdgeOrigin::from_db(&item.4),
+                    status,
+                    confidence: item.6,
+                    explanation: item.7,
+                });
+            }
+        }
+
+        Ok(GraphSubgraph {
+            center_id: best_center,
+            nodes: nodes_out,
+            edges: edges_out,
+            truncated,
+        })
+    }
+
     /// Explores a bounded bidirectional neighborhood around `center_id`, resolving partial prefixes,
     /// substrings, and case-folded Unicode titles (such as `MA` / `MAİ` -> `MAİN`).
+    /// When `center_id` is blank, returns the full global graph overview across all installed content.
     pub fn explore_neighborhood(
         &self,
         center_id: &str,
@@ -667,6 +792,9 @@ impl PersistentKnowledgeGraph {
         max_nodes: usize,
         include_candidates: bool,
     ) -> Result<GraphSubgraph, ArkError> {
+        if center_id.trim().is_empty() {
+            return self.explore_global_overview(max_nodes, include_candidates);
+        }
         let capped_depth = max_depth.clamp(1, 5);
         let capped_nodes = max_nodes.clamp(2, 250);
 

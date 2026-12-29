@@ -762,12 +762,13 @@
     padding-top: 12px;
   }
   .settings-content {
+    flex: 1;
+    min-width: 0;
     overflow-y: auto;
     padding: 20px 26px 36px;
     display: grid;
     gap: 16px;
     align-content: start;
-    max-width: 880px;
   }
   .sec-header h2 {
     margin: 0;

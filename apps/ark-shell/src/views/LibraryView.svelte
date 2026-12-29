@@ -45,6 +45,7 @@
   let dirFilter = $state("");
   let searchMode = $state<SearchMode>("hybrid");
   let sourceScope = $state<"all" | "notes" | "archives">("all");
+  let searchAllSources = $state<boolean>(true);
   let results = $state<FusedSearchResult[]>([]);
   let selectedPkgId = $state<string>("");
   let entries = $state<EntrySummary[]>([]);
@@ -126,7 +127,7 @@
   }
 
   function computePackageFilter(): string[] | null {
-    if (selectedPkgId) return [selectedPkgId];
+    if (!searchAllSources && selectedPkgId) return [selectedPkgId];
     if (sourceScope === "notes") return ["ark:pkg:user.vault"];
     if (sourceScope === "archives") {
       const ids = packages.filter((p) => p.id !== "ark:pkg:user.vault").map((p) => p.id);
@@ -275,7 +276,7 @@
       const res = await invoke<GraphSubgraph>("explore_knowledge_graph", {
         centerQuery: q,
         maxDepth: 2,
-        maxNodes: 48,
+        maxNodes: q ? 60 : 140,
         includeCandidates,
       });
       subgraph = res;
@@ -547,6 +548,34 @@
               </button>
             {/if}
           </div>
+          <div class="scope-pills inline" role="group" aria-label="Search Scope">
+            <button
+              type="button"
+              class={["scope-btn", searchAllSources && "active"]}
+              title="Search across ALL mounted wikis, books, and personal notes"
+              onclick={() => {
+                searchAllSources = true;
+                if (query.trim()) void runSearch(true);
+              }}
+            >
+              All Sources
+            </button>
+            <button
+              type="button"
+              class={["scope-btn", !searchAllSources && "active"]}
+              disabled={!selectedPkgId}
+              title={selectedPkgId
+                ? `Search only inside ${packages.find((p) => p.id === selectedPkgId)?.display_name ?? selectedPkgId}`
+                : "Select a source on the left first"}
+              onclick={() => {
+                if (!selectedPkgId) return;
+                searchAllSources = false;
+                if (query.trim()) void runSearch(true);
+              }}
+            >
+              Selected Only
+            </button>
+          </div>
           <select bind:value={searchMode} onchange={() => void runSearch(true)}>
             <option value="hybrid">Smart Search (Hybrid)</option>
             <option value="lexical">Exact Words (BM25)</option>
@@ -783,6 +812,18 @@
           Explore
         </button>
 
+        <button
+          type="button"
+          class="ark-btn"
+          title="Zoom out to show the entire connected knowledge graph across all installed packages"
+          onclick={() => {
+            centerQuery = "";
+            void loadGraph("");
+          }}
+        >
+          Full Graph
+        </button>
+
         <div class="scope-pills inline">
           {#each [
             { id: "all", label: "All" },
@@ -992,6 +1033,8 @@
     margin-top: auto;
   }
   .content-col {
+    flex: 1;
+    min-width: 0;
     padding: 14px 18px;
     overflow-y: auto;
     display: flex;
