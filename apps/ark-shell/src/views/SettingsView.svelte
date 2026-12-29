@@ -609,18 +609,67 @@
       </header>
 
       <section class="group-card">
+        <div class="group-title">
+          <strong>Application &amp; Engine Release</strong>
+          <span>All 14 Rust workspace crates and the desktop/mobile shell move in lockstep SemVer.</span>
+        </div>
+
         <div class="about-stats">
           <div class="stat-pill">
-            <span>Engine Version</span>
-            <strong class="ark-mono">v{snapshot?.engine_version ?? "0.1.0"}</strong>
+            <span>ARK Version</span>
+            <strong class="ark-mono">
+              v{snapshot?.engine_version ?? "0.1.0"}
+              {#if snapshot?.build_channel}
+                <span class="rec-tag" style="margin-left:6px;text-transform:uppercase">
+                  {snapshot.build_channel}
+                </span>
+              {/if}
+            </strong>
+            {#if snapshot?.git_commit}
+              <span class="ark-mono" style="font-size:11px;color:var(--ark-ink-muted)">
+                Commit {snapshot.git_commit} · 14 crates lockstep
+              </span>
+            {/if}
           </div>
           <div class="stat-pill">
             <span>Core Stack</span>
             <strong>Rust · Tauri v2 · Tantivy · SQLite WAL</strong>
+            <span style="font-size:11px;color:var(--ark-ink-muted)">Zero unsafe code workspace policy</span>
+          </div>
+          <div class="stat-pill">
+            <span>Portable Folder Schema</span>
+            <strong class="ark-mono">
+              ark-workspace v{snapshot?.contracts?.workspace_schema_version ?? snapshot?.workspace_schema_version ?? 1}
+            </strong>
+            <span style="font-size:11px;color:var(--ark-ok)">Forward/backward guard active ✓</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="group-card">
+        <div class="group-title">
+          <strong>Independent Data &amp; Format Schema Contracts</strong>
+          <span>Format versions only increment on disk/wire layout changes so your external folders and bundles remain compatible across app updates.</span>
+        </div>
+
+        <div class="about-stats">
+          <div class="stat-pill">
+            <span>Vault &amp; Learn Databases</span>
+            <strong class="ark-mono">
+              Vault DB v{snapshot?.contracts?.vault_sqlite_schema_version ?? 1} · Learn DB v{snapshot?.contracts?.learn_sqlite_schema_version ?? 1}
+            </strong>
+          </div>
+          <div class="stat-pill">
+            <span>Porter &amp; Catalog Contracts</span>
+            <strong class="ark-mono">
+              Bundle v{snapshot?.contracts?.porter_bundle_schema_version ?? 1} · Feed v{snapshot?.contracts?.catalog_feed_schema_version ?? 1} · Pack v{snapshot?.contracts?.overlay_manifest_schema_version ?? 1}
+            </strong>
           </div>
           <div class="stat-pill">
             <span>Embedded Micro Format</span>
-            <strong class="ark-mono">.arkmicro v{snapshot?.micro_format_version ?? 1} (#![no_std])</strong>
+            <strong class="ark-mono">
+              .arkmicro v{snapshot?.contracts?.micro_format_version ?? snapshot?.micro_format_version ?? 1} (#![no_std])
+            </strong>
           </div>
         </div>
 

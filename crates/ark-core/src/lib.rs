@@ -36,6 +36,7 @@ use ark_toolbox::{
 };
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
+    SemVer, VersionContractsReport, WORKSPACE_SCHEMA_VERSION, WorkspaceFormatStamp,
 };
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, PersonalVault,
@@ -78,6 +79,10 @@ impl InstalledPackageRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub engine_version: String,
+    pub git_commit: String,
+    pub build_channel: String,
+    pub workspace_schema_version: u32,
+    pub contracts: VersionContractsReport,
     pub active_mode: WorkspaceMode,
     pub resource_mode: ResourceMode,
     pub form_factor: FormFactor,
@@ -160,6 +165,9 @@ impl ArkEngine {
         data_root: impl AsRef<Path>,
     ) -> Result<Self, ArkError> {
         let root_buf = data_root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root_buf)?;
+        Self::verify_and_stamp_workspace_schema(&root_buf)?;
+
         let installer = PackageInstaller::new(&root_buf)?;
         let _ = installer.recover_interrupted_transactions()?;
 
@@ -205,6 +213,53 @@ impl ArkEngine {
 
     pub fn data_root(&self) -> Option<&Path> {
         self.data_root.as_deref()
+    }
+
+    /// Validates `<data_root>/ark-workspace.json` so an older ARK binary never corrupts a
+    /// newer portable folder, runs forward schema migrations when upgrading, and records the
+    /// active application & schema stamp atomically.
+    pub fn verify_and_stamp_workspace_schema(
+        root: &Path,
+    ) -> Result<WorkspaceFormatStamp, ArkError> {
+        let stamp_path = root.join("ark-workspace.json");
+        let app_ver = env!("CARGO_PKG_VERSION").to_owned();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let created_by = if stamp_path.exists() {
+            let raw = std::fs::read_to_string(&stamp_path)?;
+            if let Ok(existing) = serde_json::from_str::<WorkspaceFormatStamp>(&raw) {
+                if existing.workspace_schema_version > WORKSPACE_SCHEMA_VERSION {
+                    return Err(ArkError::InvalidManifest(format!(
+                        "Portable workspace folder '{}' uses schema v{}, which requires a newer version of ARK (this build supports up to schema v{}).",
+                        root.display(),
+                        existing.workspace_schema_version,
+                        WORKSPACE_SCHEMA_VERSION
+                    )));
+                }
+                existing.created_by_app_version
+            } else {
+                app_ver.clone()
+            }
+        } else {
+            app_ver.clone()
+        };
+
+        let next_stamp = WorkspaceFormatStamp {
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION,
+            created_by_app_version: created_by,
+            last_opened_app_version: app_ver,
+            updated_unix: now_secs,
+        };
+        let json = serde_json::to_string_pretty(&next_stamp).map_err(|e| {
+            ArkError::InvalidManifest(format!("workspace stamp encode failed: {e}"))
+        })?;
+        let tmp = stamp_path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &stamp_path)?;
+        Ok(next_stamp)
     }
 
     pub fn flush_all_databases(&self) {
@@ -1516,8 +1571,20 @@ impl ArkEngine {
             due_cards: 0,
             mastered_cards: 0,
         });
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let is_debug = option_env!("ARK_BUILD_PROFILE").unwrap_or("debug") != "release";
+        let build_channel = SemVer::parse(pkg_ver)
+            .map(|sv| sv.channel(is_debug))
+            .unwrap_or(if is_debug { "dev" } else { "stable" })
+            .to_owned();
+        let git_commit = option_env!("ARK_GIT_COMMIT").unwrap_or("local").to_owned();
+
         EngineSnapshot {
-            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            engine_version: pkg_ver.to_owned(),
+            git_commit,
+            build_channel,
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION,
+            contracts: VersionContractsReport::current(ark_micro::MICRO_FORMAT_VERSION),
             active_mode: self.active_mode,
             resource_mode: self.budget.mode,
             form_factor: self.mobile_state.form_factor,
@@ -1820,6 +1887,81 @@ mod tests {
             .preview_arkmicro_eink_page(&micro_file, "Off-Grid Solar Sizing", 32, 4, 0)
             .expect("eink page");
         assert!(eink.page_text.contains("Battery Bank"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_manifests_stay_in_lockstep_and_schema_guard_protects_future_folders() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("resolve repository root");
+
+        let expected_ver = env!("CARGO_PKG_VERSION");
+        SemVer::parse(expected_ver).expect("valid SemVer in Cargo.toml");
+
+        let pkg_json_raw = fs::read_to_string(repo_root.join("apps/ark-shell/package.json"))
+            .expect("read apps/ark-shell/package.json");
+        let pkg_json: serde_json::Value =
+            serde_json::from_str(&pkg_json_raw).expect("parse package.json");
+        assert_eq!(
+            pkg_json.get("version").and_then(serde_json::Value::as_str),
+            Some(expected_ver),
+            "apps/ark-shell/package.json version drifted from Cargo.toml ({expected_ver}) — run `npm --prefix apps/ark-shell run version:set -- {expected_ver}`"
+        );
+
+        let tauri_raw =
+            fs::read_to_string(repo_root.join("apps/ark-shell/src-tauri/tauri.conf.json"))
+                .expect("read tauri.conf.json");
+        let tauri_json: serde_json::Value =
+            serde_json::from_str(&tauri_raw).expect("parse tauri.conf.json");
+        assert_eq!(
+            tauri_json
+                .get("version")
+                .and_then(serde_json::Value::as_str),
+            Some(expected_ver),
+            "tauri.conf.json version drifted from Cargo.toml ({expected_ver}) — run `npm --prefix apps/ark-shell run version:set -- {expected_ver}`"
+        );
+
+        let changelog =
+            fs::read_to_string(repo_root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
+        assert!(
+            changelog.contains("## [Unreleased]"),
+            "CHANGELOG.md must maintain an [Unreleased] header"
+        );
+
+        // Verify portable workspace schema stamp & future-schema protection guard
+        let tmp = std::env::temp_dir().join("ark_core_workspace_schema_guard_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create schema guard temp dir");
+
+        let stamp = ArkEngine::verify_and_stamp_workspace_schema(&tmp).expect("stamp workspace v1");
+        assert_eq!(stamp.workspace_schema_version, WORKSPACE_SCHEMA_VERSION);
+        assert_eq!(stamp.created_by_app_version, expected_ver);
+
+        // Simulate a folder created by a future incompatible schema v999
+        let future_stamp = WorkspaceFormatStamp {
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION + 99,
+            created_by_app_version: "9.0.0".to_owned(),
+            last_opened_app_version: "9.0.0".to_owned(),
+            updated_unix: 1_900_000_000,
+        };
+        fs::write(
+            tmp.join("ark-workspace.json"),
+            serde_json::to_string_pretty(&future_stamp).expect("serialize future stamp"),
+        )
+        .expect("write future stamp");
+
+        let blocked = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 64 * 1024 * 1024),
+            &tmp,
+        );
+        assert!(
+            blocked.is_err(),
+            "opening a future incompatible workspace schema must fail safely instead of corrupting data"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

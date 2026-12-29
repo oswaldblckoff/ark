@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ark_types::{ArkError, PackageId};
+use ark_types::{ArkError, PackageId, VAULT_SQLITE_SCHEMA_VERSION};
 use rusqlite::Connection;
 
 pub use annotations::{AnnotationKind, AnnotationRecord};
@@ -65,6 +65,16 @@ impl PersonalVault {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > VAULT_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "Personal Vault database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{VAULT_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| ArkError::CatalogFailure(format!("vault wal checkpoint failed: {e}")))
@@ -75,6 +85,16 @@ impl PersonalVault {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > VAULT_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "Personal Vault database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{VAULT_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -121,6 +141,16 @@ impl PersonalVault {
                  );",
             )
             .map_err(|e| ArkError::CatalogFailure(format!("vault schema init failed: {e}")))?;
+
+        if existing_ver < VAULT_SQLITE_SCHEMA_VERSION {
+            guard
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {VAULT_SQLITE_SCHEMA_VERSION};"
+                ))
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("vault user_version stamp failed: {e}"))
+                })?;
+        }
         Ok(())
     }
 }
