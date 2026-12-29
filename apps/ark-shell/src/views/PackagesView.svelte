@@ -1,7 +1,9 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
+    DownloadProgressEvent,
     EngineSnapshot,
     HardwareTelemetry,
     InstallationPlan,
@@ -44,6 +46,7 @@
   let customLimitGib = $state<number>(32);
   let plan = $state<InstallationPlan | null>(null);
   let installingId = $state<string | null>(null);
+  let progressByPkg = $state<Record<string, DownloadProgressEvent>>({});
 
   let customMirrorPkg = $state("ark:pkg:kiwix.alpinelinux.en");
   let customMirrorUrl = $state("");
@@ -55,7 +58,8 @@
   const filteredCatalog = $derived.by(() => {
     if (activeTab === "all") return catalog;
     if (activeTab === "starters") return catalog.filter((c) => c.download_bytes <= 50 * 1024 ** 2);
-    if (activeTab === "maps") return catalog.filter((c) => c.format === "pmtiles" || c.category === "maps");
+    if (activeTab === "maps")
+      return catalog.filter((c) => c.format === "pmtiles" || c.category === "maps");
     if (activeTab === "encyclopedia") return catalog.filter((c) => c.category === "encyclopedia");
     return catalog.filter((c) => c.category === "computing" || c.category === "engineering");
   });
@@ -64,6 +68,38 @@
     if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GiB`;
     if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MiB`;
     return `${Math.round(b / 1024)} KiB`;
+  }
+
+  function fmtSpeed(bps: number): string {
+    if (bps <= 0) return "connecting…";
+    if (bps >= 1024 ** 2) return `${(bps / 1024 ** 2).toFixed(1)} MB/s`;
+    return `${Math.round(bps / 1024)} KB/s`;
+  }
+
+  function fmtEta(secs: number | null): string {
+    if (secs === null || secs < 0) return "";
+    if (secs < 60) return `${secs}s left`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins}m ${secs % 60}s left`;
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m left`;
+  }
+
+  function stageLabel(stage: DownloadProgressEvent["stage"]): string {
+    switch (stage) {
+      case "downloading":
+        return "Downloading";
+      case "verifying":
+        return "Verifying SHA-256";
+      case "activating":
+        return "Saving to disk";
+      case "indexing":
+        return "Indexing search & graph";
+      case "cancelled":
+        return "Paused";
+      case "done":
+        return "Ready";
+    }
   }
 
   function iconForFormat(fmtStr: string): string {
@@ -121,23 +157,54 @@
   async function installPackage(manifest: OverlayPackageManifest) {
     installingId = manifest.package_id;
     isError = false;
-    status = `Downloading "${manifest.name}" (${fmt(manifest.download_bytes)}) with automatic mirror failover & SHA-256 verification…`;
+    progressByPkg = {
+      ...progressByPkg,
+      [manifest.package_id]: {
+        package_id: manifest.package_id,
+        stage: "downloading",
+        received_bytes: 0,
+        total_bytes: manifest.download_bytes,
+        percent: 0,
+        speed_bytes_per_sec: 0,
+        eta_seconds: null,
+        mirror_url: null,
+      },
+    };
+    status = `Downloading "${manifest.name}" (${fmt(manifest.download_bytes)})…`;
     try {
       await invoke("install_overlay_package", {
         packageId: manifest.package_id,
         manifest,
       });
       await onRefreshEngine();
+      const next = { ...progressByPkg };
+      delete next[manifest.package_id];
+      progressByPkg = next;
       status =
         manifest.format === "pmtiles"
-          ? `Downloaded & mounted map "${manifest.name}". Open Atlas & Maps to explore!`
+          ? `Downloaded & mounted map "${manifest.name}". Open Offline Maps to explore!`
           : `Installed, verified, and indexed "${manifest.name}". Ready in Library!`;
     } catch (err) {
-      isError = true;
-      status = `Download failed: ${String(err)}`;
+      const msg = String(err);
+      if (msg.toLowerCase().includes("paused by user")) {
+        isError = false;
+        status = `Paused "${manifest.name}". Partial file kept — click Resume Download anytime.`;
+      } else {
+        isError = true;
+        status = `Download failed: ${msg}`;
+        const next = { ...progressByPkg };
+        delete next[manifest.package_id];
+        progressByPkg = next;
+      }
     } finally {
       installingId = null;
     }
+  }
+
+  async function cancelDownload(packageId: string) {
+    try {
+      await invoke("cancel_overlay_download", { packageId });
+    } catch {}
   }
 
   async function removeInstalled(packageId: string) {
@@ -172,6 +239,19 @@
 
   $effect(() => {
     void loadCatalogAndPlan();
+    let unlisten: UnlistenFn | null = null;
+    void listen<DownloadProgressEvent>("ark://download-progress", (event) => {
+      const evt = event.payload;
+      progressByPkg = {
+        ...progressByPkg,
+        [evt.package_id]: evt,
+      };
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
   });
 </script>
 
@@ -179,7 +259,7 @@
   <header class="store-hero">
     <div>
       <h2>Knowledge Catalog &amp; Downloads</h2>
-      <p>Pick ready-made offline encyclopaedias, developer manuals, and vector maps. Every download is SHA-256 verified and stored in your workspace folder.</p>
+      <p>Pick ready-made offline encyclopaedias, developer manuals, and vector maps. Every download is resumable (HTTP 206), SHA-256 verified, and stored inside your workspace folder.</p>
     </div>
     {#if hardware}
       <div class="disk-pill ark-mono">
@@ -189,7 +269,49 @@
     {/if}
   </header>
 
-  {#if status}
+  {#if installingId && progressByPkg[installingId]}
+    {#each [progressByPkg[installingId]] as activeEvt}
+      <div class="live-banner">
+        <div class="live-banner-top">
+          <strong>
+            {stageLabel(activeEvt.stage)} · {catalog.find((c) => c.package_id === activeEvt.package_id)?.name ?? activeEvt.package_id}
+          </strong>
+          <div class="live-stats ark-mono">
+            <span>{activeEvt.percent.toFixed(1)}%</span>
+            <span>·</span>
+            <span>{fmt(activeEvt.received_bytes)} / {fmt(activeEvt.total_bytes)}</span>
+            {#if activeEvt.stage === "downloading"}
+              <span>·</span>
+              <span>{fmtSpeed(activeEvt.speed_bytes_per_sec)}</span>
+              {#if activeEvt.eta_seconds !== null}
+                <span>·</span>
+                <span>{fmtEta(activeEvt.eta_seconds)}</span>
+              {/if}
+            {/if}
+            {#if activeEvt.stage === "downloading"}
+              <button
+                type="button"
+                class="ark-btn pause-btn"
+                onclick={() => cancelDownload(activeEvt.package_id)}
+              >
+                <ArkIcon name="act-pause" size={12} {motionTier} />
+                Pause
+              </button>
+            {/if}
+          </div>
+        </div>
+        <div class="dl-track">
+          <div
+            class={[
+              "dl-fill",
+              (activeEvt.stage === "verifying" || activeEvt.stage === "indexing") && "dl-pulse",
+            ]}
+            style="width: {Math.max(2, Math.min(100, activeEvt.percent))}%"
+          ></div>
+        </div>
+      </div>
+    {/each}
+  {:else if status}
     <div class={["status-banner", isError && "err"]}>{status}</div>
   {/if}
 
@@ -240,30 +362,82 @@
           <span>{item.license_spdx}</span>
         </div>
 
-        <div class="pkg-actions">
-          {#if installedIdSet.has(item.package_id)}
-            <button
-              type="button"
-              class="ark-btn installed-btn"
-              style="flex:1;justify-content:center"
-              onclick={() =>
-                workspaceStore.openView(item.format === "pmtiles" ? "atlas" : "library")}
-            >
-              Installed ✓ · {item.format === "pmtiles" ? "Open Map" : "Open Library"}
-            </button>
-          {:else}
-            <button
-              type="button"
-              class="ark-btn-primary"
-              style="flex:1;justify-content:center"
-              disabled={installingId !== null}
-              onclick={() => installPackage(item)}
-            >
-              <ArkIcon name="act-download" size={14} {motionTier} />
-              {installingId === item.package_id ? "Downloading…" : `Download (${fmt(item.download_bytes)})`}
-            </button>
-          {/if}
-        </div>
+        {#if progressByPkg[item.package_id] && progressByPkg[item.package_id].stage !== "done"}
+          {#each [progressByPkg[item.package_id]] as evt}
+            <div class="card-progress">
+              <div class="cp-top ark-mono">
+                <span>{stageLabel(evt.stage)}</span>
+                <span>
+                  {evt.percent.toFixed(1)}%
+                  {#if evt.stage === "downloading" && evt.speed_bytes_per_sec > 0}
+                    · {fmtSpeed(evt.speed_bytes_per_sec)}
+                  {/if}
+                </span>
+              </div>
+              <div class="dl-track thin">
+                <div
+                  class={[
+                    "dl-fill",
+                    evt.stage === "cancelled" && "dl-paused",
+                    (evt.stage === "verifying" || evt.stage === "indexing") && "dl-pulse",
+                  ]}
+                  style="width: {Math.max(2, Math.min(100, evt.percent))}%"
+                ></div>
+              </div>
+              {#if evt.stage === "downloading"}
+                <div class="cp-foot">
+                  <span class="ark-mono">
+                    {fmt(evt.received_bytes)} / {fmt(evt.total_bytes)}
+                    {#if evt.eta_seconds !== null} · {fmtEta(evt.eta_seconds)}{/if}
+                  </span>
+                  <button
+                    type="button"
+                    class="ark-btn pause-btn"
+                    onclick={() => cancelDownload(item.package_id)}
+                  >
+                    Pause
+                  </button>
+                </div>
+              {:else if evt.stage === "cancelled"}
+                <button
+                  type="button"
+                  class="ark-btn-primary"
+                  style="justify-content:center;width:100%;margin-top:4px"
+                  disabled={installingId !== null}
+                  onclick={() => installPackage(item)}
+                >
+                  <ArkIcon name="act-play" size={13} {motionTier} />
+                  Resume Download ({fmt(evt.received_bytes)} saved)
+                </button>
+              {/if}
+            </div>
+          {/each}
+        {:else}
+          <div class="pkg-actions">
+            {#if installedIdSet.has(item.package_id)}
+              <button
+                type="button"
+                class="ark-btn installed-btn"
+                style="flex:1;justify-content:center"
+                onclick={() =>
+                  workspaceStore.openView(item.format === "pmtiles" ? "atlas" : "library")}
+              >
+                Installed ✓ · {item.format === "pmtiles" ? "Open Maps" : "Open Library"}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="ark-btn-primary"
+                style="flex:1;justify-content:center"
+                disabled={installingId !== null}
+                onclick={() => installPackage(item)}
+              >
+                <ArkIcon name="act-download" size={14} {motionTier} />
+                Download ({fmt(item.download_bytes)})
+              </button>
+            {/if}
+          </div>
+        {/if}
       </article>
     {/each}
   </div>
@@ -413,6 +587,77 @@
     background: var(--ark-bg-elev);
     border: 1px solid var(--ark-line);
     font-size: 11.5px;
+  }
+  .live-banner {
+    padding: 12px 14px;
+    border-radius: var(--ark-radius);
+    background: var(--ark-bg-elev);
+    border: 1.5px solid var(--ark-accent);
+    display: grid;
+    gap: 9px;
+  }
+  .live-banner-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13px;
+  }
+  .live-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+    flex-wrap: wrap;
+  }
+  .pause-btn {
+    padding: 3px 9px;
+    font-size: 11px;
+  }
+  .dl-track {
+    height: 10px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line-strong);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .dl-track.thin {
+    height: 7px;
+  }
+  .dl-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--ark-accent), var(--ark-ok));
+    border-radius: 99px;
+    transition: width 0.18s ease;
+  }
+  .dl-fill.dl-paused {
+    background: var(--ark-warn);
+  }
+  .dl-fill.dl-pulse {
+    animation: ark-bar-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes ark-bar-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
+  }
+  .card-progress {
+    display: grid;
+    gap: 5px;
+    padding: 8px 10px;
+    border-radius: var(--ark-radius-sm);
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line-strong);
+  }
+  .cp-top,
+  .cp-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10.8px;
+    color: var(--ark-ink-muted);
+    gap: 8px;
   }
   .status-banner {
     padding: 10px 14px;

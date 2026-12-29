@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use ark_types::{ArkError, PackageId};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,21 @@ pub struct PendingTransaction {
     pub expected_sha256: String,
     pub stage: InstallStage,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadProgressEvent {
+    pub package_id: String,
+    pub stage: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f32,
+    pub speed_bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+    pub mirror_url: Option<String>,
+}
+
+/// Callback signature invoked periodically (~every 200 ms) during package transfer & activation.
+pub type ProgressCallback<'a> = &'a (dyn Fn(DownloadProgressEvent) + Send + Sync);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedPackage {
@@ -199,7 +215,43 @@ impl PackageInstaller {
         &self,
         manifest: &OverlayPackageManifest,
     ) -> Result<ActivatedPackage, ArkError> {
+        self.install_from_mirrors_with_progress(manifest, None, None)
+    }
+
+    /// Streaming variant of `install_from_mirrors` with cooperative pause/cancel and live progress events.
+    pub fn install_from_mirrors_with_progress(
+        &self,
+        manifest: &OverlayPackageManifest,
+        cancel: Option<&AtomicBool>,
+        on_progress: Option<ProgressCallback<'_>>,
+    ) -> Result<ActivatedPackage, ArkError> {
         manifest.validate()?;
+
+        let emit = |stage: &str, received_bytes: u64, speed_bps: u64, mirror_url: Option<&str>| {
+            if let Some(cb) = on_progress {
+                let total = manifest.download_bytes;
+                let percent = if total == 0 {
+                    100.0
+                } else {
+                    ((received_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                };
+                let eta_seconds = if speed_bps > 0 && total > received_bytes {
+                    Some((total - received_bytes) / speed_bps)
+                } else {
+                    None
+                };
+                cb(DownloadProgressEvent {
+                    package_id: manifest.package_id.to_string(),
+                    stage: stage.to_owned(),
+                    received_bytes,
+                    total_bytes: total,
+                    percent,
+                    speed_bytes_per_sec: speed_bps,
+                    eta_seconds,
+                    mirror_url: mirror_url.map(str::to_owned),
+                });
+            }
+        };
 
         let staging_dir = self.staging_dir_for(&manifest.package_id, &manifest.version);
         fs::create_dir_all(&staging_dir)?;
@@ -223,20 +275,34 @@ impl PackageInstaller {
         };
         Self::write_journal(&staging_dir, &tx)?;
 
+        emit("downloading", existing_len, 0, None);
+
         let mut last_err: Option<String> = None;
         let mut winning_mirror: Option<String> = None;
 
         for mirror in manifest.sorted_mirrors() {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                emit("cancelled", tx.received_bytes, 0, Some(&mirror.url));
+                return Err(ArkError::TransferFailure(
+                    "Download paused by user (partial file kept for resume)".into(),
+                ));
+            }
             let current_offset = part_path.metadata().map(|m| m.len()).unwrap_or(0);
             if current_offset == manifest.download_bytes {
                 winning_mirror = Some(mirror.url.clone());
                 break;
             }
+            let mirror_label = mirror.url.clone();
+            let progress_bridge = |written: u64, speed_bps: u64| {
+                emit("downloading", written, speed_bps, Some(&mirror_label));
+            };
             match Self::fetch_from_endpoint(
                 &mirror.url,
                 &part_path,
                 current_offset,
                 manifest.download_bytes,
+                cancel,
+                Some(&progress_bridge),
             ) {
                 Ok(()) => {
                     tx.received_bytes = part_path.metadata()?.len();
@@ -254,6 +320,12 @@ impl PackageInstaller {
                 Err(err) => {
                     tx.received_bytes = part_path.metadata().map(|m| m.len()).unwrap_or(0);
                     let _ = Self::write_journal(&staging_dir, &tx);
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        emit("cancelled", tx.received_bytes, 0, Some(&mirror.url));
+                        return Err(ArkError::TransferFailure(
+                            "Download paused by user (partial file kept for resume)".into(),
+                        ));
+                    }
                     last_err = Some(format!("{}: {err}", mirror.url));
                 }
             }
@@ -268,6 +340,12 @@ impl PackageInstaller {
         // Stage 2: Streaming SHA-256 verification
         tx.stage = InstallStage::Verifying;
         Self::write_journal(&staging_dir, &tx)?;
+        emit(
+            "verifying",
+            manifest.download_bytes,
+            0,
+            Some(&used_mirror_url),
+        );
 
         if let Err(err) = verify_file_sha256(&part_path, &manifest.sha256_hex) {
             // Rollback corrupt staging payload so tampered bytes never persist or activate
@@ -288,6 +366,12 @@ impl PackageInstaller {
         // Stage 3: Atomic activation into immutable version directory
         tx.stage = InstallStage::Activating;
         Self::write_journal(&staging_dir, &tx)?;
+        emit(
+            "activating",
+            manifest.download_bytes,
+            0,
+            Some(&used_mirror_url),
+        );
 
         let final_dir = self.target_dir_for(&manifest.package_id, &manifest.version);
         fs::create_dir_all(&final_dir)?;
@@ -318,6 +402,8 @@ impl PackageInstaller {
         part_path: &Path,
         resume_offset: u64,
         expected_total_bytes: u64,
+        cancel: Option<&AtomicBool>,
+        on_chunk: Option<&dyn Fn(u64, u64)>,
     ) -> Result<(), ArkError> {
         if let Some(local_raw) = url.strip_prefix("file://") {
             let trimmed = local_raw.trim_start_matches('/');
@@ -331,6 +417,8 @@ impl PackageInstaller {
                 part_path,
                 resume_offset,
                 expected_total_bytes,
+                cancel,
+                on_chunk,
             );
         }
 
@@ -376,6 +464,8 @@ impl PackageInstaller {
             &mut out_file,
             current_written,
             expected_total_bytes,
+            cancel,
+            on_chunk,
         )
     }
 
@@ -384,6 +474,8 @@ impl PackageInstaller {
         part_path: &Path,
         resume_offset: u64,
         expected_total_bytes: u64,
+        cancel: Option<&AtomicBool>,
+        on_chunk: Option<&dyn Fn(u64, u64)>,
     ) -> Result<(), ArkError> {
         let mut src = File::open(src_path).map_err(|e| {
             ArkError::TransferFailure(format!(
@@ -408,7 +500,14 @@ impl PackageInstaller {
             File::create(part_path)?
         };
 
-        Self::stream_bounded(&mut src, &mut dst, resume_offset, expected_total_bytes)
+        Self::stream_bounded(
+            &mut src,
+            &mut dst,
+            resume_offset,
+            expected_total_bytes,
+            cancel,
+            on_chunk,
+        )
     }
 
     fn stream_bounded(
@@ -416,9 +515,21 @@ impl PackageInstaller {
         writer: &mut File,
         mut total_written: u64,
         expected_total_bytes: u64,
+        cancel: Option<&AtomicBool>,
+        on_chunk: Option<&dyn Fn(u64, u64)>,
     ) -> Result<(), ArkError> {
         let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        let started_at = Instant::now();
+        let start_bytes = total_written;
+        let mut last_emit = started_at;
+
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                writer.flush()?;
+                return Err(ArkError::TransferFailure(
+                    "Download paused by user (partial file kept for resume)".into(),
+                ));
+            }
             let n = reader
                 .read(&mut buf)
                 .map_err(|e| ArkError::TransferFailure(format!("stream read error: {e}")))?;
@@ -433,8 +544,24 @@ impl PackageInstaller {
                 )));
             }
             writer.write_all(&buf[..n])?;
+
+            if let Some(cb) = on_chunk {
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= Duration::from_millis(200) {
+                    let elapsed = now.duration_since(started_at).as_secs_f64().max(0.001);
+                    let speed_bps =
+                        ((total_written.saturating_sub(start_bytes)) as f64 / elapsed) as u64;
+                    cb(total_written, speed_bps);
+                    last_emit = now;
+                }
+            }
         }
         writer.flush()?;
+        if let Some(cb) = on_chunk {
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = ((total_written.saturating_sub(start_bytes)) as f64 / elapsed) as u64;
+            cb(total_written, speed_bps);
+        }
         Ok(())
     }
 }
@@ -629,6 +756,8 @@ mod tests {
                 &part_path,
                 0,
                 1024,
+                None,
+                None,
             )
         });
         let _ = std::net::TcpStream::connect(addr);

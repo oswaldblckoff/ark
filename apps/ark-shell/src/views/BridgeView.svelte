@@ -25,8 +25,8 @@
       tiles: [
         {
           kind: "library",
-          title: "Library",
-          sub: "Search & browse all notes, books, and wikis",
+          title: "Library & Graph",
+          sub: "Search all docs, books & interactive Knowledge Graph",
           icon: "nav-library",
         },
         {
@@ -37,9 +37,9 @@
         },
         {
           kind: "atlas",
-          title: "Atlas & Maps",
-          sub: "Living physics graph & offline vector maps",
-          icon: "nav-atlas",
+          title: "Offline Maps",
+          sub: "Standalone PMTiles vector maps & geo pins",
+          icon: "map-layers",
         },
       ],
     },
@@ -150,7 +150,11 @@
           <ArkIcon name="src-wiki" size={14} {motionTier} />
           <b>{snapshot.catalog_document_count}</b> indexed items
         </button>
-        <button type="button" class="pill" onclick={() => workspaceStore.openView("atlas")}>
+        <button
+          type="button"
+          class="pill"
+          onclick={() => workspaceStore.openView("library", { subTab: "graph" })}
+        >
           <ArkIcon name="node-concept" size={14} {motionTier} />
           <b>{snapshot.graph_node_count}</b> graph nodes
         </button>
