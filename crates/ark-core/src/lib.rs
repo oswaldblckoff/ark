@@ -11,8 +11,8 @@ use ark_formats::{
 };
 use ark_graph::{GraphNode, GraphSubgraph, PathStep, PersistentKnowledgeGraph};
 use ark_learn::{
-    CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore, OfflineCourseManifest,
-    QuizGradeReport, ReviewRating,
+    CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore,
+    OfflineCourseManifest, QuizGradeReport, ReviewRating,
 };
 use ark_maps::{GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader};
 use ark_packages::{
@@ -785,6 +785,14 @@ impl ArkEngine {
         self.learn.list_course_progress()
     }
 
+    pub fn get_course_detail(&self, course_id: &str) -> Result<CourseDetailView, ArkError> {
+        self.learn.get_course_detail(course_id)
+    }
+
+    pub fn delete_course(&self, course_id: &str) -> Result<(), ArkError> {
+        self.learn.delete_course(course_id)
+    }
+
     pub fn eval_calculator(&self, expression: &str) -> Result<CalcEvaluation, ArkError> {
         evaluate_scientific(expression)
     }
@@ -946,6 +954,17 @@ impl ArkEngine {
         self.learn.delete_flashcard(card_id)
     }
 
+    pub fn update_flashcard(
+        &self,
+        card_id: i64,
+        deck_name: &str,
+        front_prompt: &str,
+        back_answer: &str,
+    ) -> Result<FlashcardRecord, ArkError> {
+        self.learn
+            .update_flashcard(card_id, deck_name, front_prompt, back_answer)
+    }
+
     pub fn save_vault_note(
         &mut self,
         note_rel_path: &str,
@@ -1024,6 +1043,24 @@ impl ArkEngine {
     ) -> Result<Vec<AnnotationRecord>, ArkError> {
         match self.vault {
             Some(ref v) => v.list_annotations_for_document(package_id, entry_path),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn delete_annotation(&self, annotation_id: i64) -> Result<(), ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Annotations require persistent data_root".into())
+        })?;
+        vault.remove_annotation(annotation_id)
+    }
+
+    pub fn list_all_annotations(
+        &self,
+        kind_filter: Option<AnnotationKind>,
+        limit: usize,
+    ) -> Result<Vec<AnnotationRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_all_annotations(kind_filter, limit),
             None => Ok(Vec::new()),
         }
     }

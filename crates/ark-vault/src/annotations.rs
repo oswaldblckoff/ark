@@ -148,4 +148,87 @@ impl PersonalVault {
             .map_err(|e| ArkError::CatalogFailure(format!("remove_annotation failed: {e}")))?;
         Ok(())
     }
+
+    pub fn list_all_annotations(
+        &self,
+        kind_filter: Option<AnnotationKind>,
+        limit: usize,
+    ) -> Result<Vec<AnnotationRecord>, ArkError> {
+        let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+
+        let sql = if kind_filter.is_some() {
+            "SELECT annotation_id, package_id, entry_path, kind, selected_quote, note_body, created_unix
+             FROM annotations
+             WHERE kind = ?1
+             ORDER BY annotation_id DESC
+             LIMIT ?2"
+        } else {
+            "SELECT annotation_id, package_id, entry_path, kind, selected_quote, note_body, created_unix
+             FROM annotations
+             ORDER BY annotation_id DESC
+             LIMIT ?1"
+        };
+
+        let mut stmt = guard.prepare(sql).map_err(|e| {
+            ArkError::CatalogFailure(format!("prepare all annotations failed: {e}"))
+        })?;
+
+        type RawAnnotationRow = (
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawAnnotationRow> {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        };
+
+        let collected: Vec<RawAnnotationRow> = if let Some(k) = kind_filter {
+            stmt.query_map(params![k.as_str(), lim], map_row)
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("query all annotations failed: {e}"))
+                })?
+                .flatten()
+                .collect()
+        } else {
+            stmt.query_map(params![lim], map_row)
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("query all annotations failed: {e}"))
+                })?
+                .flatten()
+                .collect()
+        };
+
+        let mut list = Vec::with_capacity(collected.len());
+        for item in collected {
+            if let Ok(pkg) = PackageId::parse(item.1) {
+                list.push(AnnotationRecord {
+                    annotation_id: item.0,
+                    package_id: pkg,
+                    entry_path: item.2,
+                    kind: AnnotationKind::from_db(&item.3),
+                    selected_quote: item.4,
+                    note_body: item.5,
+                    created_unix: u64::try_from(item.6).unwrap_or(0),
+                });
+            }
+        }
+        Ok(list)
+    }
 }

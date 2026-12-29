@@ -74,3 +74,16 @@ pub struct CourseProgressSummary {
     pub total_lessons: usize,
     pub completion_pct: u8,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonProgressEntry {
+    pub lesson_id: String,
+    pub best_score_pct: u8,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CourseDetailView {
+    pub manifest: OfflineCourseManifest,
+    pub lesson_progress: Vec<LessonProgressEntry>,
+}

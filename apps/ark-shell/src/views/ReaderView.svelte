@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
@@ -7,6 +8,7 @@
     BacklinkRecord,
     EntrySummary,
     ExtractedDocLink,
+    FusedSearchResult,
     MotionTier,
     NormalizedDocument,
     ReaderFontFamily,
@@ -30,7 +32,79 @@
 
   let showConnections = $state(true);
   let showTypography = $state(false);
+  let typoWrapEl = $state<HTMLDivElement | null>(null);
   let toast = $state<string | null>(null);
+
+  // Real Offline Speech Synthesis (TTS) & Cross-Lookup state
+  let isSpeaking = $state(false);
+  let showLookupModal = $state(false);
+  let lookupTerm = $state("");
+  let lookupHits = $state<FusedSearchResult[]>([]);
+  let lookupLoading = $state(false);
+
+  const activeBookmark = $derived(annotations.find((a) => a.kind === "bookmark") ?? null);
+
+  function stopSpeech() {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    isSpeaking = false;
+  }
+
+  onDestroy(() => {
+    stopSpeech();
+  });
+
+  function speakTextOffline(rawText: string) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      notify("System offline speech synthesis is unavailable on this WebView.");
+      return;
+    }
+    const clean = rawText.replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(clean.slice(0, 12000));
+    utter.onend = () => {
+      isSpeaking = false;
+    };
+    utter.onerror = () => {
+      isSpeaking = false;
+    };
+    isSpeaking = true;
+    window.speechSynthesis.speak(utter);
+    menuPos = null;
+    notify("Reading aloud offline…");
+  }
+
+  function toggleReadArticleAloud() {
+    if (isSpeaking) {
+      stopSpeech();
+      notify("Stopped reading aloud");
+      return;
+    }
+    const bodyText = articleEl?.querySelector(".prose")?.textContent ?? doc?.title ?? "";
+    speakTextOffline(bodyText);
+  }
+
+  async function runInlineLookup(termOverride?: string) {
+    const term = (termOverride ?? selectionQuote).trim();
+    if (!term) return;
+    lookupTerm = term;
+    showLookupModal = true;
+    lookupLoading = true;
+    menuPos = null;
+    try {
+      lookupHits = await invoke<FusedSearchResult[]>("search_knowledge", {
+        text: term,
+        mode: "hybrid",
+        limit: 8,
+      });
+    } catch {
+      lookupHits = [];
+    } finally {
+      lookupLoading = false;
+    }
+  }
 
   // Floating text-selection menu state
   let selectionQuote = $state("");
@@ -152,12 +226,23 @@
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         openFindBar();
-      } else if (e.key === "Escape" && findOpen) {
-        closeFindBar();
+      } else if (e.key === "Escape") {
+        if (findOpen) closeFindBar();
+        if (showTypography) showTypography = false;
+        if (showLookupModal) showLookupModal = false;
+      }
+    };
+    const onDocDown = (e: MouseEvent) => {
+      if (showTypography && typoWrapEl && !typoWrapEl.contains(e.target as Node)) {
+        showTypography = false;
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDocDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDocDown);
+    };
   });
 
   function notify(msg: string) {
@@ -168,6 +253,8 @@
   }
 
   async function loadCurrentDocument(pkgId: string, entryPath: string) {
+    stopSpeech();
+    showLookupModal = false;
     loadError = null;
     try {
       const loaded = await invoke<NormalizedDocument>("open_package_document", {
@@ -217,6 +304,29 @@
       x: Math.max(16, Math.min(hostRect.width - 290, rect.left - hostRect.left)),
       y: Math.max(8, rect.top - hostRect.top - 44),
     };
+  }
+
+  async function toggleBookmark() {
+    if (!doc) return;
+    if (activeBookmark) {
+      await removeAnnotation(activeBookmark.annotation_id);
+      notify("Removed bookmark");
+      return;
+    }
+    await addHighlight("bookmark");
+  }
+
+  async function removeAnnotation(annotationId: number) {
+    if (!doc) return;
+    try {
+      await invoke("delete_document_annotation", { annotationId });
+      annotations = await invoke<AnnotationRecord[]>("list_document_annotations", {
+        packageId: doc.package_id,
+        entryPath: doc.entry_path,
+      });
+    } catch (err) {
+      notify(String(err));
+    }
   }
 
   async function addHighlight(kind: "highlight" | "bookmark") {
@@ -535,7 +645,21 @@
         <ArkIcon name="act-search" size={15} {motionTier} />
       </button>
 
-      <button type="button" title="Bookmark Article" onclick={() => addHighlight("bookmark")}>
+      <button
+        type="button"
+        class={[isSpeaking && "active-btn"]}
+        title={isSpeaking ? "Stop Reading Aloud" : "Read Article Aloud (Offline Voice)"}
+        onclick={toggleReadArticleAloud}
+      >
+        <ArkIcon name={isSpeaking ? "ui-close" : "act-play"} size={15} {motionTier} />
+      </button>
+
+      <button
+        type="button"
+        class={[activeBookmark !== null && "active-bookmark"]}
+        title={activeBookmark ? "Remove Bookmark" : "Bookmark Article"}
+        onclick={toggleBookmark}
+      >
         <ArkIcon name="act-bookmark" size={15} {motionTier} />
       </button>
 
@@ -554,7 +678,7 @@
         </button>
       {/if}
 
-      <div class="typo-wrap">
+      <div bind:this={typoWrapEl} class="typo-wrap">
         <button
           type="button"
           title="Typography & Reading Comfort"
@@ -680,20 +804,61 @@
           <span class="slot-sep"></span>
           <button
             type="button"
-            class="future-slot"
-            title="Offline Translator plugin slot (v1.1 module)"
-            onclick={() => notify("Offline Translator module slot ready for v1.1 plugin")}
+            title="Cross-lookup selected phrase across all mounted dictionaries, wikis & notes"
+            onclick={() => void runInlineLookup()}
           >
-            Translate
+            <ArkIcon name="act-search" size={13} {motionTier} />
+            Lookup
           </button>
           <button
             type="button"
-            class="future-slot"
-            title="Offline TTS Voice Reader slot (v1.1 module)"
-            onclick={() => notify("Offline Voice TTS module slot ready for v1.1 plugin")}
+            title="Read selected text aloud using offline OS voice"
+            onclick={() => speakTextOffline(selectionQuote)}
           >
+            <ArkIcon name="act-play" size={13} {motionTier} />
             Speak
           </button>
+        </div>
+      {/if}
+
+      {#if showLookupModal}
+        <div class="inline-card-creator">
+          <div class="creator-head">
+            <strong>Cross-Archive Lookup · “{lookupTerm}”</strong>
+            <button type="button" onclick={() => (showLookupModal = false)}>
+              <ArkIcon name="ui-close" size={14} {motionTier} />
+            </button>
+          </div>
+          {#if lookupLoading}
+            <small style="color:var(--ark-ink-muted)">Searching dictionaries, wikis &amp; notes…</small>
+          {:else if lookupHits.length === 0}
+            <small style="color:var(--ark-ink-muted)">No other occurrences found in mounted packages.</small>
+          {:else}
+            <div class="lookup-hits">
+              {#each lookupHits as hit}
+                <div class="lookup-row">
+                  <div style="flex:1;min-width:0">
+                    <div style="display:flex;align-items:center;gap:6px">
+                      <strong>{hit.title}</strong>
+                      <span class="ark-mono" style="font-size:10.5px;color:var(--ark-ink-muted)">
+                        {hit.package_id.replace("ark:pkg:", "")}
+                      </span>
+                    </div>
+                    <div class="lookup-snip">{@html hit.snippet}</div>
+                  </div>
+                  <button
+                    type="button"
+                    class="ark-btn"
+                    style="font-size:11.5px;padding:4px 9px"
+                    onclick={() =>
+                      workspaceStore.openDocument(hit.package_id, hit.entry_path, hit.title, "split")}
+                  >
+                    Open Split
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
 
@@ -797,7 +962,17 @@
             <span class="sec-title">Highlights &amp; Bookmarks ({annotations.length})</span>
             {#each annotations as ann}
               <div class="ann-item">
-                <small class="ark-mono" style="text-transform:uppercase">{ann.kind}</small>
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <small class="ark-mono" style="text-transform:uppercase">{ann.kind}</small>
+                  <button
+                    type="button"
+                    title="Remove annotation"
+                    style="padding:1px 4px;font-size:11px;color:var(--ark-ink-muted)"
+                    onclick={() => void removeAnnotation(ann.annotation_id)}
+                  >
+                    ✕
+                  </button>
+                </div>
                 {#if ann.selected_quote}
                   <p>“{ann.selected_quote}”</p>
                 {/if}
@@ -843,6 +1018,35 @@
   .active-btn {
     background: color-mix(in srgb, var(--ark-ink) 10%, transparent);
     color: var(--ark-ink);
+  }
+  .active-bookmark {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+  }
+  .lookup-hits {
+    display: grid;
+    gap: 6px;
+    max-height: 230px;
+    overflow-y: auto;
+  }
+  .lookup-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 9px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    font-size: 12.5px;
+  }
+  .lookup-snip {
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+    overflow: hidden;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
   }
   .typo-wrap {
     position: relative;
@@ -968,11 +1172,6 @@
     height: 16px;
     background: var(--ark-line);
     margin: 0 2px;
-  }
-  .future-slot {
-    font-size: 11px;
-    color: var(--ark-ink-muted);
-    opacity: 0.75;
   }
   .inline-card-creator {
     max-width: var(--ark-reader-measure);

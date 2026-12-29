@@ -10,8 +10,8 @@ use ark_core::{
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphNode, GraphSubgraph, PathStep};
 use ark_learn::{
-    CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest, QuizGradeReport,
-    ReviewRating,
+    CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest,
+    QuizGradeReport, ReviewRating,
 };
 use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
@@ -553,6 +553,23 @@ fn list_course_progress(state: State<'_, AppState>) -> Result<Vec<CourseProgress
 }
 
 #[tauri::command]
+fn get_offline_course_detail(
+    course_id: String,
+    state: State<'_, AppState>,
+) -> Result<CourseDetailView, String> {
+    let guard = state.lock_engine();
+    guard
+        .get_course_detail(&course_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_offline_course(course_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard.delete_course(&course_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn eval_scientific_calc(
     expression: String,
     state: State<'_, AppState>,
@@ -981,6 +998,20 @@ fn delete_flashcard_cmd(card_id: i64, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
+fn update_flashcard_cmd(
+    card_id: i64,
+    deck_name: String,
+    front_prompt: String,
+    back_answer: String,
+    state: State<'_, AppState>,
+) -> Result<FlashcardRecord, String> {
+    let guard = state.lock_engine();
+    guard
+        .update_flashcard(card_id, &deck_name, &front_prompt, &back_answer)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn remove_installed_package(
     package_id: String,
     state: State<'_, AppState>,
@@ -1034,6 +1065,279 @@ fn list_document_annotations(
     guard
         .list_annotations(&id, &entry_path)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_document_annotation(
+    annotation_id: i64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard
+        .delete_annotation(annotation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_all_annotations_cmd(
+    kind: Option<AnnotationKind>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<AnnotationRecord>, String> {
+    let guard = state.lock_engine();
+    guard
+        .list_all_annotations(kind, limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+// --- Native OS File & Folder Dialog Commands (Zero External Crate Dependencies) ---
+
+#[cfg(target_os = "windows")]
+fn run_windows_dialog_script(
+    script: &str,
+    envs: &[(&str, &str)],
+) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Sta", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to launch native dialog: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if stdout.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(stdout))
+    }
+}
+
+#[tauri::command]
+async fn pick_directory_dialog(
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Select Folder".to_owned());
+        let init = initial_dir.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = $env:ARK_DLG_TITLE
+$dlg.ShowNewFolderButton = $true
+if ($env:ARK_DLG_INIT -and (Test-Path -LiteralPath $env:ARK_DLG_INIT)) {
+    $dlg.SelectedPath = $env:ARK_DLG_INIT
+}
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.SelectedPath)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[("ARK_DLG_TITLE", &prompt), ("ARK_DLG_INIT", &init)],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = init;
+            let osa = format!(
+                "POSIX path of (choose folder with prompt {:?})",
+                prompt.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = init;
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--directory", "--title", &prompt])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_open_file_dialog(
+    title: Option<String>,
+    filter_label: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Select File".to_owned());
+        let label = filter_label.unwrap_or_else(|| "Supported Files".to_owned());
+        let exts = extensions.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let filter_str = if exts.is_empty() {
+                "All Files (*.*)|*.*".to_owned()
+            } else {
+                let globs = exts
+                    .iter()
+                    .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!("{label} ({globs})|{globs}|All Files (*.*)|*.*")
+            };
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = $env:ARK_DLG_TITLE
+$dlg.Filter = $env:ARK_DLG_FILTER
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[("ARK_DLG_TITLE", &prompt), ("ARK_DLG_FILTER", &filter_str)],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (label, exts);
+            let osa = format!(
+                "POSIX path of (choose file with prompt {:?})",
+                prompt.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (label, exts);
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--title", &prompt])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_save_file_dialog(
+    title: Option<String>,
+    default_name: Option<String>,
+    filter_label: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Save File".to_owned());
+        let def_name = default_name.unwrap_or_else(|| "ark-export.arkmicro".to_owned());
+        let label = filter_label.unwrap_or_else(|| "ARK Micro Archive".to_owned());
+        let exts = extensions.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let filter_str = if exts.is_empty() {
+                "All Files (*.*)|*.*".to_owned()
+            } else {
+                let globs = exts
+                    .iter()
+                    .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!("{label} ({globs})|{globs}|All Files (*.*)|*.*")
+            };
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = $env:ARK_DLG_TITLE
+$dlg.FileName = $env:ARK_DLG_DEFAULT
+$dlg.Filter = $env:ARK_DLG_FILTER
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[
+                    ("ARK_DLG_TITLE", &prompt),
+                    ("ARK_DLG_DEFAULT", &def_name),
+                    ("ARK_DLG_FILTER", &filter_str),
+                ],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (label, exts);
+            let osa = format!(
+                "POSIX path of (choose file name with prompt {:?} default name {:?})",
+                prompt.replace('"', "'"),
+                def_name.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (label, exts);
+            let out = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    &prompt,
+                    "--filename",
+                    &def_name,
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1365,6 +1669,35 @@ pub fn run() {
             "Hybrid Tiling & Knowledge Graph",
             "# Tiling Workspace & Atlas\n\nSplit any pane horizontally or vertically using header buttons, tab drag-to-edge snapping, or Linux tiling hotkeys (`Alt+\\`, `Alt+-`, `Alt+Arrows`, `Alt+F`).\n\nSwitch between **Everyday** and **Linux / Operator** profiles in Settings, or customize corner radius, tile gaps, and JSON color themes.\n\nBack-reference: [[Welcome to ARK Ecosystem]].",
         );
+        let _ = engine.create_flashcard(
+            "ARK Quickstart",
+            "Which shortcut opens the ARK Command & Search Palette from anywhere?",
+            "Ctrl+K (or Ctrl+P) — searches all mounted books/wikis/notes, evaluates math & unit conversions, and runs :commands.",
+            None,
+            None,
+            None,
+        );
+        let _ = engine.import_course_json(
+            r#"{
+                "course_id": "ark.course.foundations",
+                "title": "Offline Knowledge & Radio Foundations",
+                "category": "resilience",
+                "passing_score_pct": 75,
+                "lessons": [{
+                    "lesson_id": "vhf-propagation",
+                    "title": "1. VHF Line-of-Sight & Emergency Channels",
+                    "summary_markdown": "Very High Frequency (VHF, 30-300 MHz) signals travel primarily by line-of-sight. Marine VHF Channel 16 (156.800 MHz) is monitored globally for distress, safety, and calling.",
+                    "linked_package_id": "ark:pkg:user.vault",
+                    "linked_entry_path": "notes/welcome/ark-handbook.md",
+                    "quiz": [{
+                        "prompt": "Which Marine VHF channel (156.800 MHz) is designated globally for distress and calling?",
+                        "options": ["Channel 6", "Channel 16", "Channel 72"],
+                        "correct_index": 1,
+                        "explanation": "Marine VHF Channel 16 (156.800 MHz) is the international distress, safety, and calling channel."
+                    }]
+                }]
+            }"#,
+        );
     }
 
     let builder = tauri::Builder::default()
@@ -1403,6 +1736,8 @@ pub fn run() {
             import_offline_course,
             submit_course_quiz,
             list_course_progress,
+            get_offline_course_detail,
+            delete_offline_course,
             eval_scientific_calc,
             convert_units_tool,
             execute_cyber_tool,
@@ -1438,10 +1773,16 @@ pub fn run() {
             write_portable_config,
             list_all_flashcards_cmd,
             delete_flashcard_cmd,
+            update_flashcard_cmd,
             remove_installed_package,
             get_vault_backlinks,
             add_document_annotation,
             list_document_annotations,
+            delete_document_annotation,
+            list_all_annotations_cmd,
+            pick_directory_dialog,
+            pick_open_file_dialog,
+            pick_save_file_dialog,
             set_workspace_mode,
             set_resource_mode,
             mount_local_package,

@@ -22,6 +22,25 @@
   }: Props = $props();
 
   let showResourcePopover = $state(false);
+  let statusWrapEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (!showResourcePopover) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (statusWrapEl && !statusWrapEl.contains(e.target as Node)) {
+        showResourcePopover = false;
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") showResourcePopover = false;
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  });
 
   const showWorkspaces = $derived(
     themeStore.config.profile === "operator" ||
@@ -181,7 +200,7 @@
     </button>
 
     {#if themeStore.config.topBar.networkStatus}
-      <div class="status-wrap">
+      <div bind:this={statusWrapEl} class="status-wrap">
         <button
           type="button"
           class="status-pill"

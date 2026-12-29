@@ -97,6 +97,16 @@
 
   const activeKind = $derived(workspaceStore.activeTab?.kind ?? "bridge");
   const pos = $derived(themeStore.config.dockPosition);
+  let expandedLeft = $state(
+    typeof localStorage !== "undefined" && localStorage.getItem("ark.dock.expanded") === "1",
+  );
+
+  function toggleExpandedLeft() {
+    expandedLeft = !expandedLeft;
+    try {
+      localStorage.setItem("ark.dock.expanded", expandedLeft ? "1" : "0");
+    } catch {}
+  }
 
   function handleNavClick(e: MouseEvent, kind: ViewKind) {
     if (e.shiftKey) {
@@ -110,11 +120,18 @@
 </script>
 
 {#if pos !== "hidden" && !workspaceStore.zenMode}
-  <nav class="nav-dock dock-{pos}" aria-label="Primary Navigation">
+  <nav
+    class={["nav-dock", `dock-${pos}`, pos === "left" && expandedLeft && "dock-expanded"]}
+    aria-label="Primary Navigation"
+  >
     <div class="dock-groups">
       {#each NAV_GROUPS as group, gIdx}
         {#if gIdx > 0}
           <span class="group-divider" aria-hidden="true"></span>
+        {/if}
+
+        {#if pos === "left" && expandedLeft}
+          <span class="group-cap">{group.title}</span>
         {/if}
 
         <div class="dock-group" role="group" aria-label={group.title}>
@@ -131,7 +148,7 @@
               onclick={(e) => handleNavClick(e, item.kind)}
             >
               <ArkIcon name={item.icon} size={19} {motionTier} />
-              {#if pos === "top"}
+              {#if pos === "top" || (pos === "left" && expandedLeft)}
                 <span class="dock-label">{item.label}</span>
               {/if}
               {#if item.badge && item.badge() > 0}
@@ -153,6 +170,24 @@
           onclick={(e) => handleNavClick(e, "console")}
         >
           <ArkIcon name="tool-cyber" size={18} {motionTier} />
+          {#if expandedLeft}
+            <span class="dock-label">Console</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="dock-item"
+          title={expandedLeft ? "Collapse Sidebar Labels" : "Expand Sidebar Labels"}
+          onclick={toggleExpandedLeft}
+        >
+          <ArkIcon
+            name={expandedLeft ? "ui-chevron-left" : "ui-chevron-right"}
+            size={16}
+            motionTier="off"
+          />
+          {#if expandedLeft}
+            <span class="dock-label" style="font-size:11.5px;opacity:0.8">Collapse</span>
+          {/if}
         </button>
       </div>
     {/if}
@@ -173,6 +208,11 @@
     flex-direction: column;
     justify-content: space-between;
     padding: 8px 6px;
+    transition: width 0.16s ease;
+  }
+  .dock-left.dock-expanded {
+    width: 164px;
+    padding: 8px;
   }
   .dock-left .dock-groups,
   .dock-left .dock-group,
@@ -181,6 +221,35 @@
     flex-direction: column;
     align-items: center;
     gap: 4px;
+  }
+  .dock-left.dock-expanded .dock-groups,
+  .dock-left.dock-expanded .dock-group,
+  .dock-left.dock-expanded .dock-footer {
+    align-items: stretch;
+  }
+  .group-cap {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ark-ink-muted);
+    padding: 2px 8px 0;
+  }
+  .dock-left.dock-expanded .group-divider {
+    width: 100%;
+  }
+  .dock-left.dock-expanded .dock-item {
+    width: 100%;
+    height: 33px;
+    justify-content: flex-start;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 9px;
+  }
+  .dock-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .group-divider {
     display: block;

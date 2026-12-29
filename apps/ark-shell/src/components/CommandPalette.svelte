@@ -33,9 +33,81 @@
   let selectedIdx = $state(0);
   let searchHits = $state<FusedSearchResult[]>([]);
   let instantAnswer = $state<{ label: string; value: string; detail?: string } | null>(null);
+  let isSearching = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
 
   const COMMANDS: CommandAction[] = [
+    {
+      id: ":library",
+      label: "Open Library & Full-Text Search",
+      hint: "Books, ZIM wikis & PDFs",
+      icon: "nav-library",
+      run: (split) =>
+        workspaceStore.openView("library", {
+          subTab: "documents",
+          ...(split ? { inSplit: "row" } : {}),
+        }),
+    },
+    {
+      id: ":graph",
+      label: "Open Living Knowledge Graph",
+      hint: "Library · Spring-physics graph",
+      icon: "nav-atlas",
+      run: (split) =>
+        workspaceStore.openView("library", {
+          subTab: "graph",
+          ...(split ? { inSplit: "row" } : {}),
+        }),
+    },
+    {
+      id: ":new note",
+      label: "Open Vault & Write Markdown Note",
+      hint: "Personal Vault",
+      icon: "src-note",
+      run: (split) => workspaceStore.openView("vault", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":maps",
+      label: "Open Standalone Offline Maps",
+      hint: "PMTiles v3 & geo pins",
+      icon: "map-layers",
+      run: (split) => workspaceStore.openView("atlas", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":learn",
+      label: "Open ARK Learn (FSRS Flashcards & Courses)",
+      hint: "Spaced repetition & quizzes",
+      icon: "nav-learn",
+      run: (split) => workspaceStore.openView("learn", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":toolbox",
+      label: "Open Mini-Apps Toolbox",
+      hint: "Calc, units, crypto & reference",
+      icon: "nav-toolbox",
+      run: (split) => workspaceStore.openView("toolbox", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":catalog",
+      label: "Open Catalog & Mirror Downloads",
+      hint: "Download Wikipedia, docs & maps",
+      icon: "nav-packages",
+      run: (split) => workspaceStore.openView("packages", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":porter",
+      label: "ARK Porter · Transfer Bundle",
+      hint: "USB / Wi-Fi / ESP32",
+      icon: "nav-porter",
+      run: (split) => workspaceStore.openView("porter", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":settings",
+      label: "Open Settings & Portable Folder",
+      hint: "Themes, reading & storage folder",
+      icon: "nav-settings",
+      run: (split) => workspaceStore.openView("settings", split ? { inSplit: "row" } : {}),
+    },
     {
       id: ":split v",
       label: "Split Active Tile Right",
@@ -63,27 +135,6 @@
       hint: "Shift+Enter to split",
       icon: "tool-cyber",
       run: (split) => workspaceStore.openView("console", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":new note",
-      label: "Create Personal Markdown Note",
-      hint: "Personal Vault",
-      icon: "src-note",
-      run: (split) => workspaceStore.openView("vault", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":atlas",
-      label: "Explore Hybrid Knowledge Graph & Maps",
-      hint: "Atlas Mode",
-      icon: "nav-atlas",
-      run: (split) => workspaceStore.openView("atlas", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":porter",
-      label: "ARK Porter · Transfer App & Knowledge Bundle",
-      hint: "USB / Wi-Fi QR / ESP32",
-      icon: "nav-porter",
-      run: (split) => workspaceStore.openView("porter", split ? { inSplit: "row" } : {}),
     },
     {
       id: ":profile operator",
@@ -191,14 +242,17 @@
     }
 
     // 2. Hybrid RRF Search across all knowledge bases & Vault
+    isSearching = true;
     try {
       searchHits = await invoke<FusedSearchResult[]>("search_knowledge", {
-        queryText: trimmed,
+        text: trimmed,
         mode: "hybrid",
-        limit: 10,
+        limit: 12,
       });
     } catch {
       searchHits = [];
+    } finally {
+      isSearching = false;
     }
   }
 
@@ -347,7 +401,18 @@
               </div>
             </button>
           {/each}
+        {:else if !isCommandMode && query.trim().length > 0 && filteredCommands.length === 0}
+          <div class="empty-palette">
+            {isSearching
+              ? "Searching mounted archives & notes…"
+              : `No documents or commands matched "${query.trim()}". Press ':' to browse commands.`}
+          </div>
         {:else}
+          {#if !isCommandMode && query.trim().length > 0 && !instantAnswer}
+            <div class="empty-palette" style="padding:6px 10px 2px">
+              No exact document matches for "{query.trim()}" — matching commands below:
+            </div>
+          {/if}
           <div class="group-title">
             {isCommandMode ? "ARK Commands" : "Quick Actions & Commands (Prefix with ':' for full list)"}
           </div>
@@ -432,6 +497,11 @@
     text-transform: uppercase;
     color: var(--ark-ink-muted);
     padding: 6px 9px 3px;
+  }
+  .empty-palette {
+    padding: 14px 12px;
+    font-size: 12.5px;
+    color: var(--ark-ink-muted);
   }
   .item {
     width: 100%;
