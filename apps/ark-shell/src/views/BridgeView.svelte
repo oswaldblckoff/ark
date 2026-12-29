@@ -1,6 +1,13 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { EngineSnapshot, MotionTier, SavedNoteSummary, ViewKind } from "../lib/types";
+  import type {
+    AnnotationRecord,
+    EngineSnapshot,
+    MotionTier,
+    SavedNoteSummary,
+    ViewKind,
+  } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
   interface Props {
@@ -11,6 +18,17 @@
   }
 
   let { snapshot, notes, motionTier, onOpenOmnibar }: Props = $props();
+
+  let bookmarks = $state<AnnotationRecord[]>([]);
+
+  $effect(() => {
+    void invoke<AnnotationRecord[]>("list_all_annotations_cmd", {
+      kind: "bookmark",
+      limit: 6,
+    })
+      .then((res) => (bookmarks = res))
+      .catch(() => {});
+  });
 
   interface HubGroup {
     title: string;
@@ -114,6 +132,41 @@
       <kbd>Ctrl K</kbd>
     </button>
 
+    <div class="quick-actions-row">
+      <button
+        type="button"
+        class="ark-btn-primary"
+        onclick={() => workspaceStore.openView("vault")}
+      >
+        <ArkIcon name="ui-plus" size={14} {motionTier} />
+        Write Note
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        onclick={() => workspaceStore.openView("learn")}
+      >
+        <ArkIcon name="learn-cards-horizontal" size={14} {motionTier} />
+        Review Flashcards {snapshot && snapshot.flashcard_due_count > 0 ? `(${snapshot.flashcard_due_count} due)` : ""}
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        onclick={() => workspaceStore.openView("packages")}
+      >
+        <ArkIcon name="act-download" size={14} {motionTier} />
+        Download Archives
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        onclick={() => workspaceStore.openView("library", { subTab: "graph" })}
+      >
+        <ArkIcon name="nav-atlas" size={14} {motionTier} />
+        Knowledge Graph
+      </button>
+    </div>
+
     {#if workspaceStore.pendingSession}
       <div class="session-banner">
         <div class="session-info">
@@ -204,6 +257,30 @@
         </section>
       {/each}
     </div>
+
+    {#if bookmarks.length > 0}
+      <div class="recent-notes">
+        <span class="section-cap">Pinned Bookmarks</span>
+        <div class="note-chips">
+          {#each bookmarks as bm (bm.annotation_id)}
+            <button
+              type="button"
+              class="ark-btn"
+              onclick={(e) =>
+                workspaceStore.openDocument(
+                  bm.package_id,
+                  bm.entry_path,
+                  bm.entry_path.split("/").pop()?.replace(/\.md$/i, ""),
+                  e.shiftKey ? "split" : "current",
+                )}
+            >
+              <ArkIcon name="act-bookmark" size={13} {motionTier} />
+              {bm.entry_path.split("/").pop()?.replace(/\.md$/i, "").replace(/_/g, " ") || bm.entry_path}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
 
     {#if notes.length > 0}
       <div class="recent-notes">
@@ -329,7 +406,8 @@
     align-items: center;
     gap: 6px;
   }
-  .status-strip {
+  .status-strip,
+  .quick-actions-row {
     display: flex;
     justify-content: center;
     flex-wrap: wrap;

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { pickOpenFile } from "../lib/dialogs";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { DownloadProgressEvent, MotionTier } from "../lib/types";
+  import type { DownloadProgressEvent, MotionTier, PmTilesHeaderInfo } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
   interface Props {
@@ -13,9 +14,7 @@
 
   let { motionTier, onRefreshEngine }: Props = $props();
 
-  let mountedMaps = $state<
-    { map_id: string; min_zoom: number; max_zoom: number; tile_format: string }[]
-  >([]);
+  let mountedMaps = $state<PmTilesHeaderInfo[]>([]);
   let downloadingStarter = $state(false);
   let dlProgress = $state<DownloadProgressEvent | null>(null);
 
@@ -23,6 +22,7 @@
   let lon = $state(11.2558);
   let zoom = $state(1);
   let radiusKm = $state(180);
+  let dropPinMode = $state(false);
   let nearby = $state<
     {
       pin: { package_id: string; entry_path: string; title: string; lat: number; lon: number };
@@ -46,14 +46,43 @@
   let isPanning = $state(false);
 
   const PRESETS = [
-    { label: "Florence", lat: 43.7696, lon: 11.2558, radius: 40 },
+    { label: "Florence", lat: 43.7696, lon: 11.2558, radius: 35 },
     { label: "Baku", lat: 40.4093, lon: 49.8671, radius: 120 },
-    { label: "World", lat: 20, lon: 10, radius: 9500 },
+    { label: "Europe", lat: 47.5, lon: 13.5, radius: 1600 },
+    { label: "World", lat: 22, lon: 12, radius: 8500 },
   ];
+
+  // Simplified offline continental coastline polygons [lon, lat][] for instant cartographic orientation
+  const WORLD_LANDMASSES: [number, number][][] = [
+    // North America
+    [[-168, 66], [-140, 70], [-95, 72], [-62, 62], [-53, 47], [-75, 35], [-81, 25], [-97, 26], [-90, 21], [-83, 9], [-105, 20], [-117, 32], [-124, 48], [-150, 60], [-168, 66]],
+    // South America
+    [[-78, 9], [-62, 11], [-35, -6], [-39, -18], [-53, -34], [-68, -55], [-75, -48], [-71, -30], [-77, -12], [-81, -4], [-78, 9]],
+    // Greenland
+    [[-52, 60], [-22, 70], [-18, 81], [-56, 82], [-70, 76], [-52, 60]],
+    // Eurasia (including Italian peninsula & Caucasus reference)
+    [[-9, 37], [-9, 43], [-2, 44], [-4, 48], [4, 52], [9, 55], [10, 58], [5, 61], [16, 69], [30, 71], [65, 73], [105, 77], [145, 71], [178, 66], [160, 54], [141, 52], [131, 43], [122, 37], [121, 23], [108, 12], [103, 2], [98, 16], [88, 22], [78, 8], [68, 23], [56, 26], [50, 30], [59, 22], [44, 12], [35, 28], [35, 36], [27, 37], [23, 38], [20, 40], [18, 40], [16, 38], [14, 41], [12, 42], [10, 44], [6, 43], [3, 42], [-2, 36], [-9, 37]],
+    // Great Britain
+    [[-5, 50], [1, 51], [0, 54], [-3, 58], [-6, 57], [-5, 50]],
+    // Africa
+    [[-17, 15], [-6, 35], [10, 37], [32, 31], [43, 12], [51, 12], [41, -2], [40, -15], [33, -26], [20, -35], [12, -17], [9, 4], [-8, 5], [-17, 15]],
+    // Madagascar
+    [[44, -25], [47, -25], [50, -13], [47, -16], [44, -25]],
+    // Australia
+    [[114, -22], [129, -12], [142, -11], [153, -27], [147, -39], [131, -32], [115, -34], [114, -22]],
+    // Japan
+    [[130, 32], [136, 35], [141, 41], [140, 43], [135, 36], [130, 32]],
+  ];
+
+  function fmtBytes(b: number): string {
+    if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GiB`;
+    if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MiB`;
+    return `${Math.max(1, Math.round(b / 1024))} KiB`;
+  }
 
   async function refreshMapsAndPins() {
     try {
-      mountedMaps = await invoke("list_mounted_maps");
+      mountedMaps = await invoke<PmTilesHeaderInfo[]>("list_mounted_maps");
       nearby = await invoke("query_map_nearby", {
         lat: Number(lat),
         lon: Number(lon),
@@ -65,6 +94,22 @@
     }
   }
 
+  function focusMountedMap(m: PmTilesHeaderInfo) {
+    const b = m.bounds;
+    if (b && (b.max_lon !== b.min_lon || b.max_lat !== b.min_lat)) {
+      lat = Number(((b.min_lat + b.max_lat) / 2).toFixed(4));
+      lon = Number(((b.min_lon + b.max_lon) / 2).toFixed(4));
+      const spanLatKm = Math.max(8, Math.abs(b.max_lat - b.min_lat) * 111);
+      radiusKm = Math.round(Math.min(9000, Math.max(15, spanLatKm * 0.9)));
+    } else if (b) {
+      lat = Number(b.center_lat.toFixed(4));
+      lon = Number(b.center_lon.toFixed(4));
+    }
+    zoom = 1;
+    void refreshMapsAndPins();
+    statusMsg = `Focused "${m.map_id.replace("ark:pkg:", "")}" (${m.addressed_tiles_count.toLocaleString()} tiles, z${m.min_zoom}–z${m.max_zoom}).`;
+  }
+
   async function downloadStarterMap() {
     downloadingStarter = true;
     statusMsg = "Downloading Protomaps Florence Vector Map (6.3 MB)…";
@@ -73,11 +118,15 @@
         packageId: "ark:pkg:maps.protomaps.firenze",
       });
       await onRefreshEngine();
-      lat = 43.7696;
-      lon = 11.2558;
-      radiusKm = 40;
       await refreshMapsAndPins();
-      statusMsg = "Florence offline vector map (.pmtiles v3) is ready!";
+      if (mountedMaps[0]) {
+        focusMountedMap(mountedMaps[0]);
+      } else {
+        lat = 43.7696;
+        lon = 11.2558;
+        radiusKm = 35;
+      }
+      statusMsg = "Florence offline vector map (.pmtiles v3) mounted & ready!";
     } catch (err) {
       statusMsg = `Download failed: ${String(err)}`;
     } finally {
@@ -86,14 +135,36 @@
     }
   }
 
+  async function browsePmtilesFile() {
+    const picked = await pickOpenFile(
+      "Select Offline PMTiles v3 Archive (.pmtiles)",
+      "PMTiles v3 Map",
+      ["pmtiles"],
+    );
+    if (picked) {
+      mapPath = picked;
+      const base = picked
+        .split(/[\\/]/)
+        .filter(Boolean)
+        .pop()
+        ?.replace(/\.pmtiles$/i, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, ".");
+      if (base) mapId = `maps.${base.slice(0, 24)}`;
+    }
+  }
+
   async function mountLocalPmtiles() {
     if (!mapId.trim() || !mapPath.trim()) return;
     try {
-      await invoke("mount_pmtiles_map", { mapId: mapId.trim(), path: mapPath.trim() });
+      const info = await invoke<PmTilesHeaderInfo>("mount_pmtiles_map", {
+        mapId: mapId.trim(),
+        path: mapPath.trim(),
+      });
       mapPath = "";
       await onRefreshEngine();
       await refreshMapsAndPins();
-      statusMsg = "Mounted local .pmtiles archive.";
+      focusMountedMap(info);
     } catch (err) {
       statusMsg = String(err);
     }
@@ -112,8 +183,9 @@
       });
       pinTitle = "";
       showPinForm = false;
+      dropPinMode = false;
       await refreshMapsAndPins();
-      statusMsg = `Pinned location at ${lat.toFixed(3)}, ${lon.toFixed(3)}.`;
+      statusMsg = `Pinned location at ${lat.toFixed(4)}, ${lon.toFixed(4)}.`;
     } catch (err) {
       statusMsg = String(err);
     }
@@ -128,8 +200,16 @@
   }
 
   function degreesPerPixel(): number {
-    const baseSpanDeg = Math.max(0.08, (Number(radiusKm) / 111.0) * 2.4);
+    const baseSpanDeg = Math.max(0.05, (Number(radiusKm) / 111.0) * 2.4);
     return baseSpanDeg / (Math.min(viewW, viewH) * Math.max(zoom, 0.25));
+  }
+
+  function lonToX(targetLon: number, dpp: number): number {
+    return viewW / 2 + (targetLon - lon) / dpp;
+  }
+
+  function latToY(targetLat: number, dpp: number): number {
+    return viewH / 2 - (targetLat - lat) / dpp;
   }
 
   function handlePointerDown(e: PointerEvent) {
@@ -139,10 +219,22 @@
     const sy = e.clientY - rect.top;
     const dpp = degreesPerPixel();
 
+    if (dropPinMode) {
+      const clickedLon = Math.max(-180, Math.min(180, lon + (sx - viewW / 2) * dpp));
+      const clickedLat = Math.max(-85, Math.min(85, lat - (sy - viewH / 2) * dpp));
+      lat = Number(clickedLat.toFixed(4));
+      lon = Number(clickedLon.toFixed(4));
+      showPinForm = true;
+      dropPinMode = false;
+      void refreshMapsAndPins();
+      statusMsg = `Selected ${lat}, ${lon} — enter a title on the left and click Save Pin.`;
+      return;
+    }
+
     // Check pin click first
     for (const hit of nearby) {
-      const px = viewW / 2 + (hit.pin.lon - lon) / dpp;
-      const py = viewH / 2 - (hit.pin.lat - lat) / dpp;
+      const px = lonToX(hit.pin.lon, dpp);
+      const py = latToY(hit.pin.lat, dpp);
       if (Math.hypot(px - sx, py - sy) <= 13) {
         workspaceStore.openDocument(
           hit.pin.package_id,
@@ -179,7 +271,7 @@
   function handleWheel(e: WheelEvent) {
     e.preventDefault();
     const next = zoom * (e.deltaY < 0 ? 1.18 : 0.84);
-    zoom = Math.min(12, Math.max(0.25, Number(next.toFixed(2))));
+    zoom = Math.min(16, Math.max(0.25, Number(next.toFixed(2))));
   }
 
   function drawMapCanvas() {
@@ -194,21 +286,40 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, viewW, viewH);
 
-    // Coordinate graticule
     const dpp = degreesPerPixel();
+
+    // 1. Offline continental coastline silhouettes for geographic orientation
+    ctx.fillStyle = pal.bgElev;
+    ctx.strokeStyle = pal.lineStrong;
+    ctx.lineWidth = 1.25;
+    for (const poly of WORLD_LANDMASSES) {
+      if (poly.length < 3) continue;
+      ctx.beginPath();
+      poly.forEach(([pLon, pLat], idx) => {
+        const x = lonToX(pLon, dpp);
+        const y = latToY(pLat, dpp);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 2. Coordinate graticule
     const rawStep = dpp * 85;
     const niceSteps = [0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30];
     const degStep = niceSteps.find((s) => s >= rawStep) ?? 30;
 
     ctx.strokeStyle = pal.line;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 0.85;
     ctx.fillStyle = pal.inkMuted;
-    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.font = "10px ui-monospace, Consolas, monospace";
 
     const minLon = lon - (viewW / 2) * dpp;
     const maxLon = lon + (viewW / 2) * dpp;
     for (let gLon = Math.floor(minLon / degStep) * degStep; gLon <= maxLon; gLon += degStep) {
-      const x = viewW / 2 + (gLon - lon) / dpp;
+      const x = lonToX(gLon, dpp);
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, viewH);
@@ -219,7 +330,7 @@
     const minLat = lat - (viewH / 2) * dpp;
     const maxLat = lat + (viewH / 2) * dpp;
     for (let gLat = Math.floor(minLat / degStep) * degStep; gLat <= maxLat; gLat += degStep) {
-      const y = viewH / 2 - (gLat - lat) / dpp;
+      const y = latToY(gLat, dpp);
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(viewW, y);
@@ -227,7 +338,33 @@
       ctx.fillText(`${gLat.toFixed(degStep < 1 ? 2 : 0)}°`, 6, y - 4);
     }
 
-    // Center search radius ring
+    // 3. Highlighted PMTiles v3 archive coverage bounding boxes!
+    for (const m of mountedMaps) {
+      const b = m.bounds;
+      if (!b) continue;
+      const x1 = lonToX(b.min_lon, dpp);
+      const x2 = lonToX(b.max_lon, dpp);
+      const y1 = latToY(b.max_lat, dpp);
+      const y2 = latToY(b.min_lat, dpp);
+      const rw = Math.max(10, x2 - x1);
+      const rh = Math.max(10, y2 - y1);
+
+      ctx.fillStyle = pal.ok;
+      ctx.globalAlpha = 0.11;
+      ctx.fillRect(x1, y1, rw, rh);
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = pal.ok;
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(x1, y1, rw, rh);
+      ctx.globalAlpha = 1;
+
+      const tag = `${m.map_id.replace("ark:pkg:", "")} (z${m.min_zoom}–${m.max_zoom})`;
+      ctx.font = '600 10.5px ui-monospace, Consolas, monospace';
+      ctx.fillStyle = pal.ok;
+      ctx.fillText(tag, Math.max(8, x1 + 5), Math.max(26, y1 + 14));
+    }
+
+    // 4. Center search radius ring
     const ringRadiusPx = Math.min(viewW, viewH) * 0.41 * zoom;
     ctx.strokeStyle = pal.accent;
     ctx.globalAlpha = 0.28;
@@ -244,10 +381,10 @@
     ctx.arc(viewW / 2, viewH / 2, 4.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Spatial knowledge pins
+    // 5. Spatial knowledge pins
     for (const hit of nearby) {
-      const px = viewW / 2 + (hit.pin.lon - lon) / dpp;
-      const py = viewH / 2 - (hit.pin.lat - lat) / dpp;
+      const px = lonToX(hit.pin.lon, dpp);
+      const py = latToY(hit.pin.lat, dpp);
       if (px < -40 || px > viewW + 40 || py < -40 || py > viewH + 40) continue;
 
       ctx.beginPath();
@@ -269,7 +406,7 @@
       ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
       const tw = ctx.measureText(label).width;
       ctx.fillStyle = pal.bgCard;
-      ctx.globalAlpha = 0.88;
+      ctx.globalAlpha = 0.9;
       ctx.fillRect(px + 10, py - 10, tw + 8, 18);
       ctx.globalAlpha = 1;
       ctx.fillStyle = pal.ink;
@@ -312,6 +449,7 @@
     zoom;
     radiusKm;
     nearby;
+    mountedMaps;
     themeStore.activePalette;
     drawMapCanvas();
   });
@@ -329,8 +467,8 @@
 
     {#if mountedMaps.length === 0}
       <div class="starter-card">
-        <strong>No map downloaded yet</strong>
-        <p>Download the verified <b>Florence Vector Map (6.3 MB)</b> to test offline maps immediately.</p>
+        <strong>No .pmtiles region mounted yet</strong>
+        <p>Download the verified <b>Florence Vector Map (6.3 MB)</b> or browse any local <code>.pmtiles</code> archive.</p>
 
         {#if dlProgress && downloadingStarter}
           <div class="dl-mini">
@@ -354,13 +492,24 @@
       </div>
     {:else}
       <div class="sec-box">
-        <span class="sec-lbl">Mounted Archives ({mountedMaps.length})</span>
-        {#each mountedMaps as m}
-          <div class="mounted-row">
+        <span class="sec-lbl">Mounted PMTiles ({mountedMaps.length}) — Click to Focus</span>
+        {#each mountedMaps as m (m.map_id)}
+          <button
+            type="button"
+            class="mounted-row"
+            title="Click to center map on this archive's coverage bounds"
+            onclick={() => focusMountedMap(m)}
+          >
             <ArkIcon name="map-layers" size={14} {motionTier} />
-            <strong>{m.map_id}</strong>
-            <span class="ark-mono">z{m.min_zoom}–{m.max_zoom}</span>
-          </div>
+            <div style="flex:1;min-width:0;text-align:left">
+              <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                {m.map_id.replace("ark:pkg:", "")}
+              </strong>
+              <span class="ark-mono" style="font-size:10.5px;opacity:0.8">
+                {fmtBytes(m.archive_bytes)} · {m.addressed_tiles_count.toLocaleString()} tiles · z{m.min_zoom}–{m.max_zoom}
+              </span>
+            </div>
+          </button>
         {/each}
       </div>
     {/if}
@@ -377,7 +526,7 @@
     </div>
 
     <div class="sec-box">
-      <span class="sec-lbl">Coordinates &amp; Radius</span>
+      <span class="sec-lbl">Coordinates &amp; Radius (km)</span>
       <div class="coord-grid">
         <input type="number" step="0.01" bind:value={lat} placeholder="Lat" />
         <input type="number" step="0.01" bind:value={lon} placeholder="Lon" />
@@ -391,23 +540,36 @@
     </div>
 
     <div class="sec-box">
-      <div style="display:flex;justify-content:space-between;align-items:center">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
         <span class="sec-lbl">Nearby Articles ({nearby.length})</span>
-        <button
-          type="button"
-          class="ark-btn"
-          style="padding:2px 7px;font-size:11px"
-          onclick={() => (showPinForm = !showPinForm)}
-        >
-          + Pin Here
-        </button>
+        <div style="display:flex;gap:4px">
+          <button
+            type="button"
+            class={["ark-btn", dropPinMode && "pin-mode-active"]}
+            style="padding:2px 7px;font-size:11px"
+            title="Click anywhere on the map canvas to drop a pin"
+            onclick={() => (dropPinMode = !dropPinMode)}
+          >
+            {dropPinMode ? "Click Map…" : "Pick on Map"}
+          </button>
+          <button
+            type="button"
+            class="ark-btn"
+            style="padding:2px 7px;font-size:11px"
+            onclick={() => (showPinForm = !showPinForm)}
+          >
+            + Pin
+          </button>
+        </div>
       </div>
 
       {#if showPinForm}
         <div class="pin-form">
-          <input bind:value={pinTitle} placeholder="Pin title…" />
+          <input bind:value={pinTitle} placeholder="Pin label / title…" />
           <input bind:value={pinEntry} class="ark-mono" placeholder="notes/..." />
-          <button type="button" class="ark-btn-primary" onclick={savePinHere}>Save Pin</button>
+          <button type="button" class="ark-btn-primary" onclick={savePinHere}>
+            Save Pin ({lat.toFixed(2)}, {lon.toFixed(2)})
+          </button>
         </div>
       {/if}
 
@@ -430,7 +592,7 @@
           </button>
         {:else}
           <small style="color:var(--ark-ink-muted)">
-            No pinned articles in range. Add <code>geo:lat,lon</code> in any note or click <b>+ Pin Here</b>.
+            No pinned articles in range. Click <b>Pick on Map</b> or add <code>geo:lat,lon</code> in any Vault note.
           </small>
         {/each}
       </div>
@@ -439,9 +601,14 @@
     <details class="mount-local">
       <summary>Mount local .pmtiles file…</summary>
       <div style="display:grid;gap:6px;margin-top:7px">
-        <input bind:value={mapId} placeholder="Map ID (e.g. caucasus)" />
-        <input bind:value={mapPath} placeholder="Path to .pmtiles…" />
-        <button type="button" class="ark-btn" onclick={mountLocalPmtiles}>Mount File</button>
+        <div style="display:flex;gap:5px">
+          <input bind:value={mapPath} placeholder="Path to .pmtiles…" style="flex:1;min-width:0" />
+          <button type="button" class="ark-btn" style="padding:4px 8px;font-size:11.5px" onclick={browsePmtilesFile}>
+            Browse…
+          </button>
+        </div>
+        <input bind:value={mapId} placeholder="Map ID (e.g. maps.caucasus)" />
+        <button type="button" class="ark-btn-primary" onclick={mountLocalPmtiles}>Mount File</button>
       </div>
     </details>
 
@@ -454,17 +621,21 @@
     <canvas
       bind:this={canvasEl}
       style="width: 100%; height: {viewH}px;"
-      class={["map-canvas", isPanning && "panning"]}
+      class={["map-canvas", isPanning && "panning", dropPinMode && "crosshair"]}
       onpointerdown={handlePointerDown}
       onwheel={handleWheel}
     ></canvas>
 
     <div class="map-hud ark-mono">
-      {lat.toFixed(4)}, {lon.toFixed(4)} · radius {radiusKm} km · drag to pan · scroll to zoom
+      {#if dropPinMode}
+        Click anywhere on map to place pin · Esc to cancel
+      {:else}
+        {lat.toFixed(4)}, {lon.toFixed(4)} · radius {radiusKm} km · drag to pan · scroll to zoom
+      {/if}
     </div>
 
     <div class="zoom-hud">
-      <button type="button" onclick={() => (zoom = Math.min(12, zoom * 1.25))}>+</button>
+      <button type="button" onclick={() => (zoom = Math.min(16, zoom * 1.25))}>+</button>
       <span class="ark-mono">{zoom.toFixed(1)}×</span>
       <button type="button" onclick={() => (zoom = Math.max(0.25, zoom * 0.8))}>−</button>
       <button type="button" onclick={() => (zoom = 1)}>Reset</button>
@@ -476,7 +647,7 @@
   .maps-layout {
     height: 100%;
     display: grid;
-    grid-template-columns: 290px 1fr;
+    grid-template-columns: 300px 1fr;
     overflow: hidden;
   }
   .maps-sidebar {
@@ -539,19 +710,20 @@
     color: var(--ark-ink-muted);
   }
   .mounted-row {
+    width: 100%;
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 6px 9px;
+    gap: 8px;
+    padding: 7px 9px;
     background: color-mix(in srgb, var(--ark-ok) 12%, var(--ark-bg-card));
     border: 1px solid var(--ark-ok);
     border-radius: var(--ark-radius-sm);
     font-size: 12px;
   }
-  .mounted-row strong {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .pin-mode-active {
+    background: var(--ark-accent) !important;
+    color: var(--ark-accent-fg) !important;
+    border-color: var(--ark-accent) !important;
   }
   .presets {
     display: flex;
@@ -625,6 +797,9 @@
   }
   .map-canvas.panning {
     cursor: grabbing;
+  }
+  .map-canvas.crosshair {
+    cursor: crosshair;
   }
   .map-hud {
     position: absolute;

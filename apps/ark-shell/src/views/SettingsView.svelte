@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { pickDirectory } from "../lib/dialogs";
   import { BUILTIN_THEMES, themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
@@ -89,6 +90,16 @@
         targetFolderInput = storageInfo.current_data_dir;
       }
     } catch {}
+  }
+
+  async function browseWorkspaceFolder() {
+    const picked = await pickDirectory(
+      "Choose Portable ARK Workspace Folder",
+      targetFolderInput || storageInfo?.current_data_dir,
+    );
+    if (picked) {
+      targetFolderInput = picked;
+    }
   }
 
   async function applyNewWorkspaceFolder() {
@@ -201,6 +212,13 @@
               placeholder="e.g. D:\MyARK or E:\Portable\ARK-Data"
               style="flex:1;min-width:240px"
             />
+            <button
+              type="button"
+              class="ark-btn"
+              onclick={browseWorkspaceFolder}
+            >
+              Browse…
+            </button>
             <button
               type="button"
               class="ark-btn-primary"

@@ -194,10 +194,84 @@ export interface AnnotationRecord {
   annotation_id: number;
   package_id: string;
   entry_path: string;
-  kind: "highlight" | "bookmark" | "note";
+  kind: "highlight" | "bookmark" | "margin_note";
   selected_quote: string | null;
   note_body: string | null;
   created_unix: number;
+}
+
+export interface QuizQuestion {
+  prompt: string;
+  options: string[];
+  correct_index: number;
+  explanation: string;
+}
+
+export interface CourseLesson {
+  lesson_id: string;
+  title: string;
+  summary_markdown: string;
+  linked_package_id: string | null;
+  linked_entry_path: string | null;
+  quiz: QuizQuestion[];
+}
+
+export interface OfflineCourseManifest {
+  course_id: string;
+  title: string;
+  category: string;
+  passing_score_pct: number;
+  lessons: CourseLesson[];
+}
+
+export interface CourseProgressSummary {
+  course_id: string;
+  title: string;
+  category: string;
+  completed_lessons: number;
+  total_lessons: number;
+  completion_pct: number;
+}
+
+export interface LessonProgressEntry {
+  lesson_id: string;
+  best_score_pct: number;
+  completed: boolean;
+}
+
+export interface CourseDetailView {
+  manifest: OfflineCourseManifest;
+  lesson_progress: LessonProgressEntry[];
+}
+
+export interface QuizGradeReport {
+  course_id: string;
+  lesson_id: string;
+  correct_count: number;
+  total_questions: number;
+  score_pct: number;
+  passed: boolean;
+  explanations: string[];
+}
+
+export interface MapBounds {
+  min_lon: number;
+  min_lat: number;
+  max_lon: number;
+  max_lat: number;
+  center_lon: number;
+  center_lat: number;
+  center_zoom: number;
+}
+
+export interface PmTilesHeaderInfo {
+  map_id: string;
+  tile_type: "mvt" | "png" | "jpeg" | "webp" | "avif" | "unknown";
+  min_zoom: number;
+  max_zoom: number;
+  addressed_tiles_count: number;
+  archive_bytes: number;
+  bounds: MapBounds;
 }
 
 export interface FlashcardRecord {

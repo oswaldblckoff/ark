@@ -1,8 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import GraphCanvas, { type GraphNode, type GraphSubgraph } from "../GraphCanvas.svelte";
+  import { pickDirectory, pickOpenFile } from "../lib/dialogs";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
+    AnnotationRecord,
     EntrySummary,
     FusedSearchResult,
     InstalledPackageRecord,
@@ -29,7 +31,8 @@
     onRefreshEngine,
   }: Props = $props();
 
-  let subTab = $state<"documents" | "graph">("documents");
+  let subTab = $state<"documents" | "saved" | "graph">("documents");
+  let savedAnnotations = $state<AnnotationRecord[]>([]);
 
   // --- Documents & Full-Text Search State ---
   let query = $state("");
@@ -172,6 +175,58 @@
     if (query.trim()) void runSearch();
   }
 
+  function deriveShortMountId(rawPath: string): string {
+    const base = rawPath
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .pop()
+      ?.replace(/\.(zim|epub|pdf|md)$/i, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, ".")
+      .replace(/^\.+|\.+$/g, "");
+    return base ? `local.${base.slice(0, 28)}` : "local.archive";
+  }
+
+  async function browseLocalArchiveFile() {
+    const picked = await pickOpenFile(
+      "Select Local Offline Book or Wiki (.zim, .epub, .pdf, .md)",
+      "Offline Knowledge Files",
+      ["zim", "epub", "pdf", "md"],
+    );
+    if (picked) {
+      mountPath = picked;
+      mountId = deriveShortMountId(picked);
+    }
+  }
+
+  async function browseLocalMarkdownFolder() {
+    const picked = await pickDirectory("Select Local Markdown Documentation Folder");
+    if (picked) {
+      mountPath = picked;
+      mountId = deriveShortMountId(picked);
+    }
+  }
+
+  async function refreshSavedAnnotations() {
+    try {
+      savedAnnotations = await invoke<AnnotationRecord[]>("list_all_annotations_cmd", {
+        kind: null,
+        limit: 200,
+      });
+    } catch {
+      savedAnnotations = [];
+    }
+  }
+
+  async function deleteSavedAnnotation(annotationId: number) {
+    try {
+      await invoke("delete_document_annotation", { annotationId });
+      await refreshSavedAnnotations();
+    } catch (err) {
+      busyMsg = String(err);
+    }
+  }
+
   async function mountLocalArchive() {
     if (!mountId.trim() || !mountPath.trim()) return;
     busyMsg = "Mounting & indexing archive zero-copy…";
@@ -304,6 +359,8 @@
   $effect(() => {
     if (subTab === "graph") {
       void loadGraph(centerQuery || initialQuery || "");
+    } else if (subTab === "saved") {
+      void refreshSavedAnnotations();
     } else if (!selectedPkgId && packages.length > 0 && !query.trim()) {
       const firstId = packages[0].id;
       selectedPkgId = firstId;
@@ -325,6 +382,17 @@
       </button>
       <button
         type="button"
+        class={["m-tab", subTab === "saved" && "active"]}
+        onclick={() => {
+          subTab = "saved";
+          void refreshSavedAnnotations();
+        }}
+      >
+        <ArkIcon name="act-bookmark" size={14} {motionTier} />
+        Bookmarks &amp; Highlights
+      </button>
+      <button
+        type="button"
         class={["m-tab", subTab === "graph" && "active"]}
         onclick={() => (subTab = "graph")}
       >
@@ -335,7 +403,9 @@
     <span class="mode-hint">
       {subTab === "documents"
         ? "Search titles, headings & full text inside all mounted archives"
-        : "Interactive spring-physics map of connected notes & articles"}
+        : subTab === "saved"
+          ? "Every article bookmark and highlighted passage saved across your libraries"
+          : "Interactive spring-physics map of connected notes & articles"}
     </span>
   </div>
 
@@ -379,8 +449,16 @@
 
         {#if showMountBar}
           <div class="mount-box">
+            <div style="display:flex;gap:5px">
+              <button type="button" class="ark-btn" style="flex:1;justify-content:center;font-size:11.5px" onclick={browseLocalArchiveFile}>
+                File…
+              </button>
+              <button type="button" class="ark-btn" style="flex:1;justify-content:center;font-size:11.5px" onclick={browseLocalMarkdownFolder}>
+                Folder…
+              </button>
+            </div>
             <input bind:value={mountId} placeholder="Short ID (e.g. physics.book)" />
-            <input bind:value={mountPath} placeholder="Full path to .zim / .epub / .pdf / folder" />
+            <input bind:value={mountPath} placeholder="Path to .zim / .epub / .pdf / folder" />
             <button type="button" class="ark-btn-primary" onclick={mountLocalArchive}>
               Mount &amp; Index
             </button>
@@ -579,6 +657,55 @@
           </div>
         {/if}
       </section>
+    </div>
+  {:else if subTab === "saved"}
+    <div style="flex:1;overflow-y:auto;padding:16px 20px;display:grid;gap:10px;align-content:start">
+      <div class="list-head">
+        <span>Saved Bookmarks &amp; Highlights (<b>{savedAnnotations.length}</b>)</span>
+        <small>Click any item to jump straight back to its source article · Shift+Click to split</small>
+      </div>
+      {#each savedAnnotations as ann (ann.annotation_id)}
+        <div class="hit-card">
+          <div class="hit-top">
+            <button
+              type="button"
+              class="hit-title"
+              onclick={(e) =>
+                workspaceStore.openDocument(
+                  ann.package_id,
+                  ann.entry_path,
+                  ann.entry_path.split("/").pop()?.replace(/\.md$/i, ""),
+                  e.shiftKey ? "split" : "current",
+                )}
+            >
+              <ArkIcon
+                name={ann.kind === "bookmark" ? "act-bookmark" : "act-highlight"}
+                size={15}
+                {motionTier}
+              />
+              {ann.entry_path.split("/").pop()?.replace(/\.md$/i, "").replace(/_/g, " ") || ann.entry_path}
+            </button>
+            <div class="hit-actions">
+              <span class="sig-badge ark-mono" style="text-transform:uppercase">{ann.kind}</span>
+              <span class="src-badge ark-mono">{ann.package_id.replace("ark:pkg:", "")}</span>
+              <button
+                type="button"
+                title="Delete saved bookmark/highlight"
+                onclick={() => void deleteSavedAnnotation(ann.annotation_id)}
+              >
+                <ArkIcon name="ui-trash" size={13} motionTier="off" />
+              </button>
+            </div>
+          </div>
+          {#if ann.selected_quote}
+            <p class="snippet">“{ann.selected_quote}”</p>
+          {/if}
+        </div>
+      {:else}
+        <div class="empty-box">
+          No bookmarks or highlights yet. Click the Bookmark icon or select any passage inside the Reader to save it here!
+        </div>
+      {/each}
     </div>
   {:else}
     <div class="graph-tab-body">

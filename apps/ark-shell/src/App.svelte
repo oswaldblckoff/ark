@@ -57,7 +57,7 @@
 
   function handleGlobalShortcuts(e: KeyboardEvent) {
     const key = e.key.toLowerCase();
-    if ((e.ctrlKey || e.metaKey) && key === "k") {
+    if ((e.ctrlKey || e.metaKey) && (key === "k" || key === "p")) {
       e.preventDefault();
       omnibarOpen = !omnibarOpen;
       return;

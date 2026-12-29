@@ -253,15 +253,20 @@
         push("out", res.result_text, performance.now() - t0);
       } else if (cmd === "search" && argStr) {
         const hits = await invoke<FusedSearchResult[]>("search_knowledge", {
-          queryText: argStr,
+          text: argStr,
           mode: "hybrid",
-          limit: 6,
+          limit: 8,
         });
         push(
           "out",
           hits.length
-            ? hits.map((h, i) => `  [${i + 1}] ${h.title}  →  open ${h.package_id} ${h.entry_path}`).join("\n")
-            : "0 matches.",
+            ? hits
+                .map(
+                  (h, i) =>
+                    `  [${i + 1}] ${h.title}  (${h.package_id.replace("ark:pkg:", "")})\n      → open ${h.package_id} ${h.entry_path}`,
+                )
+                .join("\n")
+            : `0 matches for "${argStr}".`,
           performance.now() - t0,
         );
       } else if (cmd === "open" && rest.length >= 2) {
