@@ -56,6 +56,17 @@ export interface WorkspaceStorageInfo {
   free_disk_bytes: number;
 }
 
+export interface DownloadProgressEvent {
+  package_id: string;
+  stage: "downloading" | "verifying" | "activating" | "indexing" | "done" | "cancelled";
+  received_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_bytes_per_sec: number;
+  eta_seconds: number | null;
+  mirror_url: string | null;
+}
+
 export interface HardwareTelemetry {
   total_ram_bytes: number;
   available_ram_bytes: number;
@@ -248,6 +259,7 @@ export interface TileTab {
   entryPath?: string;
   notePath?: string;
   initialQuery?: string;
+  subTab?: "documents" | "graph";
   miniTool?: MiniToolId;
   history: DocHistoryEntry[];
   historyIndex: number;

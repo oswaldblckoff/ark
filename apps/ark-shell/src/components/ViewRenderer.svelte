@@ -11,7 +11,7 @@
   import BridgeView from "../views/BridgeView.svelte";
   import LibraryView from "../views/LibraryView.svelte";
   import ReaderView from "../views/ReaderView.svelte";
-  import AtlasView from "../views/AtlasView.svelte";
+  import MapsView from "../views/MapsView.svelte";
   import VaultView from "../views/VaultView.svelte";
   import LearnView from "../views/LearnView.svelte";
   import ToolboxView from "../views/ToolboxView.svelte";
@@ -50,11 +50,17 @@
 {#if tab.kind === "bridge"}
   <BridgeView {snapshot} {notes} {motionTier} {onOpenOmnibar} />
 {:else if tab.kind === "library"}
-  <LibraryView {packages} {motionTier} {onRefreshEngine} />
+  <LibraryView
+    {packages}
+    initialSubTab={tab.subTab}
+    initialQuery={tab.initialQuery}
+    {motionTier}
+    {onRefreshEngine}
+  />
 {:else if tab.kind === "reader"}
   <ReaderView {tab} {motionTier} {onRefreshEngine} />
 {:else if tab.kind === "atlas"}
-  <AtlasView initialQuery={tab.initialQuery} {motionTier} {onRefreshEngine} />
+  <MapsView {motionTier} {onRefreshEngine} />
 {:else if tab.kind === "vault"}
   <VaultView initialNotePath={tab.notePath} {notes} {motionTier} {onRefreshEngine} />
 {:else if tab.kind === "learn"}

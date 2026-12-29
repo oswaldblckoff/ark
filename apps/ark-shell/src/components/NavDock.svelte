@@ -33,7 +33,7 @@
         {
           kind: "library",
           label: "Library",
-          hint: "Browse & search all notes, books, and wikis",
+          hint: "Search documents, books & living Knowledge Graph",
           icon: "nav-library",
         },
         {
@@ -44,9 +44,9 @@
         },
         {
           kind: "atlas",
-          label: "Atlas & Maps",
-          hint: "Living physics knowledge graph & offline vector maps",
-          icon: "nav-atlas",
+          label: "Offline Maps",
+          hint: "Zero-copy PMTiles vector maps & geo pins",
+          icon: "map-layers",
         },
       ],
     },

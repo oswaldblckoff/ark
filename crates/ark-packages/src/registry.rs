@@ -208,6 +208,31 @@ impl MirrorCatalogStore {
             }
         }
 
+        // Prune zombie packages previously owned by this feed that are no longer listed
+        let incoming_ids: std::collections::HashSet<&str> = feed
+            .packages
+            .iter()
+            .map(|p| p.package_id.as_str())
+            .collect();
+        let existing_pkg_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT package_id FROM catalog_packages WHERE feed_id = ?1")
+                .map_err(|e| ArkError::CatalogFailure(format!("list feed pkgs failed: {e}")))?;
+            let rows = stmt
+                .query_map(params![feed.feed_id], |r| r.get::<_, String>(0))
+                .map_err(|e| ArkError::CatalogFailure(format!("query feed pkgs failed: {e}")))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for old_id in existing_pkg_ids {
+            if !incoming_ids.contains(old_id.as_str()) {
+                tx.execute(
+                    "DELETE FROM catalog_packages WHERE package_id = ?1",
+                    params![old_id],
+                )
+                .map_err(|e| ArkError::CatalogFailure(format!("prune zombie pkg failed: {e}")))?;
+            }
+        }
+
         tx.commit()
             .map_err(|e| ArkError::CatalogFailure(format!("commit feed tx failed: {e}")))?;
         Ok(feed.packages.len())
@@ -451,11 +476,12 @@ mod tests {
             "file:///E:/offline-usb/devdocs_en_rust.zim"
         );
 
-        // Import generation 4 update and verify custom mirror survives feed refresh
-        let gen4 = r#"{
+        // Import generation 5 update and verify custom mirror survives feed refresh
+        // while zombie packages absent from generation 5 are cleanly pruned.
+        let gen5 = r#"{
             "feed_id": "ark.official.seed",
             "feed_name": "ARK Curated Open Knowledge Mirrors",
-            "generation": 4,
+            "generation": 5,
             "updated_at": "2026-12-30T00:00:00Z",
             "packages": [{
                 "schema_version": 1,
@@ -482,19 +508,18 @@ mod tests {
             }]
         }"#;
         store
-            .import_feed_json(gen4, None)
-            .expect("gen 4 feed imports");
+            .import_feed_json(gen5, None)
+            .expect("gen 5 feed imports");
 
-        let after_gen4 = store.list_packages(Some("computing")).expect("list");
-        let updated_rust = after_gen4
-            .iter()
-            .find(|p| p.package_id == devdocs)
-            .expect("rust devdocs");
+        let after_gen5 = store.list_packages(None).expect("list all");
+        assert_eq!(after_gen5.len(), 1, "zombie packages must be pruned");
+        let updated_rust = &after_gen5[0];
+        assert_eq!(updated_rust.package_id, devdocs);
         assert_eq!(updated_rust.version, "2026-11");
         assert_eq!(updated_rust.mirrors.len(), 2);
 
-        // Attempting to replay older generation 3 must fail with rollback protection!
-        let replay_gen3 = default_seed_feed_json();
-        assert!(store.import_feed_json(replay_gen3, None).is_err());
+        // Attempting to replay older generation 4 must fail with rollback protection!
+        let replay_gen4 = default_seed_feed_json();
+        assert!(store.import_feed_json(replay_gen4, None).is_err());
     }
 }

@@ -41,6 +41,125 @@
 
   let articleEl = $state<HTMLElement | null>(null);
 
+  // In-article Ctrl+F word finder state
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let findCount = $state(0);
+  let findIndex = $state(0);
+  let findInputEl = $state<HTMLInputElement | null>(null);
+  let rawHtmlBase = "";
+
+  function clearFindHighlights() {
+    if (!articleEl) return;
+    const htmlHost = articleEl.querySelector(".doc-html");
+    if (htmlHost && rawHtmlBase) {
+      htmlHost.innerHTML = rawHtmlBase;
+    }
+    findCount = 0;
+    findIndex = 0;
+  }
+
+  function applyFindHighlights(queryStr: string, jumpIdx = 0) {
+    if (!articleEl || !doc) return;
+    const htmlHost = articleEl.querySelector(".doc-html");
+    if (!htmlHost) return;
+    if (!rawHtmlBase) rawHtmlBase = doc.safe_html;
+    htmlHost.innerHTML = rawHtmlBase;
+
+    const needle = queryStr.trim();
+    if (!needle) {
+      findCount = 0;
+      findIndex = 0;
+      return;
+    }
+
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, "gi");
+    const walker = document.createTreeWalker(htmlHost, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current: Node | null = walker.nextNode();
+    while (current) {
+      if (current.nodeType === Node.TEXT_NODE && current.nodeValue?.trim()) {
+        textNodes.push(current as Text);
+      }
+      current = walker.nextNode();
+    }
+
+    const marks: HTMLElement[] = [];
+    for (const tn of textNodes) {
+      const txt = tn.nodeValue ?? "";
+      regex.lastIndex = 0;
+      if (!regex.test(txt)) continue;
+      regex.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let lastPos = 0;
+      let match = regex.exec(txt);
+      while (match) {
+        if (match.index > lastPos) {
+          frag.appendChild(document.createTextNode(txt.slice(lastPos, match.index)));
+        }
+        const m = document.createElement("mark");
+        m.className = "ark-find-hit";
+        m.textContent = match[0];
+        frag.appendChild(m);
+        marks.push(m);
+        lastPos = match.index + match[0].length;
+        match = regex.exec(txt);
+      }
+      if (lastPos < txt.length) {
+        frag.appendChild(document.createTextNode(txt.slice(lastPos)));
+      }
+      tn.parentNode?.replaceChild(frag, tn);
+    }
+
+    findCount = marks.length;
+    if (marks.length > 0) {
+      const idx = ((jumpIdx % marks.length) + marks.length) % marks.length;
+      findIndex = idx;
+      marks[idx].classList.add("active");
+      marks[idx].scrollIntoView({ behavior: "smooth", block: "center" });
+    } else {
+      findIndex = 0;
+    }
+  }
+
+  function stepFind(delta: 1 | -1) {
+    if (!articleEl || findCount === 0) return;
+    const marks = Array.from(articleEl.querySelectorAll<HTMLElement>(".doc-html mark.ark-find-hit"));
+    if (marks.length === 0) return;
+    marks[findIndex]?.classList.remove("active");
+    findIndex = (findIndex + delta + marks.length) % marks.length;
+    marks[findIndex].classList.add("active");
+    marks[findIndex].scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function openFindBar() {
+    findOpen = true;
+    setTimeout(() => {
+      findInputEl?.focus();
+      findInputEl?.select();
+    }, 20);
+  }
+
+  function closeFindBar() {
+    findOpen = false;
+    findQuery = "";
+    clearFindHighlights();
+  }
+
+  $effect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        openFindBar();
+      } else if (e.key === "Escape" && findOpen) {
+        closeFindBar();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   function notify(msg: string) {
     toast = msg;
     setTimeout(() => {
@@ -56,6 +175,9 @@
         entryPath,
       });
       doc = loaded;
+      rawHtmlBase = loaded.safe_html;
+      findCount = 0;
+      findIndex = 0;
       workspaceStore.updateTabTitle(tab.id, loaded.title);
 
       annotations = await invoke<AnnotationRecord[]>("list_document_annotations", {
@@ -409,6 +531,10 @@
         </button>
       {/if}
 
+      <button type="button" title="Find in Article (Ctrl+F)" onclick={openFindBar}>
+        <ArkIcon name="act-search" size={15} {motionTier} />
+      </button>
+
       <button type="button" title="Bookmark Article" onclick={() => addHighlight("bookmark")}>
         <ArkIcon name="act-bookmark" size={15} {motionTier} />
       </button>
@@ -416,8 +542,13 @@
       {#if doc}
         <button
           type="button"
-          title="Jump to Knowledge Graph"
-          onclick={() => workspaceStore.openView("atlas", { initialQuery: doc!.title, inSplit: "row" })}
+          title="Jump to Knowledge Graph in Library"
+          onclick={() =>
+            workspaceStore.openView("library", {
+              subTab: "graph",
+              initialQuery: doc!.title,
+              inSplit: "row",
+            })}
         >
           <ArkIcon name="act-graph-jump" size={15} {motionTier} />
         </button>
@@ -483,6 +614,32 @@
       </button>
     </div>
   </div>
+
+  {#if findOpen}
+    <div class="find-bar">
+      <ArkIcon name="act-search" size={14} motionTier="off" />
+      <input
+        bind:this={findInputEl}
+        bind:value={findQuery}
+        oninput={() => applyFindHighlights(findQuery, 0)}
+        onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            stepFind(e.shiftKey ? -1 : 1);
+          } else if (e.key === "Escape") {
+            closeFindBar();
+          }
+        }}
+        placeholder="Find word or phrase in article…"
+      />
+      <span class="find-count ark-mono">
+        {findCount > 0 ? `${findIndex + 1} / ${findCount}` : findQuery ? "0 / 0" : ""}
+      </span>
+      <button type="button" title="Previous match (Shift+Enter)" onclick={() => stepFind(-1)}>↑</button>
+      <button type="button" title="Next match (Enter)" onclick={() => stepFind(1)}>↓</button>
+      <button type="button" title="Close (Esc)" onclick={closeFindBar}>✕</button>
+    </div>
+  {/if}
 
   {#if toast}
     <div class="toast">{toast}</div>
@@ -890,6 +1047,50 @@
   .ann-item p {
     margin: 3px 0 0;
     color: var(--ark-ink-muted);
+  }
+  .find-bar {
+    position: absolute;
+    top: 44px;
+    right: 18px;
+    z-index: 42;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--ark-bg-card);
+    border: 1.5px solid var(--ark-accent);
+    border-radius: var(--ark-radius-sm);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  }
+  .find-bar input {
+    border: none;
+    background: transparent;
+    width: 190px;
+    padding: 2px 4px;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .find-count {
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+    min-width: 44px;
+    text-align: center;
+  }
+  .find-bar button {
+    padding: 2px 6px;
+    font-size: 12px;
+    border-radius: 4px;
+  }
+  .doc-html :global(mark.ark-find-hit) {
+    background: color-mix(in srgb, var(--ark-warn) 42%, transparent);
+    color: inherit;
+    padding: 0 2px;
+    border-radius: 3px;
+  }
+  .doc-html :global(mark.ark-find-hit.active) {
+    background: var(--ark-warn);
+    color: #111;
+    outline: 2px solid var(--ark-accent);
   }
   .toast {
     position: absolute;

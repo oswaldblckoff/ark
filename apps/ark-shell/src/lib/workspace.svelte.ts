@@ -24,7 +24,7 @@ export const VIEW_META: Record<ViewKind, { title: string; icon: string }> = {
   bridge: { title: "ARK Bridge", icon: "nav-library" },
   library: { title: "Library", icon: "nav-library" },
   reader: { title: "Reader", icon: "src-book" },
-  atlas: { title: "Atlas & Maps", icon: "nav-atlas" },
+  atlas: { title: "Offline Maps", icon: "map-layers" },
   vault: { title: "Vault & Clipper", icon: "nav-vault" },
   learn: { title: "ARK Learn", icon: "nav-learn" },
   toolbox: { title: "Toolbox", icon: "nav-toolbox" },
@@ -43,6 +43,7 @@ export function createTab(
     entryPath?: string;
     notePath?: string;
     initialQuery?: string;
+    subTab?: "documents" | "graph";
     miniTool?: MiniToolId;
   } = {},
 ): TileTab {
@@ -60,6 +61,7 @@ export function createTab(
     entryPath: opts.entryPath,
     notePath: opts.notePath,
     initialQuery: opts.initialQuery,
+    subTab: opts.subTab,
     miniTool: opts.miniTool,
     history,
     historyIndex: history.length - 1,
@@ -328,6 +330,7 @@ class WorkspaceController {
       entryPath?: string;
       notePath?: string;
       initialQuery?: string;
+      subTab?: "documents" | "graph";
       miniTool?: MiniToolId;
       inNewTab?: boolean;
       inSplit?: "row" | "col";
@@ -356,6 +359,7 @@ class WorkspaceController {
       if (existing) {
         if (opts.notePath !== undefined) existing.notePath = opts.notePath;
         if (opts.initialQuery !== undefined) existing.initialQuery = opts.initialQuery;
+        if (opts.subTab !== undefined) existing.subTab = opts.subTab;
         if (opts.miniTool !== undefined) existing.miniTool = opts.miniTool;
         leaf.activeTabId = existing.id;
         this.saveSession();

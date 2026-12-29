@@ -1,23 +1,36 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import GraphCanvas, { type GraphNode, type GraphSubgraph } from "../GraphCanvas.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     EntrySummary,
     FusedSearchResult,
     InstalledPackageRecord,
     MotionTier,
+    PathStep,
     SearchMode,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
 
   interface Props {
     packages: InstalledPackageRecord[];
+    initialSubTab?: "documents" | "graph";
+    initialQuery?: string;
     motionTier: MotionTier;
     onRefreshEngine: () => Promise<void>;
   }
 
-  let { packages, motionTier, onRefreshEngine }: Props = $props();
+  let {
+    packages,
+    initialSubTab = "documents",
+    initialQuery = "",
+    motionTier,
+    onRefreshEngine,
+  }: Props = $props();
 
+  let subTab = $state<"documents" | "graph">("documents");
+
+  // --- Documents & Full-Text Search State ---
   let query = $state("");
   let dirFilter = $state("");
   let searchMode = $state<SearchMode>("hybrid");
@@ -33,6 +46,19 @@
   let mountId = $state("local.archive");
   let mountPath = $state("");
   let busyMsg = $state<string | null>(null);
+
+  // --- Living Knowledge Graph State (Integrated Companion Feature of Library) ---
+  let centerQuery = $state("");
+  let includeCandidates = $state(true);
+  let graphScope = $state<"all" | "notes" | "archives">("all");
+  let subgraph = $state<GraphSubgraph | null>(null);
+  let graphSuggestions = $state<GraphNode[]>([]);
+  let showGraphSuggest = $state(false);
+  let activeSuggestIdx = $state(0);
+  let fromConcept = $state("Welcome to ARK Ecosystem");
+  let toConcept = $state("Hybrid Tiling & Knowledge Graph");
+  let pathSteps = $state<PathStep[]>([]);
+  let graphStatus = $state<string | null>(null);
 
   const visiblePackages = $derived(
     packages.filter((p) => {
@@ -51,6 +77,28 @@
         (e.title || "").toLowerCase().includes(needle) ||
         e.entry_path.toLowerCase().includes(needle),
     );
+  });
+
+  const filteredSubgraph = $derived.by<GraphSubgraph | null>(() => {
+    if (!subgraph) return null;
+    if (graphScope === "all") return subgraph;
+    const allowedIds = new Set<string>();
+    for (const n of subgraph.nodes) {
+      if (n.node_id === subgraph.center_id) {
+        allowedIds.add(n.node_id);
+      } else if (graphScope === "notes") {
+        if (n.kind === "personal_note" || n.kind === "concept" || n.package_id === "ark:pkg:user.vault") {
+          allowedIds.add(n.node_id);
+        }
+      } else if (n.kind !== "personal_note" && n.package_id !== "ark:pkg:user.vault") {
+        allowedIds.add(n.node_id);
+      }
+    }
+    return {
+      ...subgraph,
+      nodes: subgraph.nodes.filter((n) => allowedIds.has(n.node_id)),
+      edges: subgraph.edges.filter((e) => allowedIds.has(e.from_id) && allowedIds.has(e.to_id)),
+    };
   });
 
   function iconForFormat(fmt: string): string {
@@ -120,9 +168,7 @@
     } else {
       await loadEntries(selectedPkgId, true);
     }
-    if (query.trim()) {
-      void runSearch();
-    }
+    if (query.trim()) void runSearch();
   }
 
   async function mountLocalArchive() {
@@ -144,8 +190,120 @@
     }
   }
 
+  async function loadGraph(overrideQuery?: string) {
+    const q = (overrideQuery ?? centerQuery).trim();
+    graphStatus = null;
+    showGraphSuggest = false;
+    try {
+      const res = await invoke<GraphSubgraph>("explore_knowledge_graph", {
+        centerQuery: q,
+        maxDepth: 2,
+        maxNodes: 48,
+        includeCandidates,
+      });
+      subgraph = res;
+      const centerNode = res.nodes.find((n) => n.node_id === res.center_id);
+      if (centerNode && !q) centerQuery = centerNode.label;
+      if (res.nodes.length === 0 && q) {
+        graphStatus = `No graph concepts matched "${q}". Try a shorter prefix.`;
+      }
+    } catch (err) {
+      graphStatus = String(err);
+    }
+  }
+
+  async function fetchGraphSuggestions() {
+    try {
+      graphSuggestions = await invoke<GraphNode[]>("suggest_graph_nodes", {
+        query: centerQuery.trim(),
+        limit: 8,
+      });
+      activeSuggestIdx = 0;
+      showGraphSuggest = graphSuggestions.length > 0;
+    } catch {
+      graphSuggestions = [];
+    }
+  }
+
+  function pickSuggestion(node: GraphNode) {
+    centerQuery = node.label;
+    showGraphSuggest = false;
+    void loadGraph(node.label);
+  }
+
+  function handleGraphKeydown(e: KeyboardEvent) {
+    if (showGraphSuggest && graphSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        activeSuggestIdx = (activeSuggestIdx + 1) % graphSuggestions.length;
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        activeSuggestIdx = (activeSuggestIdx - 1 + graphSuggestions.length) % graphSuggestions.length;
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        pickSuggestion(graphSuggestions[activeSuggestIdx]);
+        return;
+      }
+      if (e.key === "Escape") {
+        showGraphSuggest = false;
+        return;
+      }
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void loadGraph();
+    }
+  }
+
+  async function explainConnection() {
+    if (!fromConcept.trim() || !toConcept.trim()) return;
+    graphStatus = null;
+    try {
+      pathSteps = await invoke<PathStep[]>("explain_knowledge_path", {
+        fromQuery: fromConcept.trim(),
+        toQuery: toConcept.trim(),
+        maxHops: 5,
+      });
+      if (pathSteps.length === 0) {
+        graphStatus = "No direct or multi-hop graph path found between those concepts.";
+      }
+    } catch (err) {
+      graphStatus = String(err);
+    }
+  }
+
+  async function reviewEdge(edgeId: number, accept: boolean) {
+    try {
+      await invoke("review_candidate_edge", { edgeId, accept });
+      await loadGraph();
+      await onRefreshEngine();
+    } catch (err) {
+      graphStatus = String(err);
+    }
+  }
+
+  function selectGraphNode(node: GraphNode) {
+    if (node.node_id === subgraph?.center_id && node.package_id && node.entry_path) {
+      workspaceStore.openDocument(node.package_id, node.entry_path, node.label, "split");
+      return;
+    }
+    centerQuery = node.label;
+    void loadGraph(node.label);
+  }
+
   $effect(() => {
-    if (!selectedPkgId && packages.length > 0 && !query.trim()) {
+    if (initialSubTab) subTab = initialSubTab;
+    if (initialQuery) centerQuery = initialQuery;
+  });
+
+  $effect(() => {
+    if (subTab === "graph") {
+      void loadGraph(centerQuery || initialQuery || "");
+    } else if (!selectedPkgId && packages.length > 0 && !query.trim()) {
       const firstId = packages[0].id;
       selectedPkgId = firstId;
       void loadEntries(firstId, true);
@@ -153,255 +311,424 @@
   });
 </script>
 
-<div class="lib-layout">
-  <aside class="pkg-col">
-    <div class="col-head">
-      <div>
-        <strong>Sources ({packages.length})</strong>
-        <div class="col-sub">Notes, books &amp; wikis</div>
-      </div>
+<div class="lib-shell">
+  <div class="lib-modebar">
+    <div class="mode-tabs">
       <button
         type="button"
-        class="ark-btn"
-        style="padding:4px 8px;font-size:11.5px"
-        title="Add a local .zim, .epub, .pdf, or Markdown folder"
-        onclick={() => (showMountBar = !showMountBar)}
+        class={["m-tab", subTab === "documents" && "active"]}
+        onclick={() => (subTab = "documents")}
       >
-        <ArkIcon name="ui-plus" size={13} {motionTier} />
-        Add File
+        <ArkIcon name="nav-library" size={14} {motionTier} />
+        Documents &amp; Search
+      </button>
+      <button
+        type="button"
+        class={["m-tab", subTab === "graph" && "active"]}
+        onclick={() => (subTab = "graph")}
+      >
+        <ArkIcon name="nav-atlas" size={14} {motionTier} />
+        Knowledge Graph
       </button>
     </div>
+    <span class="mode-hint">
+      {subTab === "documents"
+        ? "Search titles, headings & full text inside all mounted archives"
+        : "Interactive spring-physics map of connected notes & articles"}
+    </span>
+  </div>
 
-    <div class="scope-pills">
-      {#each [
-        { id: "all", label: "All" },
-        { id: "notes", label: "Notes" },
-        { id: "archives", label: "Archives" },
-      ] as sc}
-        <button
-          type="button"
-          class={["scope-btn", sourceScope === sc.id && "active"]}
-          onclick={() => {
-            sourceScope = sc.id as typeof sourceScope;
-            if (query.trim()) void runSearch();
-          }}
-        >
-          {sc.label}
-        </button>
-      {/each}
-    </div>
-
-    {#if showMountBar}
-      <div class="mount-box">
-        <input bind:value={mountId} placeholder="Short ID (e.g. physics.book)" />
-        <input bind:value={mountPath} placeholder="Full path to .zim / .epub / .pdf / folder" />
-        <button type="button" class="ark-btn-primary" onclick={mountLocalArchive}>
-          Mount &amp; Index
-        </button>
-      </div>
-    {/if}
-
-    <div class="pkg-list">
-      {#each visiblePackages as pkg}
-        <button
-          type="button"
-          class={["pkg-item", selectedPkgId === pkg.id && "active"]}
-          onclick={() => selectSource(pkg.id)}
-        >
-          <ArkIcon name={iconForFormat(pkg.format)} size={17} {motionTier} />
-          <div class="pkg-meta">
-            <strong>{pkg.display_name}</strong>
-            <span>{pkg.format.toUpperCase()} · {fmtBytes(pkg.archive_bytes)}</span>
+  {#if subTab === "documents"}
+    <div class="lib-layout">
+      <aside class="pkg-col">
+        <div class="col-head">
+          <div>
+            <strong>Sources ({packages.length})</strong>
+            <div class="col-sub">Notes, books &amp; wikis</div>
           </div>
-        </button>
-      {:else}
-        <p class="muted">No sources match this filter.</p>
-      {/each}
-    </div>
-
-    <button
-      type="button"
-      class="catalog-cta"
-      onclick={() => workspaceStore.openView("packages")}
-    >
-      <ArkIcon name="act-download" size={14} {motionTier} />
-      Download More Wikis &amp; Maps →
-    </button>
-  </aside>
-
-  <section class="content-col">
-    <header class="lib-header">
-      <div>
-        <h2>Unified Library</h2>
-        <p>Search across your personal notes and gigabytes of offline books or Wikipedia articles in milliseconds.</p>
-      </div>
-    </header>
-
-    <div class="search-row">
-      <div class="search-box">
-        <ArkIcon name="act-search" size={16} {motionTier} />
-        <input
-          bind:value={query}
-          oninput={runSearch}
-          onkeydown={(e) => e.key === "Enter" && runSearch()}
-          placeholder="Search inside titles & full text of {selectedPkgId ? 'selected source' : 'all sources'}…"
-        />
-        {#if query}
           <button
             type="button"
-            class="clear-x"
-            title="Clear search"
-            onclick={() => {
-              query = "";
-              results = [];
-            }}
+            class="ark-btn"
+            style="padding:4px 8px;font-size:11.5px"
+            onclick={() => (showMountBar = !showMountBar)}
           >
-            ✕
+            <ArkIcon name="ui-plus" size={13} {motionTier} />
+            Add File
           </button>
-        {/if}
-      </div>
-      <select bind:value={searchMode} onchange={runSearch}>
-        <option value="hybrid">Smart Search (Hybrid)</option>
-        <option value="lexical">Exact Words (BM25)</option>
-        <option value="exact">Exact Phrase</option>
-      </select>
-    </div>
-
-    {#if busyMsg}
-      <div class="notice">{busyMsg}</div>
-    {/if}
-
-    {#if query.trim()}
-      <div class="list-head">
-        <span>Found <b>{results.length}</b> matching document(s)</span>
-        <small>Click to read · Shift+Click to open side-by-side</small>
-      </div>
-      <div class="hit-list">
-        {#each results as hit}
-          <div class="hit-card">
-            <div class="hit-top">
-              <button
-                type="button"
-                class="hit-title"
-                onclick={(e) =>
-                  workspaceStore.openDocument(
-                    hit.package_id,
-                    hit.entry_path,
-                    hit.title,
-                    e.shiftKey ? "split" : "current",
-                  )}
-              >
-                <ArkIcon
-                  name={hit.package_id.includes("vault") ? "src-note" : "src-wiki"}
-                  size={15}
-                  {motionTier}
-                />
-                {hit.title}
-              </button>
-              <div class="hit-actions">
-                <span class="src-badge ark-mono">
-                  {hit.package_id === "ark:pkg:user.vault"
-                    ? "My Note"
-                    : hit.package_id.replace("ark:pkg:", "")}
-                </span>
-                <button
-                  type="button"
-                  title="Open side-by-side in split tile"
-                  onclick={() =>
-                    workspaceStore.openDocument(
-                      hit.package_id,
-                      hit.entry_path,
-                      hit.title,
-                      "split",
-                    )}
-                >
-                  <ArkIcon name="ui-sidebar" size={14} {motionTier} />
-                </button>
-              </div>
-            </div>
-            <p class="snippet">{@html hit.snippet}</p>
-          </div>
-        {:else}
-          <div class="empty-box">
-            No matching documents found for “{query}”. Try switching to <b>Smart Search</b> or clearing the source filter.
-          </div>
-        {/each}
-      </div>
-    {:else if selectedPkgId}
-      <div class="dir-bar">
-        <div class="list-head">
-          <span>
-            Browsing <b>{packages.find((p) => p.id === selectedPkgId)?.display_name ?? selectedPkgId}</b>
-            ({filteredEntries.length} shown)
-          </span>
         </div>
-        <input
-          bind:value={dirFilter}
-          placeholder="Filter titles in this list…"
-          style="width:220px;font-size:12px"
-        />
-      </div>
 
-      <div class="entry-grid">
-        {#each filteredEntries as ent}
-          <div class="entry-row-wrap">
+        <div class="scope-pills">
+          {#each [
+            { id: "all", label: "All" },
+            { id: "notes", label: "Notes" },
+            { id: "archives", label: "Archives" },
+          ] as sc}
             <button
               type="button"
-              class="entry-row"
-              onclick={(e) =>
-                workspaceStore.openDocument(
-                  selectedPkgId,
-                  ent.entry_path,
-                  ent.title,
-                  e.shiftKey ? "split" : "current",
-                )}
+              class={["scope-btn", sourceScope === sc.id && "active"]}
+              onclick={() => {
+                sourceScope = sc.id as typeof sourceScope;
+                if (query.trim()) void runSearch();
+              }}
             >
-              <ArkIcon
-                name={selectedPkgId === "ark:pkg:user.vault" ? "src-note" : "src-book"}
-                size={15}
-                {motionTier}
-              />
-              <span class="entry-title">{ent.title || ent.entry_path}</span>
-              <span class="entry-path ark-mono">{ent.entry_path}</span>
+              {sc.label}
             </button>
+          {/each}
+        </div>
+
+        {#if showMountBar}
+          <div class="mount-box">
+            <input bind:value={mountId} placeholder="Short ID (e.g. physics.book)" />
+            <input bind:value={mountPath} placeholder="Full path to .zim / .epub / .pdf / folder" />
+            <button type="button" class="ark-btn-primary" onclick={mountLocalArchive}>
+              Mount &amp; Index
+            </button>
+          </div>
+        {/if}
+
+        <div class="pkg-list">
+          {#each visiblePackages as pkg}
             <button
               type="button"
-              class="split-open-btn"
-              title="Open in side-by-side split pane"
-              onclick={() =>
-                workspaceStore.openDocument(selectedPkgId, ent.entry_path, ent.title, "split")}
+              class={["pkg-item", selectedPkgId === pkg.id && "active"]}
+              onclick={() => selectSource(pkg.id)}
             >
-              <ArkIcon name="ui-sidebar" size={13} {motionTier} />
+              <ArkIcon name={iconForFormat(pkg.format)} size={17} {motionTier} />
+              <div class="pkg-meta">
+                <strong>{pkg.display_name}</strong>
+                <span>{pkg.format.toUpperCase()} · {fmtBytes(pkg.archive_bytes)}</span>
+              </div>
             </button>
-          </div>
-        {:else}
-          <div class="empty-box">
-            No articles found in this source.
-          </div>
-        {/each}
-      </div>
+          {:else}
+            <p class="muted">No sources match this filter.</p>
+          {/each}
+        </div>
 
-      {#if hasMoreEntries}
         <button
           type="button"
-          class="ark-btn"
-          style="justify-content:center"
-          onclick={() => loadEntries(selectedPkgId, false)}
+          class="catalog-cta"
+          onclick={() => workspaceStore.openView("packages")}
         >
-          Load More Entries…
+          <ArkIcon name="act-download" size={14} {motionTier} />
+          Download More Wikis &amp; Maps →
         </button>
-      {/if}
-    {:else}
-      <div class="empty-box">
-        Pick a source on the left to browse its articles, or type above to search everything at once.
+      </aside>
+
+      <section class="content-col">
+        <div class="search-row">
+          <div class="search-box">
+            <ArkIcon name="act-search" size={16} {motionTier} />
+            <input
+              bind:value={query}
+              oninput={runSearch}
+              onkeydown={(e) => e.key === "Enter" && runSearch()}
+              placeholder="Search words inside titles & full article bodies (RU / EN)…"
+            />
+            {#if query}
+              <button
+                type="button"
+                class="clear-x"
+                onclick={() => {
+                  query = "";
+                  results = [];
+                }}
+              >
+                ✕
+              </button>
+            {/if}
+          </div>
+          <select bind:value={searchMode} onchange={runSearch}>
+            <option value="hybrid">Smart Search (Hybrid)</option>
+            <option value="lexical">Exact Words (BM25)</option>
+            <option value="exact">Exact Phrase</option>
+          </select>
+        </div>
+
+        {#if busyMsg}
+          <div class="notice">{busyMsg}</div>
+        {/if}
+
+        {#if query.trim()}
+          <div class="list-head">
+            <span>Found <b>{results.length}</b> matching document(s)</span>
+            <small>Click to read · Shift+Click to split side-by-side · Ctrl+F inside article</small>
+          </div>
+          <div class="hit-list">
+            {#each results as hit}
+              <div class="hit-card">
+                <div class="hit-top">
+                  <button
+                    type="button"
+                    class="hit-title"
+                    onclick={(e) =>
+                      workspaceStore.openDocument(
+                        hit.package_id,
+                        hit.entry_path,
+                        hit.title,
+                        e.shiftKey ? "split" : "current",
+                      )}
+                  >
+                    <ArkIcon
+                      name={hit.package_id.includes("vault") ? "src-note" : "src-wiki"}
+                      size={15}
+                      {motionTier}
+                    />
+                    {hit.title}
+                  </button>
+                  <div class="hit-actions">
+                    {#each hit.match_signals.slice(0, 2) as sig}
+                      <span class="sig-badge ark-mono">{sig}</span>
+                    {/each}
+                    <span class="src-badge ark-mono">
+                      {hit.package_id === "ark:pkg:user.vault"
+                        ? "My Note"
+                        : hit.package_id.replace("ark:pkg:", "")}
+                    </span>
+                    <button
+                      type="button"
+                      title="Open side-by-side in split tile"
+                      onclick={() =>
+                        workspaceStore.openDocument(
+                          hit.package_id,
+                          hit.entry_path,
+                          hit.title,
+                          "split",
+                        )}
+                    >
+                      <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+                    </button>
+                  </div>
+                </div>
+                <p class="snippet">{@html hit.snippet}</p>
+              </div>
+            {:else}
+              <div class="empty-box">
+                No matching documents found for “{query}”. Try switching to <b>Smart Search</b> or clearing the source filter.
+              </div>
+            {/each}
+          </div>
+        {:else if selectedPkgId}
+          <div class="dir-bar">
+            <div class="list-head">
+              <span>
+                Browsing <b>{packages.find((p) => p.id === selectedPkgId)?.display_name ?? selectedPkgId}</b>
+                ({filteredEntries.length} shown)
+              </span>
+            </div>
+            <input
+              bind:value={dirFilter}
+              placeholder="Filter titles in this list…"
+              style="width:220px;font-size:12px"
+            />
+          </div>
+
+          <div class="entry-grid">
+            {#each filteredEntries as ent}
+              <div class="entry-row-wrap">
+                <button
+                  type="button"
+                  class="entry-row"
+                  onclick={(e) =>
+                    workspaceStore.openDocument(
+                      selectedPkgId,
+                      ent.entry_path,
+                      ent.title,
+                      e.shiftKey ? "split" : "current",
+                    )}
+                >
+                  <ArkIcon
+                    name={selectedPkgId === "ark:pkg:user.vault" ? "src-note" : "src-book"}
+                    size={15}
+                    {motionTier}
+                  />
+                  <span class="entry-title">{ent.title || ent.entry_path}</span>
+                  <span class="entry-path ark-mono">{ent.entry_path}</span>
+                </button>
+                <button
+                  type="button"
+                  class="split-open-btn"
+                  title="Open in side-by-side split pane"
+                  onclick={() =>
+                    workspaceStore.openDocument(selectedPkgId, ent.entry_path, ent.title, "split")}
+                >
+                  <ArkIcon name="ui-sidebar" size={13} {motionTier} />
+                </button>
+              </div>
+            {:else}
+              <div class="empty-box">No articles found in this source.</div>
+            {/each}
+          </div>
+
+          {#if hasMoreEntries}
+            <button
+              type="button"
+              class="ark-btn"
+              style="justify-content:center"
+              onclick={() => loadEntries(selectedPkgId, false)}
+            >
+              Load More Entries…
+            </button>
+          {/if}
+        {:else}
+          <div class="empty-box">
+            Pick a source on the left to browse its articles, or type above to search everything at once.
+          </div>
+        {/if}
+      </section>
+    </div>
+  {:else}
+    <div class="graph-tab-body">
+      <div class="graph-toolbar">
+        <div class="autocomplete-host">
+          <input
+            bind:value={centerQuery}
+            onfocus={fetchGraphSuggestions}
+            oninput={fetchGraphSuggestions}
+            onblur={() => setTimeout(() => (showGraphSuggest = false), 160)}
+            onkeydown={handleGraphKeydown}
+            placeholder="Search any concept or note (e.g. MA → MAİN)…"
+            style="width:100%"
+          />
+          {#if showGraphSuggest && graphSuggestions.length > 0}
+            <div class="suggest-dropdown">
+              {#each graphSuggestions as item, idx}
+                <button
+                  type="button"
+                  class={["suggest-row", idx === activeSuggestIdx && "active"]}
+                  onmousedown={(e) => {
+                    e.preventDefault();
+                    pickSuggestion(item);
+                  }}
+                >
+                  <ArkIcon
+                    name={item.kind === "personal_note"
+                      ? "src-note"
+                      : item.kind === "document"
+                        ? "src-book"
+                        : "node-concept"}
+                    size={13}
+                    {motionTier}
+                  />
+                  <span class="s-label">{item.label}</span>
+                  <span class="s-kind ark-mono">{item.kind.replace("_", " ")}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <button type="button" class="ark-btn-primary" onclick={() => loadGraph()}>
+          Explore
+        </button>
+
+        <div class="scope-pills inline">
+          {#each [
+            { id: "all", label: "All" },
+            { id: "notes", label: "My Notes" },
+            { id: "archives", label: "Archives" },
+          ] as sc}
+            <button
+              type="button"
+              class={["scope-btn", graphScope === sc.id && "active"]}
+              onclick={() => (graphScope = sc.id as typeof graphScope)}
+            >
+              {sc.label}
+            </button>
+          {/each}
+        </div>
+
+        <label class="cand-toggle">
+          <input type="checkbox" bind:checked={includeCandidates} onchange={() => loadGraph()} />
+          Auto links
+        </label>
       </div>
-    {/if}
-  </section>
+
+      {#if filteredSubgraph}
+        <GraphCanvas
+          subgraph={filteredSubgraph}
+          {motionTier}
+          onSelectNode={selectGraphNode}
+          onReviewEdge={reviewEdge}
+        />
+      {/if}
+
+      <div class="why-box">
+        <div class="graph-toolbar">
+          <ArkIcon name="act-explain-path" size={16} {motionTier} />
+          <input bind:value={fromConcept} placeholder="From concept…" style="flex:1" />
+          <span>→</span>
+          <input bind:value={toConcept} placeholder="To concept…" style="flex:1" />
+          <button type="button" class="ark-btn" onclick={explainConnection}>
+            Why Connected?
+          </button>
+        </div>
+
+        {#if pathSteps.length > 0}
+          <div class="path-steps">
+            {#each pathSteps as step}
+              <div class="step-chip">
+                <b>{step.from_label}</b> → <b>{step.to_label}</b>
+                <span class="ark-mono" style="font-size:11px;color:var(--ark-ink-muted)">
+                  ({step.edge.relation} · {step.edge.origin})
+                </span>
+                <div style="font-size:11.5px;color:var(--ark-ink-muted)">{step.edge.explanation}</div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if graphStatus}
+          <small style="color:var(--ark-ink-muted)">{graphStatus}</small>
+        {/if}
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
-  .lib-layout {
+  .lib-shell {
     height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .lib-modebar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 14px;
+    background: var(--ark-bg-elev);
+    border-bottom: 1px solid var(--ark-line);
+    flex-shrink: 0;
+  }
+  .mode-tabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 2px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+  }
+  .m-tab {
+    padding: 5px 11px;
+    font-size: 12.2px;
+    border-radius: 5px;
+    color: var(--ark-ink-muted);
+  }
+  .m-tab.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    font-weight: 600;
+  }
+  .mode-hint {
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+  }
+  .lib-layout {
+    flex: 1;
+    min-height: 0;
     display: grid;
     grid-template-columns: 268px 1fr;
     overflow: hidden;
@@ -434,9 +761,12 @@
     border: 1px solid var(--ark-line);
     border-radius: var(--ark-radius-sm);
   }
+  .scope-pills.inline {
+    display: inline-flex;
+  }
   .scope-btn {
     justify-content: center;
-    padding: 4px;
+    padding: 4px 8px;
     font-size: 11.5px;
     border-radius: 5px;
     color: var(--ark-ink-muted);
@@ -498,21 +828,11 @@
     margin-top: auto;
   }
   .content-col {
-    padding: 16px 20px;
+    padding: 14px 18px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-  }
-  .lib-header h2 {
-    margin: 0;
-    font-size: 18px;
-    letter-spacing: -0.01em;
-  }
-  .lib-header p {
-    margin: 3px 0 0;
-    font-size: 12.5px;
-    color: var(--ark-ink-muted);
+    gap: 11px;
   }
   .search-row {
     display: flex;
@@ -591,9 +911,18 @@
   .hit-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-size: 11px;
     color: var(--ark-ink-muted);
+    flex-wrap: wrap;
+  }
+  .sig-badge {
+    font-size: 9.8px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--ark-ok) 14%, var(--ark-bg-card));
+    color: var(--ark-ok);
+    border: 1px solid color-mix(in srgb, var(--ark-ok) 40%, transparent);
   }
   .src-badge {
     font-size: 10.5px;
@@ -627,9 +956,6 @@
     border: 1px solid var(--ark-line);
     text-align: left;
   }
-  .entry-row:hover {
-    border-color: var(--ark-line-strong);
-  }
   .entry-title {
     flex: 1;
     font-weight: 550;
@@ -660,6 +986,90 @@
     color: var(--ark-ink-muted);
     font-size: 12.5px;
   }
+  .graph-tab-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 18px;
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+  .graph-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .autocomplete-host {
+    position: relative;
+    flex: 1;
+    min-width: 220px;
+  }
+  .suggest-dropdown {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 4px);
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line-strong);
+    border-radius: var(--ark-radius-sm);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.25);
+    z-index: 30;
+    padding: 4px;
+    display: grid;
+    gap: 2px;
+  }
+  .suggest-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 5px;
+    text-align: left;
+    font-size: 12.5px;
+  }
+  .suggest-row.active,
+  .suggest-row:hover {
+    background: color-mix(in srgb, var(--ark-accent) 13%, var(--ark-bg-elev));
+  }
+  .s-label {
+    flex: 1;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .s-kind {
+    font-size: 10.5px;
+    color: var(--ark-ink-muted);
+  }
+  .cand-toggle {
+    font-size: 12px;
+    color: var(--ark-ink-muted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .why-box {
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius);
+    padding: 12px 14px;
+    display: grid;
+    gap: 8px;
+  }
+  .path-steps {
+    display: grid;
+    gap: 5px;
+  }
+  .step-chip {
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    padding: 7px 10px;
+    font-size: 12px;
+  }
   .muted {
     color: var(--ark-ink-muted);
     font-size: 12.5px;
@@ -669,7 +1079,7 @@
       grid-template-columns: 1fr;
     }
     .pkg-col {
-      max-height: 210px;
+      max-height: 190px;
       border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }

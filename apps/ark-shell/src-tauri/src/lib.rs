@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ark_core::{
     AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
@@ -13,7 +15,8 @@ use ark_learn::{
 };
 use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
-    ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
+    ActivatedPackage, DownloadProgressEvent, InstallationPlan, MirrorEndpoint, OptionalModuleId,
+    OverlayPackageManifest,
 };
 use ark_porter::{
     BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, MicroCompileConfig,
@@ -33,13 +36,14 @@ use ark_vault::{
 };
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct AppState {
     engine: Mutex<ArkEngine>,
+    active_downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
 }
@@ -130,6 +134,7 @@ impl Default for AppState {
         let fallback_dir = std::env::temp_dir().join("ark-default");
         Self {
             engine: Mutex::new(ArkEngine::new(budget)),
+            active_downloads: Mutex::new(HashMap::new()),
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
         }
@@ -226,6 +231,19 @@ fn set_custom_budget_limits(
 }
 
 #[tauri::command]
+fn cancel_overlay_download(package_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    let map = state
+        .active_downloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(flag) = map.get(&package_id) {
+        flag.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 async fn install_overlay_package(
     package_id: Option<String>,
     manifest: Option<OverlayPackageManifest>,
@@ -255,14 +273,82 @@ async fn install_overlay_package(
             (resolved, inst)
         };
 
+        let pkg_key = resolved_manifest.package_id.to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = state
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            active.insert(pkg_key.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let app_for_cb = app.clone();
+        let progress_cb = move |evt: DownloadProgressEvent| {
+            let _ = app_for_cb.emit("ark://download-progress", &evt);
+        };
+
         // Phase 2: Stream HTTPS download & verify SHA-256 WITHOUT holding the engine mutex!
-        let activated = installer
-            .install_from_mirrors(&resolved_manifest)
-            .map_err(|e| e.to_string())?;
+        let result = installer.install_from_mirrors_with_progress(
+            &resolved_manifest,
+            Some(&cancel_flag),
+            Some(&progress_cb),
+        );
+
+        let activated = match result {
+            Ok(act) => act,
+            Err(err) => {
+                let mut active = state
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                active.remove(&pkg_key);
+                return Err(err.to_string());
+            }
+        };
+
+        let _ = app.emit(
+            "ark://download-progress",
+            &DownloadProgressEvent {
+                package_id: pkg_key.clone(),
+                stage: "indexing".to_owned(),
+                received_bytes: resolved_manifest.download_bytes,
+                total_bytes: resolved_manifest.download_bytes,
+                percent: 100.0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: Some(0),
+                mirror_url: Some(activated.used_mirror_url.clone()),
+            },
+        );
 
         // Phase 3: Re-lock briefly to mount reader & index initial batch
-        let mut guard = state.lock_engine();
-        guard.finalize_overlay_install(&resolved_manifest, &activated);
+        {
+            let mut guard = state.lock_engine();
+            guard.finalize_overlay_install(&resolved_manifest, &activated);
+        }
+
+        {
+            let mut active = state
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            active.remove(&pkg_key);
+        }
+
+        let _ = app.emit(
+            "ark://download-progress",
+            &DownloadProgressEvent {
+                package_id: pkg_key,
+                stage: "done".to_owned(),
+                received_bytes: resolved_manifest.download_bytes,
+                total_bytes: resolved_manifest.download_bytes,
+                percent: 100.0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: Some(0),
+                mirror_url: Some(activated.used_mirror_url.clone()),
+            },
+        );
+
         Ok(activated)
     })
     .await
@@ -1284,6 +1370,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(AppState {
             engine: Mutex::new(engine),
+            active_downloads: Mutex::new(HashMap::new()),
             default_data_dir,
             pointer_file_path,
         })
@@ -1300,6 +1387,7 @@ pub fn run() {
             preview_resource_plan,
             set_custom_budget_limits,
             install_overlay_package,
+            cancel_overlay_download,
             mount_pmtiles_map,
             list_mounted_maps,
             explore_knowledge_graph,
