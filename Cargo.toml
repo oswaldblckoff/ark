@@ -13,6 +13,7 @@ members = [
     "crates/ark-vault",
     "crates/ark-learn",
     "crates/ark-toolbox",
+    "crates/ark-porter",
     "crates/ark-core",
 ]
 
@@ -35,6 +36,7 @@ ark-maps = { path = "crates/ark-maps" }
 ark-vault = { path = "crates/ark-vault" }
 ark-learn = { path = "crates/ark-learn" }
 ark-toolbox = { path = "crates/ark-toolbox" }
+ark-porter = { path = "crates/ark-porter" }
 ark-core = { path = "crates/ark-core" }
 
 base64 = "0.23"

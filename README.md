@@ -26,7 +26,7 @@ ark/
 ├── catalogs/               # External JSON mirror feeds imported into SQLite
 ├── crates/
 │   ├── ark-types/          # Stable ark: identifiers, resource models, and errors
-│   ├── ark-micro/          # #![no_std] binary specification for .arkmicro targets
+│   ├── ark-micro/          # #![no_std] .arkmicro LZSS runtime, Wi-Fi portal, and e-ink paginator
 │   ├── ark-vfs/            # Zero-copy virtual filesystem and offset readers
 │   ├── ark-formats/        # Zero-copy ZIM, EPUB, PDF, Markdown, and HTML sanitizer adapters
 │   ├── ark-packages/       # JSON+SQLite mirror registry, resumable downloader, and budget planner
@@ -36,7 +36,8 @@ ark/
 │   ├── ark-vault/          # Personal Markdown vault, backlinks, annotations, and Web Clipper
 │   ├── ark-learn/          # FSRS spaced-repetition flashcards and offline courses/quizzes
 │   ├── ark-toolbox/        # Offline scientific calculator, unit converter, and CyberChef tools
-│   └── ark-core/           # Engine lifecycle, package registry, and resource governor
+│   ├── ark-porter/         # Reproducible USB & LAN Wi-Fi transfer ("App + Modules + Data")
+│   └── ark-core/           # Engine lifecycle, package registry, and mobile resource governor
 ├── CONTRIBUTING.md
 ├── CODE_OF_CONDUCT.md
 ├── SECURITY.md
@@ -69,6 +70,14 @@ npm run tauri dev
 
 ---
 
+## Disclaimer & Third-Party Content
+
+- **Independent Software & Trademarks:** ARK is an independent open-format reader and knowledge management engine. It does not bundle third-party encyclopaedias or map databases inside its source repository or application binary, and it is not affiliated with or endorsed by the Wikimedia Foundation, OpenZIM, Kiwix, OpenStreetMap, Protomaps, iFixit, or DevDocs. All referenced knowledge packages remain the property of their respective authors and communities under their published licenses (such as `CC-BY-SA-4.0`, `ODbL-1.0`, `MPL-2.0`, etc.).
+- **User-Managed Sources:** Mirror catalog entries are provided strictly as convenience pointers to publicly licensed open-knowledge archives. Users are solely responsible for verifying licensing compliance in their jurisdiction (including non-commercial restrictions such as `CC-BY-NC-SA` where applicable) and for any local archives, custom mirror feeds, or web pages imported via ARK's readers or Web Clipper.
+- **Informational & Medical Notice:** All software, built-in engineering/field reference tables, and third-party medical, survival, or technical datasets accessed through ARK are provided strictly **"AS IS"** for general informational and educational purposes only. Nothing displayed by ARK constitutes professional medical, clinical, legal, engineering, or emergency-response advice, nor is it a substitute for qualified healthcare professionals or certified emergency systems.
+
+---
+
 ## License
 
-Licensed under the [MIT License](./LICENSE). Imported knowledge packages retain their respective publisher licenses and attribution metadata.
+Licensed under the [MIT License](./LICENSE). Imported knowledge packages and adapted UI icon glyphs retain their respective licenses and attribution notices (see [assets/RULES.md](./assets/RULES.md)).

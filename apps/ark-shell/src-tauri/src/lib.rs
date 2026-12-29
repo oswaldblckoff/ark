@@ -1,17 +1,27 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ark_core::{
-    ArkEngine, EngineSnapshot, HardwareTelemetry, InstalledPackageRecord, WorkspaceMode,
+    AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
+    InstalledPackageRecord, StorageRootProbe, ThermalState, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
-use ark_graph::{GraphSubgraph, PathStep};
+use ark_graph::{GraphNode, GraphSubgraph, PathStep};
 use ark_learn::{
     CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest, QuizGradeReport,
     ReviewRating,
 };
 use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
-    ActivatedPackage, InstallationPlan, MirrorEndpoint, OptionalModuleId, OverlayPackageManifest,
+    ActivatedPackage, DownloadProgressEvent, InstallationPlan, MirrorEndpoint, OptionalModuleId,
+    OverlayPackageManifest,
+};
+use ark_porter::{
+    BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, MicroCompileConfig,
+    MicroCompileReport, MicroScreenPreview, PortableBundleManifest, PorterBudgetPreview,
+    PorterSelection,
 };
 use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchMode, SearchQuery,
@@ -19,19 +29,97 @@ use ark_search::{
 use ark_toolbox::{
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
 };
-use ark_types::{PackageId, ResourceBudget, ResourceMode};
+use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
+    TrashedNoteSummary,
 };
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct AppState {
     engine: Mutex<ArkEngine>,
+    active_downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    default_data_dir: PathBuf,
+    pointer_file_path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspacePointer {
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceStorageInfo {
+    pub current_data_dir: String,
+    pub default_data_dir: String,
+    pub is_custom: bool,
+    pub pointer_file_path: String,
+    pub free_disk_bytes: u64,
+}
+
+fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
+    if let Ok(app_data) = std::env::var("APPDATA")
+        && !app_data.trim().is_empty()
+    {
+        return PathBuf::from(app_data)
+            .join("ARK")
+            .join("workspace-pointer.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("ark")
+            .join("workspace-pointer.json");
+    }
+    base_dir.join("ark-workspace-pointer.json")
+}
+
+fn copy_dir_recursive_skip_existing(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        // Skip volatile SQLite shm/wal lock files once checkpointed
+        if name_str.ends_with("-shm") || name_str.ends_with(".tmp") {
+            continue;
+        }
+        let dst_path = dst.join(&file_name);
+        if src_path.is_dir() {
+            copied += copy_dir_recursive_skip_existing(&src_path, &dst_path)?;
+        } else {
+            let need_copy = match (std::fs::metadata(&src_path), std::fs::metadata(&dst_path)) {
+                (Ok(sm), Ok(dm)) => sm.len() != dm.len(),
+                (Ok(_), Err(_)) => true,
+                _ => false,
+            };
+            if need_copy {
+                std::fs::copy(&src_path, &dst_path)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+impl AppState {
+    fn lock_engine(&self) -> std::sync::MutexGuard<'_, ArkEngine> {
+        self.engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl Default for AppState {
@@ -43,27 +131,25 @@ impl Default for AppState {
             FALLBACK_STORAGE_BUDGET_BYTES
         };
         let budget = ResourceBudget::preset(ResourceMode::Balanced, initial_storage);
+        let fallback_dir = std::env::temp_dir().join("ark-default");
         Self {
             engine: Mutex::new(ArkEngine::new(budget)),
+            active_downloads: Mutex::new(HashMap::new()),
+            pointer_file_path: fallback_dir.join("workspace-pointer.json"),
+            default_data_dir: fallback_dir,
         }
     }
 }
 
 #[tauri::command]
 fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     Ok(guard.snapshot())
 }
 
 #[tauri::command]
 fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTelemetry, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     Ok(guard.detect_hardware())
 }
 
@@ -72,10 +158,7 @@ fn get_seed_catalog(
     category: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<OverlayPackageManifest>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .catalog_packages(category.as_deref())
         .map_err(|e| e.to_string())
@@ -83,10 +166,7 @@ fn get_seed_catalog(
 
 #[tauri::command]
 fn import_catalog_feed_json(raw_json: String, state: State<'_, AppState>) -> Result<usize, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .import_catalog_feed_json(&raw_json)
         .map_err(|e| e.to_string())
@@ -106,10 +186,7 @@ fn add_custom_package_mirror(
         priority: priority.unwrap_or(0),
         region,
     };
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .add_custom_mirror(&id, &endpoint)
         .map_err(|e| e.to_string())
@@ -122,10 +199,7 @@ fn preview_resource_plan(
     build_indexes: bool,
     state: State<'_, AppState>,
 ) -> Result<InstallationPlan, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     let catalog = guard.catalog_packages(None).map_err(|e| e.to_string())?;
 
     let mut chosen = Vec::new();
@@ -146,10 +220,7 @@ fn set_custom_budget_limits(
     ram_ceiling_bytes: u64,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     let mut next = guard.resource_budget().clone();
     next.mode = ResourceMode::Custom;
     next.storage_limit_bytes = storage_limit_bytes.max(16 * 1024 * 1024);
@@ -160,17 +231,128 @@ fn set_custom_budget_limits(
 }
 
 #[tauri::command]
-fn install_overlay_package(
-    manifest: OverlayPackageManifest,
-    state: State<'_, AppState>,
-) -> Result<ActivatedPackage, String> {
-    let mut guard = state
-        .engine
+fn cancel_overlay_download(package_id: String, state: State<'_, AppState>) -> Result<bool, String> {
+    let map = state
+        .active_downloads
         .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
-    guard
-        .install_overlay_manifest(&manifest)
-        .map_err(|e| e.to_string())
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(flag) = map.get(&package_id) {
+        flag.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn install_overlay_package(
+    package_id: Option<String>,
+    manifest: Option<OverlayPackageManifest>,
+    app: tauri::AppHandle,
+) -> Result<ActivatedPackage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+
+        // Phase 1: Lock briefly (<0.1ms) to resolve manifest & validate storage/staging budget
+        let (resolved_manifest, installer) = {
+            let guard = state.lock_engine();
+            let resolved = if let Some(m) = manifest {
+                m
+            } else if let Some(raw_id) = package_id {
+                let parsed_id = PackageId::parse(raw_id).map_err(|e| e.to_string())?;
+                let catalog = guard.catalog_packages(None).map_err(|e| e.to_string())?;
+                catalog
+                    .into_iter()
+                    .find(|item| item.package_id == parsed_id)
+                    .ok_or_else(|| format!("package '{}' not found in mirror catalog", parsed_id))?
+            } else {
+                return Err("either packageId or manifest must be provided".to_owned());
+            };
+            let inst = guard
+                .prepare_overlay_install(&resolved)
+                .map_err(|e| e.to_string())?;
+            (resolved, inst)
+        };
+
+        let pkg_key = resolved_manifest.package_id.to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = state
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            active.insert(pkg_key.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let app_for_cb = app.clone();
+        let progress_cb = move |evt: DownloadProgressEvent| {
+            let _ = app_for_cb.emit("ark://download-progress", &evt);
+        };
+
+        // Phase 2: Stream HTTPS download & verify SHA-256 WITHOUT holding the engine mutex!
+        let result = installer.install_from_mirrors_with_progress(
+            &resolved_manifest,
+            Some(&cancel_flag),
+            Some(&progress_cb),
+        );
+
+        let activated = match result {
+            Ok(act) => act,
+            Err(err) => {
+                let mut active = state
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                active.remove(&pkg_key);
+                return Err(err.to_string());
+            }
+        };
+
+        let _ = app.emit(
+            "ark://download-progress",
+            &DownloadProgressEvent {
+                package_id: pkg_key.clone(),
+                stage: "indexing".to_owned(),
+                received_bytes: resolved_manifest.download_bytes,
+                total_bytes: resolved_manifest.download_bytes,
+                percent: 100.0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: Some(0),
+                mirror_url: Some(activated.used_mirror_url.clone()),
+            },
+        );
+
+        // Phase 3: Re-lock briefly to mount reader & index initial batch
+        {
+            let mut guard = state.lock_engine();
+            guard.finalize_overlay_install(&resolved_manifest, &activated);
+        }
+
+        {
+            let mut active = state
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            active.remove(&pkg_key);
+        }
+
+        let _ = app.emit(
+            "ark://download-progress",
+            &DownloadProgressEvent {
+                package_id: pkg_key,
+                stage: "done".to_owned(),
+                received_bytes: resolved_manifest.download_bytes,
+                total_bytes: resolved_manifest.download_bytes,
+                percent: 100.0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: Some(0),
+                mirror_url: Some(activated.used_mirror_url.clone()),
+            },
+        );
+
+        Ok(activated)
+    })
+    .await
+    .map_err(|e| format!("installer worker failed: {e}"))?
 }
 
 // --- Atlas Mode: Knowledge Graph & Offline PMTiles Maps Commands ---
@@ -182,19 +364,13 @@ fn mount_pmtiles_map(
     state: State<'_, AppState>,
 ) -> Result<PmTilesHeaderInfo, String> {
     let id = PackageId::parse(map_id).map_err(|e| e.to_string())?;
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard.mount_pmtiles_map(id, path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_mounted_maps(state: State<'_, AppState>) -> Result<Vec<PmTilesHeaderInfo>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     Ok(guard.list_mounted_maps())
 }
 
@@ -206,10 +382,7 @@ fn explore_knowledge_graph(
     include_candidates: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<GraphSubgraph, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .explore_graph(
             &center_query,
@@ -221,16 +394,25 @@ fn explore_knowledge_graph(
 }
 
 #[tauri::command]
+fn suggest_graph_nodes(
+    query: String,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<GraphNode>, String> {
+    let guard = state.lock_engine();
+    guard
+        .suggest_graph_nodes(&query, limit.unwrap_or(10))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn explain_knowledge_path(
     from_query: String,
     to_query: String,
     max_hops: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PathStep>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .explain_graph_connection(&from_query, &to_query, max_hops.unwrap_or(4))
         .map_err(|e| e.to_string())
@@ -242,10 +424,7 @@ fn review_candidate_edge(
     accept: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .review_graph_edge(edge_id, accept)
         .map_err(|e| e.to_string())
@@ -262,10 +441,7 @@ fn pin_document_coordinates(
     state: State<'_, AppState>,
 ) -> Result<GeoPin, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .pin_document_location(&id, &entry_path, &title, lat, lon, label.as_deref())
         .map_err(|e| e.to_string())
@@ -279,10 +455,7 @@ fn query_map_nearby(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<NearbyGeoHit>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .query_map_near(lat, lon, radius_km.unwrap_or(50.0), limit.unwrap_or(25))
         .map_err(|e| e.to_string())
@@ -306,10 +479,7 @@ fn create_flashcard(
         }
         _ => None,
     };
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .create_flashcard(
             &deck_name,
@@ -328,10 +498,7 @@ fn get_due_flashcards(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FlashcardRecord>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .due_flashcards(deck_filter.as_deref(), limit.unwrap_or(20))
         .map_err(|e| e.to_string())
@@ -343,10 +510,7 @@ fn review_flashcard(
     rating: ReviewRating,
     state: State<'_, AppState>,
 ) -> Result<FlashcardRecord, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .review_flashcard(card_id, rating)
         .map_err(|e| e.to_string())
@@ -354,10 +518,7 @@ fn review_flashcard(
 
 #[tauri::command]
 fn get_learn_stats(state: State<'_, AppState>) -> Result<DeckStats, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard.learn_stats().map_err(|e| e.to_string())
 }
 
@@ -366,10 +527,7 @@ fn import_offline_course(
     raw_json: String,
     state: State<'_, AppState>,
 ) -> Result<OfflineCourseManifest, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .import_course_json(&raw_json)
         .map_err(|e| e.to_string())
@@ -382,10 +540,7 @@ fn submit_course_quiz(
     selected_indices: Vec<usize>,
     state: State<'_, AppState>,
 ) -> Result<QuizGradeReport, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .submit_lesson_quiz(&course_id, &lesson_id, &selected_indices)
         .map_err(|e| e.to_string())
@@ -393,10 +548,7 @@ fn submit_course_quiz(
 
 #[tauri::command]
 fn list_course_progress(state: State<'_, AppState>) -> Result<Vec<CourseProgressSummary>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard.list_course_progress().map_err(|e| e.to_string())
 }
 
@@ -405,10 +557,7 @@ fn eval_scientific_calc(
     expression: String,
     state: State<'_, AppState>,
 ) -> Result<CalcEvaluation, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .eval_calculator(&expression)
         .map_err(|e| e.to_string())
@@ -421,10 +570,7 @@ fn convert_units_tool(
     to_unit: String,
     state: State<'_, AppState>,
 ) -> Result<UnitConversionResult, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .convert_units(value, &from_unit, &to_unit)
         .map_err(|e| e.to_string())
@@ -436,10 +582,7 @@ fn execute_cyber_tool(
     input: String,
     state: State<'_, AppState>,
 ) -> Result<CyberOutput, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .run_cyber_tool(&operation, &input)
         .map_err(|e| e.to_string())
@@ -450,11 +593,165 @@ fn lookup_quick_reference(
     query: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ReferenceEntry>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     Ok(guard.lookup_quick_reference(&query))
+}
+
+// --- ARK Porter & Mobile Runtime Commands ---
+
+#[tauri::command]
+fn preview_porter_budget(
+    selection: PorterSelection,
+    state: State<'_, AppState>,
+) -> Result<PorterBudgetPreview, String> {
+    let guard = state.lock_engine();
+    Ok(guard.preview_porter_budget(&selection))
+}
+
+#[tauri::command]
+fn export_porter_bundle(
+    selection: PorterSelection,
+    dest_dir: String,
+    enforce_budget: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<PortableBundleManifest, String> {
+    let guard = state.lock_engine();
+    guard
+        .export_porter_bundle(&selection, dest_dir, enforce_budget.unwrap_or(true))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_porter_bundle(
+    bundle_dir: String,
+    state: State<'_, AppState>,
+) -> Result<BundleImportReport, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .import_porter_bundle(bundle_dir)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_porter_lan_server(
+    bundle_dir: String,
+    bind_addr: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<LocalTransferSessionInfo, String> {
+    let mut guard = state.lock_engine();
+    let addr = bind_addr.unwrap_or_else(|| "0.0.0.0:0".to_owned());
+    guard
+        .start_porter_lan_server(bundle_dir, &addr)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_porter_lan_stats(state: State<'_, AppState>) -> Result<Option<LocalTransferStats>, String> {
+    let guard = state.lock_engine();
+    Ok(guard.porter_lan_server_stats())
+}
+
+#[tauri::command]
+fn stop_porter_lan_server(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.lock_engine();
+    guard.stop_porter_lan_server();
+    Ok(())
+}
+
+#[tauri::command]
+fn pull_porter_lan_bundle(
+    pairing_url: String,
+    state: State<'_, AppState>,
+) -> Result<BundleImportReport, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .pull_porter_lan_bundle(&pairing_url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_mobile_runtime_state(
+    form_factor: Option<FormFactor>,
+    lifecycle: AppLifecycleState,
+    thermal: ThermalState,
+    prefers_reduced_motion: bool,
+    power: Option<DevicePowerState>,
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, String> {
+    let mut guard = state.lock_engine();
+    guard.update_mobile_runtime(form_factor, lifecycle, thermal, prefers_reduced_motion);
+    if let Some(power_state) = power {
+        guard.set_power_state(power_state);
+    }
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn probe_storage_directory_cmd(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<StorageRootProbe, String> {
+    let guard = state.lock_engine();
+    Ok(guard.probe_storage_root(path))
+}
+
+#[tauri::command]
+fn compile_esp32_arkmicro(
+    package_ids: Vec<String>,
+    include_vault: bool,
+    sd_budget_bytes: u64,
+    max_entry_bytes: Option<usize>,
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<MicroCompileReport, String> {
+    let mut parsed_ids = Vec::with_capacity(package_ids.len());
+    for raw in package_ids {
+        parsed_ids.push(PackageId::parse(raw).map_err(|e| e.to_string())?);
+    }
+    let cfg = MicroCompileConfig {
+        sd_budget_bytes,
+        max_entry_uncompressed_bytes: max_entry_bytes.unwrap_or(16 * 1024),
+        max_entries: 25_000,
+    };
+    let guard = state.lock_engine();
+    guard
+        .compile_arkmicro_package(&parsed_ids, include_vault, &cfg, output_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn preview_esp32_portal_html(
+    arkmicro_path: String,
+    request_uri: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let guard = state.lock_engine();
+    let uri = request_uri.unwrap_or_else(|| "/".to_owned());
+    let (_, html) = guard
+        .preview_arkmicro_wifi_portal(arkmicro_path, &uri)
+        .map_err(|e| e.to_string())?;
+    Ok(html)
+}
+
+#[tauri::command]
+fn preview_esp32_eink_page(
+    arkmicro_path: String,
+    key: String,
+    cols: Option<usize>,
+    rows: Option<usize>,
+    page_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<MicroScreenPreview, String> {
+    let guard = state.lock_engine();
+    guard
+        .preview_arkmicro_eink_page(
+            arkmicro_path,
+            &key,
+            cols.unwrap_or(36),
+            rows.unwrap_or(10),
+            page_index.unwrap_or(0),
+        )
+        .map_err(|e| e.to_string())
 }
 
 // --- Vault & Document Commands ---
@@ -466,10 +763,7 @@ fn save_vault_note(
     markdown_body: String,
     state: State<'_, AppState>,
 ) -> Result<SavedNoteSummary, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard
         .save_vault_note(&note_rel_path, &title, &markdown_body)
         .map_err(|e| e.to_string())
@@ -477,20 +771,223 @@ fn save_vault_note(
 
 #[tauri::command]
 fn clip_web_url(url: String, state: State<'_, AppState>) -> Result<ClippedArticle, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard.clip_web_url(&url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_vault_notes(state: State<'_, AppState>) -> Result<Vec<SavedNoteSummary>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard.list_vault_notes().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_vault_note_raw(entry_path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state.lock_engine();
+    guard
+        .read_vault_note_markdown(&entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_vault_note(
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<TrashedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .trash_vault_note(&entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_vault_trash(state: State<'_, AppState>) -> Result<Vec<TrashedNoteSummary>, String> {
+    let guard = state.lock_engine();
+    guard.list_trashed_vault_notes().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_vault_trash_item(
+    trash_id: String,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .restore_trashed_vault_note(&trash_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn purge_vault_trash_item(trash_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard
+        .purge_trashed_vault_note(&trash_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn empty_vault_trash_cmd(state: State<'_, AppState>) -> Result<usize, String> {
+    let guard = state.lock_engine();
+    guard.empty_vault_trash().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_vault_folder_cmd(
+    folder_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let guard = state.lock_engine();
+    guard
+        .create_vault_folder(&folder_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_vault_folders_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let guard = state.lock_engine();
+    guard.list_vault_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn move_vault_note_cmd(
+    from_entry_path: String,
+    to_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .move_vault_note(&from_entry_path, &to_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_vault_folder_cmd(
+    folder_rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .delete_vault_folder(&folder_rel_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceStorageInfo, String> {
+    let guard = state.lock_engine();
+    let current = guard
+        .data_root()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.default_data_dir.clone());
+    let hw = HardwareTelemetry::detect(Some(&current));
+    Ok(WorkspaceStorageInfo {
+        current_data_dir: current.to_string_lossy().into_owned(),
+        default_data_dir: state.default_data_dir.to_string_lossy().into_owned(),
+        is_custom: current != state.default_data_dir,
+        pointer_file_path: state.pointer_file_path.to_string_lossy().into_owned(),
+        free_disk_bytes: hw.free_disk_bytes,
+    })
+}
+
+#[tauri::command]
+fn switch_workspace_data_dir(
+    new_dir: String,
+    migrate_existing: bool,
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, String> {
+    let trimmed = new_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Target workspace folder path cannot be empty.".to_owned());
+    }
+    let dst_dir = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|e| format!("Cannot create target folder '{}': {e}", dst_dir.display()))?;
+
+    let mut guard = state.lock_engine();
+    guard.flush_all_databases();
+    let old_dir = guard.data_root().map(Path::to_path_buf);
+
+    if migrate_existing
+        && let Some(src_root) = old_dir.as_ref()
+        && src_root != &dst_dir
+    {
+        for sub in ["vault", "packages", "indexes", "catalogs", "config"] {
+            let _ = copy_dir_recursive_skip_existing(&src_root.join(sub), &dst_dir.join(sub));
+        }
+    }
+
+    let hw = HardwareTelemetry::detect(Some(&dst_dir));
+    let storage_limit = if hw.free_disk_bytes > 0 {
+        hw.free_disk_bytes
+    } else {
+        FALLBACK_STORAGE_BUDGET_BYTES
+    };
+    let next_budget = ResourceBudget::preset(guard.resource_budget().mode, storage_limit);
+    let next_engine = ArkEngine::open_with_data_dir(next_budget, &dst_dir).map_err(|e| {
+        format!(
+            "Failed to initialize workspace in '{}': {e}",
+            dst_dir.display()
+        )
+    })?;
+
+    if let Some(parent) = state.pointer_file_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pointer = WorkspacePointer {
+        data_dir: dst_dir.to_string_lossy().into_owned(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&pointer) {
+        let _ = std::fs::write(&state.pointer_file_path, json);
+    }
+
+    *guard = next_engine;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn read_portable_config(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let guard = state.lock_engine();
+    guard
+        .read_portable_config_json(&key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_portable_config(
+    key: String,
+    json_value: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard
+        .write_portable_config_json(&key, &json_value)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_all_flashcards_cmd(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<FlashcardRecord>, String> {
+    let guard = state.lock_engine();
+    guard
+        .list_all_flashcards(limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_flashcard_cmd(card_id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard.delete_flashcard(card_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_installed_package(
+    package_id: String,
+    state: State<'_, AppState>,
+) -> Result<InstalledPackageRecord, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let mut guard = state.lock_engine();
+    guard.remove_package(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -498,10 +995,7 @@ fn get_vault_backlinks(
     target_ref: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<BacklinkRecord>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .vault_backlinks(&target_ref)
         .map_err(|e| e.to_string())
@@ -517,10 +1011,7 @@ fn add_document_annotation(
     state: State<'_, AppState>,
 ) -> Result<AnnotationRecord, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .add_annotation(
             &id,
@@ -539,10 +1030,7 @@ fn list_document_annotations(
     state: State<'_, AppState>,
 ) -> Result<Vec<AnnotationRecord>, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .list_annotations(&id, &entry_path)
         .map_err(|e| e.to_string())
@@ -553,10 +1041,7 @@ fn set_workspace_mode(
     mode: WorkspaceMode,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard.set_active_mode(mode);
     Ok(guard.snapshot())
 }
@@ -566,10 +1051,7 @@ fn set_resource_mode(
     mode: ResourceMode,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     let current_storage = guard.resource_budget().storage_limit_bytes;
     let budget = ResourceBudget::preset(mode, current_storage);
     guard.set_resource_budget(budget);
@@ -583,10 +1065,7 @@ fn mount_local_package(
     state: State<'_, AppState>,
 ) -> Result<PackageMetadata, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard.mount_local_path(id, path).map_err(|e| e.to_string())
 }
 
@@ -597,10 +1076,7 @@ fn index_mounted_package(
     state: State<'_, AppState>,
 ) -> Result<IndexProgress, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let mut guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let mut guard = state.lock_engine();
     guard
         .index_package(&id, batch_size.unwrap_or(100), false)
         .map_err(|e| e.to_string())
@@ -610,20 +1086,26 @@ fn index_mounted_package(
 fn search_knowledge(
     text: String,
     mode: Option<SearchMode>,
+    package_filter: Option<Vec<String>>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FusedSearchResult>, String> {
+    let mut parsed_filter = Vec::new();
+    if let Some(list) = package_filter {
+        for raw in list {
+            if let Ok(id) = PackageId::parse(raw) {
+                parsed_filter.push(id);
+            }
+        }
+    }
     let query = SearchQuery {
         text,
         mode: mode.unwrap_or(SearchMode::Hybrid),
-        package_filter: Vec::new(),
+        package_filter: parsed_filter,
         languages: Vec::new(),
         limit: limit.unwrap_or(25).min(100),
     };
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard.search(&query).map_err(|e| e.to_string())
 }
 
@@ -633,10 +1115,7 @@ fn suggest_document_titles(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<CatalogDocumentRecord>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .suggest_titles(&prefix, limit.unwrap_or(10).min(50))
         .map_err(|e| e.to_string())
@@ -646,10 +1125,7 @@ fn suggest_document_titles(
 fn list_installed_packages(
     state: State<'_, AppState>,
 ) -> Result<Vec<InstalledPackageRecord>, String> {
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     Ok(guard.list_packages())
 }
 
@@ -662,10 +1138,7 @@ fn list_package_entries(
 ) -> Result<Vec<EntrySummary>, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
     let reader = {
-        let guard = state
-            .engine
-            .lock()
-            .map_err(|_| "engine state mutex poisoned".to_owned())?;
+        let guard = state.lock_engine();
         guard.reader_handle(&id).map_err(|e| e.to_string())?
     };
     reader
@@ -680,10 +1153,7 @@ fn open_package_document(
     state: State<'_, AppState>,
 ) -> Result<NormalizedDocument, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state
-        .engine
-        .lock()
-        .map_err(|_| "engine state mutex poisoned".to_owned())?;
+    let guard = state.lock_engine();
     guard
         .open_document(&id, &entry_path)
         .map_err(|e| e.to_string())
@@ -744,13 +1214,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
             }
         };
         let map_reader = {
-            let Ok(guard) = state.engine.lock() else {
-                return plain_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "text/plain; charset=utf-8",
-                    b"engine state mutex poisoned".to_vec(),
-                );
-            };
+            let guard = state.lock_engine();
             match guard.map_handle(&map_id) {
                 Ok(m) => m,
                 Err(err) => {
@@ -819,13 +1283,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
         };
 
         let reader = {
-            let Ok(guard) = state.engine.lock() else {
-                return plain_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "text/plain; charset=utf-8",
-                    b"engine state mutex poisoned".to_vec(),
-                );
-            };
+            let guard = state.lock_engine();
             match guard.reader_handle(&pkg_id) {
                 Ok(r) => r,
                 Err(err) => {
@@ -857,22 +1315,64 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let data_dir = std::env::current_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("ark-data");
-    let hw = HardwareTelemetry::detect(None);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let base_dir = if cwd.ends_with("apps/ark-shell/src-tauri")
+        || cwd.ends_with("apps\\ark-shell\\src-tauri")
+    {
+        cwd.parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .unwrap_or(&cwd)
+            .to_path_buf()
+    } else if cwd.ends_with("src-tauri") {
+        cwd.parent().unwrap_or(&cwd).to_path_buf()
+    } else {
+        cwd
+    };
+    let default_data_dir = base_dir.join("ark-data");
+    let pointer_file_path = resolve_pointer_file_path(&base_dir);
+    let data_dir = std::fs::read_to_string(&pointer_file_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<WorkspacePointer>(&raw).ok())
+        .map(|p| PathBuf::from(p.data_dir))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| default_data_dir.clone());
+    let first_boot = !data_dir.join("vault").join("vault.sqlite").exists();
+
+    let hw = HardwareTelemetry::detect(Some(&data_dir));
     let storage_limit = if hw.free_disk_bytes > 0 {
         hw.free_disk_bytes
     } else {
         FALLBACK_STORAGE_BUDGET_BYTES
     };
     let initial_budget = ResourceBudget::preset(ResourceMode::Balanced, storage_limit);
-    let engine = ArkEngine::open_with_data_dir(initial_budget.clone(), &data_dir)
+    let mut engine = ArkEngine::open_with_data_dir(initial_budget.clone(), &data_dir)
         .unwrap_or_else(|_| ArkEngine::new(initial_budget));
+
+    if first_boot
+        && engine
+            .list_vault_notes()
+            .map(|n| n.is_empty())
+            .unwrap_or(false)
+    {
+        let _ = engine.save_vault_note(
+            "welcome/ark-handbook",
+            "Welcome to ARK Ecosystem",
+            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:40.4093,49.8671` (Caspian Observatory).",
+        );
+        let _ = engine.save_vault_note(
+            "welcome/tiling-and-graph",
+            "Hybrid Tiling & Knowledge Graph",
+            "# Tiling Workspace & Atlas\n\nSplit any pane horizontally or vertically using header buttons, tab drag-to-edge snapping, or Linux tiling hotkeys (`Alt+\\`, `Alt+-`, `Alt+Arrows`, `Alt+F`).\n\nSwitch between **Everyday** and **Linux / Operator** profiles in Settings, or customize corner radius, tile gaps, and JSON color themes.\n\nBack-reference: [[Welcome to ARK Ecosystem]].",
+        );
+    }
 
     let builder = tauri::Builder::default()
         .manage(AppState {
             engine: Mutex::new(engine),
+            active_downloads: Mutex::new(HashMap::new()),
+            default_data_dir,
+            pointer_file_path,
         })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -887,9 +1387,11 @@ pub fn run() {
             preview_resource_plan,
             set_custom_budget_limits,
             install_overlay_package,
+            cancel_overlay_download,
             mount_pmtiles_map,
             list_mounted_maps,
             explore_knowledge_graph,
+            suggest_graph_nodes,
             explain_knowledge_path,
             review_candidate_edge,
             pin_document_coordinates,
@@ -905,9 +1407,38 @@ pub fn run() {
             convert_units_tool,
             execute_cyber_tool,
             lookup_quick_reference,
+            preview_porter_budget,
+            export_porter_bundle,
+            import_porter_bundle,
+            start_porter_lan_server,
+            get_porter_lan_stats,
+            stop_porter_lan_server,
+            pull_porter_lan_bundle,
+            update_mobile_runtime_state,
+            probe_storage_directory_cmd,
+            compile_esp32_arkmicro,
+            preview_esp32_portal_html,
+            preview_esp32_eink_page,
             save_vault_note,
             clip_web_url,
             list_vault_notes,
+            read_vault_note_raw,
+            delete_vault_note,
+            list_vault_trash,
+            restore_vault_trash_item,
+            purge_vault_trash_item,
+            empty_vault_trash_cmd,
+            create_vault_folder_cmd,
+            list_vault_folders_cmd,
+            move_vault_note_cmd,
+            delete_vault_folder_cmd,
+            get_workspace_storage_info,
+            switch_workspace_data_dir,
+            read_portable_config,
+            write_portable_config,
+            list_all_flashcards_cmd,
+            delete_flashcard_cmd,
+            remove_installed_package,
             get_vault_backlinks,
             add_document_annotation,
             list_document_annotations,

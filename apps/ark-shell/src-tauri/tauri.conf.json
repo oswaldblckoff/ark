@@ -14,10 +14,12 @@
       {
         "label": "main",
         "title": "ARK",
-        "width": 1200,
-        "height": 800,
-        "minWidth": 480,
-        "minHeight": 360
+        "width": 1320,
+        "height": 840,
+        "minWidth": 640,
+        "minHeight": 460,
+        "decorations": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {

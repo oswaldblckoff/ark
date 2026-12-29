@@ -1,34 +1,179 @@
 {
   "feed_id": "ark.official.seed",
   "feed_name": "ARK Curated Open Knowledge Mirrors",
-  "generation": 1,
-  "updated_at": "2026-12-25T00:00:00Z",
+  "generation": 4,
+  "updated_at": "2026-12-29T12:00:00Z",
   "packages": [
     {
       "schema_version": 1,
-      "package_id": "ark:pkg:kiwix.wikipedia.en.mini",
-      "name": "Wikipedia (English — Lead Summaries)",
-      "version": "2026-04",
-      "description": "Compact offline encyclopaedia covering every topic with concise intros and infoboxes.",
-      "category": "encyclopedia",
+      "package_id": "ark:pkg:kiwix.alpinelinux.en",
+      "name": "Alpine Linux Official Wiki (Compact Fast Starter)",
+      "version": "2026-10",
+      "description": "Lightweight Linux administration, musl, OpenRC, networking, and security handbook — ideal 3 MB offline starter pack.",
+      "category": "computing",
       "languages": ["en"],
       "format": "zim",
-      "file_name": "wikipedia_en_all_mini.zim",
-      "publisher": "OpenZIM / Kiwix Mirror Network",
-      "license_spdx": "CC-BY-SA-4.0",
-      "download_bytes": 1450000000,
-      "installed_bytes": 1450000000,
-      "estimated_index_bytes": 180000000,
+      "file_name": "alpinelinux_en_all_maxi_2026-10.zim",
+      "publisher": "OpenZIM / Alpine Linux Project",
+      "license_spdx": "CC-BY-NC-SA-3.0",
+      "download_bytes": 3208151,
+      "installed_bytes": 3208151,
+      "estimated_index_bytes": 1800000,
       "estimated_ram_bytes": 12582912,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256_hex": "730ffb68af1b6a87636297f875c79446a820ab181180fed842a38c63bc68fff5",
       "mirrors": [
         {
-          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini.zim",
+          "url": "https://download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim",
           "priority": 1,
           "region": "global"
         },
         {
-          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini.zim",
+          "url": "https://mirror.download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:maps.protomaps.firenze",
+      "name": "Protomaps OpenStreetMap — Florence Vector Map (Starter)",
+      "version": "2026-12",
+      "description": "Compact 6.3 MB offline OpenStreetMap vector tile archive (.pmtiles v3) to test zero-copy offline maps immediately.",
+      "category": "maps",
+      "languages": ["en", "it"],
+      "format": "pmtiles",
+      "file_name": "protomaps_firenze.pmtiles",
+      "publisher": "Protomaps / OpenStreetMap Contributors",
+      "license_spdx": "ODbL-1.0",
+      "download_bytes": 6601156,
+      "installed_bytes": 6601156,
+      "estimated_index_bytes": 0,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "7190f3d807a62f4f012b574007c96b809f6842f45a6b0c508639331fc68fd30a",
+      "mirrors": [
+        {
+          "url": "https://protomaps.github.io/PMTiles/protomaps(vector)ODbL_firenze.pmtiles",
+          "priority": 1,
+          "region": "global"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.rust",
+      "name": "Rust Language & Standard Library Reference (DevDocs)",
+      "version": "2026-10",
+      "description": "Complete offline Rust language book, Cargo guide, and stdlib API documentation.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_rust_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / Rust Project",
+      "license_spdx": "MIT",
+      "download_bytes": 6229825,
+      "installed_bytes": 6229825,
+      "estimated_index_bytes": 4200000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "90350f0cf55b26190b7fdc3b52f06fb263d835d4458f7c870be15a0a6a856023",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
+          "priority": 1,
+          "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.archlinux.en",
+      "name": "Arch Linux Wiki (Complete System & Tiling Manual)",
+      "version": "2026-10",
+      "description": "Comprehensive Linux kernel, Wayland, Hyprland, systemd, filesystem, and troubleshooting encyclopaedia.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "archlinux_en_all_maxi_2026-10.zim",
+      "publisher": "OpenZIM / ArchWiki Contributors",
+      "license_spdx": "GFDL-1.3-or-later",
+      "download_bytes": 38311014,
+      "installed_bytes": 38311014,
+      "estimated_index_bytes": 18000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "e0cabb299ce29d7a60e0a65cab4d3e14d8e60b5995daeb60b2932bbac04e505b",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
+          "priority": 1,
+          "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.ifixit.en",
+      "name": "iFixit Hardware & Electronics Repair Guides",
+      "version": "2026-12",
+      "description": "Step-by-step illustrated repair and teardown manuals for electronics, tools, and vehicles.",
+      "category": "engineering",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "ifixit_en_all_2026-12.zim",
+      "publisher": "OpenZIM / iFixit",
+      "license_spdx": "CC-BY-NC-SA-3.0",
+      "download_bytes": 4261438116,
+      "installed_bytes": 4261438116,
+      "estimated_index_bytes": 160000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "42a7940cd71c44468055fd7d40837d45e51f2762a4e7da33a28f7ee3e2e6e003",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
+          "priority": 1,
+          "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
+          "priority": 2,
+          "region": "eu"
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikipedia.en.mini",
+      "name": "Wikipedia (English — Lead Summaries & Infoboxes)",
+      "version": "2026-09",
+      "description": "Offline English Wikipedia covering every article with lead summaries and infoboxes.",
+      "category": "encyclopedia",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "wikipedia_en_all_mini_2026-09.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 14386799064,
+      "installed_bytes": 14386799064,
+      "estimated_index_bytes": 750000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "350d8956ee3d7abe2839c464c3a983f93d6934a16c7f04b10715b49439dfd349",
+      "mirrors": [
+        {
+          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
+          "priority": 1,
+          "region": "global"
+        },
+        {
+          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
           "priority": 2,
           "region": "eu"
         }
@@ -38,124 +183,29 @@
       "schema_version": 1,
       "package_id": "ark:pkg:kiwix.wikipedia.ru.nopic",
       "name": "Wikipedia (Русский — Полный текст без фото)",
-      "version": "2026-04",
-      "description": "Full Russian Wikipedia articles and formulas optimized for constrained storage.",
+      "version": "2026-10",
+      "description": "Full Russian Wikipedia articles and formulas optimized for offline storage.",
       "category": "encyclopedia",
       "languages": ["ru"],
       "format": "zim",
-      "file_name": "wikipedia_ru_all_nopic.zim",
-      "publisher": "OpenZIM / Kiwix Mirror Network",
+      "file_name": "wikipedia_ru_all_nopic_2026-10.zim",
+      "publisher": "OpenZIM / Wikimedia",
       "license_spdx": "CC-BY-SA-4.0",
-      "download_bytes": 9800000000,
-      "installed_bytes": 9800000000,
-      "estimated_index_bytes": 850000000,
-      "estimated_ram_bytes": 12582912,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "download_bytes": 18431043573,
+      "installed_bytes": 18431043573,
+      "estimated_index_bytes": 920000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "be67a1b14cde2ceb74cd173606da367e238b7b5812e2a2e87de124899e912c7d",
       "mirrors": [
         {
-          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic.zim",
+          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
           "priority": 1,
           "region": "global"
-        }
-      ]
-    },
-    {
-      "schema_version": 1,
-      "package_id": "ark:pkg:kiwix.ifixit.en",
-      "name": "iFixit Hardware & Electronics Repair Guides",
-      "version": "2026-03",
-      "description": "Step-by-step illustrated repair and teardown manuals for devices, tools, and vehicles.",
-      "category": "engineering",
-      "languages": ["en"],
-      "format": "zim",
-      "file_name": "ifixit_en_all.zim",
-      "publisher": "OpenZIM / iFixit",
-      "license_spdx": "CC-BY-NC-SA-3.0",
-      "download_bytes": 3200000000,
-      "installed_bytes": 3200000000,
-      "estimated_index_bytes": 140000000,
-      "estimated_ram_bytes": 12582912,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mirrors": [
+        },
         {
-          "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all.zim",
-          "priority": 1,
-          "region": "global"
-        }
-      ]
-    },
-    {
-      "schema_version": 1,
-      "package_id": "ark:pkg:kiwix.mdwiki.en",
-      "name": "WikiProject Medicine Reference",
-      "version": "2026-03",
-      "description": "Offline clinical, anatomical, pharmacological, and emergency first-aid reference.",
-      "category": "medicine",
-      "languages": ["en"],
-      "format": "zim",
-      "file_name": "mdwiki_en_all.zim",
-      "publisher": "OpenZIM / WikiProject Medicine",
-      "license_spdx": "CC-BY-SA-4.0",
-      "download_bytes": 1950000000,
-      "installed_bytes": 1950000000,
-      "estimated_index_bytes": 120000000,
-      "estimated_ram_bytes": 12582912,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/other/mdwiki_en_all.zim",
-          "priority": 1,
-          "region": "global"
-        }
-      ]
-    },
-    {
-      "schema_version": 1,
-      "package_id": "ark:pkg:kiwix.devdocs.all",
-      "name": "DevDocs Programming & Systems Reference",
-      "version": "2026-04",
-      "description": "Offline API manuals for Rust, C, Python, Linux, Posix, SQLite, Web, and Electronics.",
-      "category": "computing",
-      "languages": ["en"],
-      "format": "zim",
-      "file_name": "devdocs_en_all.zim",
-      "publisher": "OpenZIM / DevDocs",
-      "license_spdx": "MPL-2.0",
-      "download_bytes": 720000000,
-      "installed_bytes": 720000000,
-      "estimated_index_bytes": 95000000,
-      "estimated_ram_bytes": 12582912,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_all.zim",
-          "priority": 1,
-          "region": "global"
-        }
-      ]
-    },
-    {
-      "schema_version": 1,
-      "package_id": "ark:pkg:maps.osm.caucasus",
-      "name": "OpenStreetMap Vector Basemap (Caucasus & Caspian Region)",
-      "version": "2026-04",
-      "description": "Street, topographic, and settlement vector tiles in single-file Protomaps PMTiles v3 format.",
-      "category": "maps",
-      "languages": ["en", "ru", "az"],
-      "format": "pmtiles",
-      "file_name": "caucasus_osm.pmtiles",
-      "publisher": "OpenStreetMap / Protomaps",
-      "license_spdx": "ODbL-1.0",
-      "download_bytes": 480000000,
-      "installed_bytes": 480000000,
-      "estimated_index_bytes": 4000000,
-      "estimated_ram_bytes": 33554432,
-      "sha256_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-      "mirrors": [
-        {
-          "url": "https://build.protomaps.com/caucasus_osm.pmtiles",
-          "priority": 1,
-          "region": "global"
+          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
+          "priority": 2,
+          "region": "eu"
         }
       ]
     }

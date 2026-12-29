@@ -72,6 +72,17 @@ impl LearnStore {
         Ok(store)
     }
 
+    /// Flushes any pending SQLite WAL frames into the main `.sqlite` file for safe live export.
+    pub fn flush_wal(&self) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        guard
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| ArkError::CatalogFailure(format!("learn wal checkpoint failed: {e}")))
+    }
+
     fn init_schema(&self) -> Result<(), ArkError> {
         let guard = self
             .conn
@@ -234,6 +245,43 @@ impl LearnStore {
                 .collect()
         };
         Ok(rows)
+    }
+
+    pub fn list_all_flashcards(&self, limit: usize) -> Result<Vec<FlashcardRecord>, ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT card_id, deck_name, front_prompt, back_answer, source_package_id,
+                        source_entry_path, source_quote, stability_days, difficulty, reps, lapses,
+                        last_review_unix, due_unix
+                 FROM flashcards
+                 ORDER BY due_unix ASC, card_id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("list cards prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![limit as i64], Self::map_card_row)
+            .map_err(|e| ArkError::CatalogFailure(format!("list cards query failed: {e}")))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn delete_flashcard(&self, card_id: i64) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        guard
+            .execute(
+                "DELETE FROM flashcards WHERE card_id = ?1",
+                params![card_id],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("delete card failed: {e}")))?;
+        Ok(())
     }
 
     pub fn review_flashcard(

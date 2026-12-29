@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="en" data-theme="parchment">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ARK · Asset Overview</title>
+  <style>
+    :root, [data-theme="parchment"] {
+      color-scheme: light;
+      --bg: #EFEBD8;
+      --bg-elev: #F7F4E8;
+      --bg-card: #FAF8F0;
+      --bg-preview: #E7E2CA;
+      --ink: #2A2428;
+      --muted: #6C6466;
+      --line: #D8D1B8;
+      --line-strong: #BFB697;
+      --accent: #2A2428;
+      --accent-fg: #EFEBD8;
+      --shadow: 0 10px 26px rgba(42, 36, 40, 0.09);
+    }
+    [data-theme="graphite"] {
+      color-scheme: dark;
+      --bg: #1E1A1D;
+      --bg-elev: #2A2428;
+      --bg-card: #262124;
+      --bg-preview: #322B30;
+      --ink: #EFEBD8;
+      --muted: #A9A196;
+      --line: #3D363A;
+      --line-strong: #574D53;
+      --accent: #EFEBD8;
+      --accent-fg: #2A2428;
+      --shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+      min-height: 100vh;
+    }
+    body.dragging::after {
+      content: "Drop assets/ folder anywhere to load";
+      position: fixed;
+      inset: 14px;
+      border: 2px dashed var(--ink);
+      border-radius: 18px;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      display: grid;
+      place-items: center;
+      font-size: 20px;
+      font-weight: 650;
+      z-index: 50;
+      pointer-events: none;
+    }
+    main { max-width: 1380px; margin: 0 auto; padding: 34px clamp(18px, 4vw, 52px) 42px; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--line);
+    }
+    .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+    h1 { margin: 4px 0 6px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -0.03em; line-height: 1.12; }
+    .sub { margin: 0; color: var(--muted); }
+    .actions, .stats, .toolbar, .subbar, .tabs, .controls, .detail-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .stats { margin-top: 14px; }
+    .stat { border: 1px solid var(--line); background: var(--bg-elev); border-radius: 999px; padding: 4px 11px; font-size: 12.5px; color: var(--muted); }
+    .stat b { color: var(--ink); }
+    button, select, input { font: inherit; color: inherit; }
+    button, select {
+      cursor: pointer;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg-card);
+      padding: 8px 12px;
+    }
+    button:hover, select:hover { border-color: var(--line-strong); }
+    .btn-primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+    .toolbar { margin-top: 18px; padding: 11px; background: var(--bg-elev); border: 1px solid var(--line); border-radius: 14px; }
+    .search {
+      display: flex; align-items: center; gap: 8px; flex: 1; min-width: 200px;
+      border: 1px solid var(--line); border-radius: 10px; background: var(--bg-card); padding: 7px 11px;
+    }
+    .search input { border: 0; outline: 0; width: 100%; background: transparent; }
+    .subbar { justify-content: space-between; margin: 14px 0; }
+    .tabs button { border-radius: 999px; padding: 6px 12px; font-size: 12.5px; background: transparent; color: var(--muted); }
+    .tabs button.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+    #count { color: var(--muted); font-size: 12.5px; }
+
+    .dropzone {
+      margin-top: 18px;
+      padding: 56px 24px;
+      border: 2px dashed var(--line-strong);
+      border-radius: 18px;
+      background: var(--bg-elev);
+      text-align: center;
+    }
+    .dropzone h2 { margin: 0 0 8px; font-size: 20px; }
+    .dropzone p { margin: 0 0 18px; color: var(--muted); }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 13px; }
+    .card {
+      padding: 0; text-align: left; border-radius: 14px; overflow: hidden;
+      background: var(--bg-card); border: 1px solid var(--line);
+      display: flex; flex-direction: column; transition: transform 0.14s, box-shadow 0.14s;
+    }
+    .card:hover { transform: translateY(-2px); box-shadow: var(--shadow); border-color: var(--line-strong); }
+    .preview, .stage { display: grid; place-items: center; overflow: hidden; position: relative; }
+    .preview { height: 136px; background: var(--bg-preview); }
+    .surface-parchment { background: #EFEBD8 !important; color: #2A2428 !important; }
+    .surface-graphite { background: #2A2428 !important; color: #EFEBD8 !important; }
+    .surface-white { background: #FFFFFF !important; color: #2A2428 !important; }
+    .surface-checker {
+      color: #2A2428 !important;
+      background-color: #FFFFFF !important;
+      background-image: conic-gradient(#E5E2D9 25%, transparent 0 50%, #E5E2D9 0 75%, transparent 0) !important;
+      background-size: 18px 18px !important;
+    }
+    .svg-box { width: 44px; height: 44px; display: grid; place-items: center; }
+    .card[data-folder="logo"] .svg-box { width: 76px; height: 76px; }
+    .svg-box svg, .svg-stage svg { width: 100%; height: 100%; display: block; }
+    .png-img { max-width: 80px; max-height: 80px; object-fit: contain; }
+    .lottie-box { width: 54px; height: 54px; }
+    .font-box { padding: 10px; font-size: 21px; text-align: center; }
+    .badge {
+      position: absolute; top: 8px; left: 8px; border-radius: 6px;
+      background: var(--bg-card); border: 1px solid var(--line); color: var(--muted);
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em; padding: 2px 6px; text-transform: uppercase;
+    }
+    .card-info { padding: 10px 12px 12px; border-top: 1px solid var(--line); }
+    .card-name { display: block; font-weight: 640; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .card-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+    #empty { padding: 40px; text-align: center; color: var(--muted); }
+
+    dialog {
+      border: 1px solid var(--line-strong); border-radius: 18px; width: min(560px, calc(100% - 24px));
+      padding: 20px; background: var(--bg-card); color: var(--ink); box-shadow: 0 26px 80px rgba(0, 0, 0, 0.35);
+    }
+    dialog::backdrop { background: rgba(20, 17, 19, 0.6); backdrop-filter: blur(3px); }
+    .dialog-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; }
+    .dialog-head h2 { margin: 3px 0 0; font-size: 21px; overflow-wrap: anywhere; }
+    .stage { height: 250px; border: 1px solid var(--line); border-radius: 14px; }
+    .svg-stage { width: 124px; height: 124px; display: grid; place-items: center; }
+    .png-stage { max-width: 72%; max-height: 78%; object-fit: contain; }
+    .lottie-stage { width: 140px; height: 140px; }
+    .controls, .detail-tools { margin-top: 11px; }
+    .controls input[type="range"] { flex: 1; accent-color: var(--ink); }
+    .detail-tools { justify-content: space-between; }
+    dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0 10px; }
+    dl div { background: var(--bg-elev); border: 1px solid var(--line); border-radius: 9px; padding: 7px 9px; }
+    dt { font-size: 11px; color: var(--muted); }
+    dd { margin: 2px 0 0; font-weight: 620; font-size: 13px; }
+    .path { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <div class="eyebrow">ARK Design System</div>
+        <h1>Asset Overview</h1>
+        <p class="sub">Live browser gallery for brand logos, SVG icons, Lottie animations, and fonts.</p>
+        <div class="stats" id="stats" hidden></div>
+      </div>
+      <div class="actions">
+        <input id="dir-input" type="file" webkitdirectory multiple hidden>
+        <button id="pick-btn" type="button" class="btn-primary">Open assets/ Folder</button>
+        <select id="card-surface" aria-label="Card Surface">
+          <option value="auto">Surface: Auto</option>
+          <option value="surface-parchment">Parchment (#EFEBD8)</option>
+          <option value="surface-graphite">Graphite (#2A2428)</option>
+          <option value="surface-checker">Checkerboard</option>
+          <option value="surface-white">White</option>
+        </select>
+        <button id="theme-btn" type="button">Graphite Dark</button>
+      </div>
+    </header>
+
+    <div id="dropzone" class="dropzone">
+      <h2>Drop the <code>assets/</code> folder here</h2>
+      <p>Or click <b>Open assets/ Folder</b> to preview every SVG, PNG, Lottie, and font live from disk — zero build scripts required.</p>
+      <button id="drop-pick-btn" type="button" class="btn-primary">Select assets/ Folder</button>
+    </div>
+
+    <section id="workspace" hidden>
+      <div class="toolbar">
+        <label class="search">
+          <span aria-hidden="true">⌕</span>
+          <input id="search" type="search" placeholder="Search by name or folder…" aria-label="Search">
+        </label>
+        <select id="sort" aria-label="Sort">
+          <option value="path">Sort: Folder &amp; Name</option>
+          <option value="name">Sort: Name</option>
+          <option value="size">Sort: File Size</option>
+          <option value="duration">Sort: Duration</option>
+        </select>
+      </div>
+      <div class="subbar">
+        <div class="tabs" id="tabs">
+          <button type="button" data-folder="" class="active">All</button>
+          <button type="button" data-folder="logo">Logos</button>
+          <button type="button" data-folder="icons">Icons</button>
+          <button type="button" data-folder="lotties">Lotties</button>
+          <button type="button" data-folder="fonts">Fonts</button>
+        </div>
+        <span id="count"></span>
+      </div>
+      <section id="grid" class="grid"></section>
+      <p id="empty" hidden>No matching assets found.</p>
+    </section>
+  </main>
+
+  <dialog id="detail">
+    <div class="dialog-head">
+      <div>
+        <div class="eyebrow" id="detail-type"></div>
+        <h2 id="detail-name"></h2>
+      </div>
+      <button id="close" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="stage surface-parchment" id="stage"></div>
+    <div class="controls" id="controls" hidden>
+      <button id="play" type="button">Pause</button>
+      <input id="seek" type="range" min="0" max="100" value="0">
+      <span id="time" style="font-size:12px;color:var(--muted)"></span>
+      <select id="speed">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="2">2×</option>
+      </select>
+    </div>
+    <div class="detail-tools">
+      <select id="stage-surface">
+        <option value="surface-parchment">Parchment (#EFEBD8)</option>
+        <option value="surface-graphite">Graphite (#2A2428)</option>
+        <option value="surface-checker">Checkerboard</option>
+        <option value="surface-white">White</option>
+      </select>
+      <button id="copy-path" type="button">Copy Path</button>
+    </div>
+    <dl id="metadata"></dl>
+    <div id="path" class="path"></div>
+  </dialog>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie_light.min.js" crossorigin="anonymous"></script>
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const EXTS = new Set(["svg", "json", "png", "woff2", "ttf", "otf"]);
+      const PARCHMENT_RGB = [0.937, 0.922, 0.847];
+      const GRAPHITE_RGB = [0.165, 0.141, 0.157];
+
+      let assets = [];
+      let activeFolder = "";
+      let current = null;
+      let modalPlayer = null;
+      let observer = null;
+      const previews = new Map();
+      const objectUrls = [];
+
+      const fmtBytes = (n) => (n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB");
+      const fmtSec = (n) => Number(n || 0).toFixed(2) + " s";
+      const el = (tag, cls, txt) => {
+        const n = document.createElement(tag);
+        if (cls) n.className = cls;
+        if (txt !== undefined) n.textContent = txt;
+        return n;
+      };
+
+      function normalizeRelPath(rawPath, fileName) {
+        const clean = (rawPath || fileName).replace(/\\/g, "/").replace(/^\/+/, "");
+        const parts = clean.split("/").filter(Boolean);
+        const idx = parts.lastIndexOf("assets");
+        const sub = idx >= 0 ? parts.slice(idx + 1) : parts.length > 1 ? parts.slice(1) : parts;
+        const folder = sub.length > 1 ? sub[0] : "root";
+        const shortPath = sub.join("/");
+        const repoPath = ["logo", "icons", "lotties", "fonts"].includes(folder)
+          ? "assets/" + shortPath
+          : shortPath;
+        return { folder, shortPath, repoPath };
+      }
+
+      function sanitizeSvg(raw) {
+        return raw
+          .replace(/<\?xml[^>]*\?>/gi, "")
+          .replace(/<!DOCTYPE[^>]*>/gi, "")
+          .replace(/<script[\s\S]*?<\/script>/gi, "")
+          .replace(/\son[a-z]+\s*=\s*["'][^"']*["']/gi, "")
+          .trim();
+      }
+
+      function tintLottie(raw, darkSurface) {
+        const copy = JSON.parse(JSON.stringify(raw));
+        const rgb = darkSurface ? PARCHMENT_RGB : GRAPHITE_RGB;
+        (function walk(node) {
+          if (!node || typeof node !== "object") return;
+          if ((node.ty === "st" || node.ty === "fl") && node.c?.a === 0 && Array.isArray(node.c.k)) {
+            const [r, g, b, a = 1] = node.c.k;
+            if (r < 0.28 && g < 0.28 && b < 0.28) node.c.k = [rgb[0], rgb[1], rgb[2], a];
+          }
+          for (const v of Object.values(node)) {
+            if (Array.isArray(v)) v.forEach(walk);
+            else if (v && typeof v === "object") walk(v);
+          }
+        })(copy);
+        return copy;
+      }
+
+      function isDark(surface) {
+        if (surface === "surface-graphite") return true;
+        if (surface === "auto") return document.documentElement.dataset.theme === "graphite";
+        return false;
+      }
+
+      function cardSurface(item) {
+        const val = $("card-surface").value;
+        if (val !== "auto") return val;
+        if (item.name === "tray-icon") return "surface-graphite";
+        return document.documentElement.dataset.theme === "graphite" ? "surface-graphite" : "surface-parchment";
+      }
+
+      function playLottie(container, item, autoplay, dark) {
+        if (typeof lottie === "undefined") {
+          container.textContent = "Lottie CDN offline";
+          return null;
+        }
+        const anim = lottie.loadAnimation({
+          container,
+          renderer: "svg",
+          loop: true,
+          autoplay,
+          animationData: tintLottie(item.data, dark),
+        });
+        if (!autoplay) {
+          anim.addEventListener("DOMLoaded", () => anim.goToAndStop(Math.floor(item.frames * 0.35), true));
+        }
+        return anim;
+      }
+
+      async function loadFiles(fileEntries) {
+        while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
+        const loaded = [];
+        let fontIdx = 0;
+        const fontRules = [];
+
+        for (const { file, relPath } of fileEntries) {
+          if (file.name.startsWith(".")) continue;
+          const dot = file.name.lastIndexOf(".");
+          if (dot < 0) continue;
+          const ext = file.name.slice(dot + 1).toLowerCase();
+          if (!EXTS.has(ext)) continue;
+
+          const name = file.name.slice(0, dot);
+          const { folder, shortPath, repoPath } = normalizeRelPath(relPath, file.name);
+          const item = {
+            name,
+            ext,
+            folder,
+            shortPath,
+            path: repoPath,
+            bytes: file.size,
+            kind: ext === "json" ? "lottie" : ext === "svg" ? "svg" : ext === "png" ? "png" : "font",
+          };
+
+          if (ext === "svg") {
+            const text = await file.text();
+            const tag = text.match(/<svg\b[^>]*>/i)?.[0] || "";
+            const vb = tag.match(/\bviewBox\s*=\s*["']([^"']+)["']/i)?.[1]?.trim().split(/[\s,]+/).map(Number);
+            const dim = (k) => Number(tag.match(new RegExp(`\\b${k}\\s*=\\s*["']([\\d.]+)`, "i"))?.[1]) || 0;
+            item.width = Math.round(dim("width") || vb?.[2] || 0);
+            item.height = Math.round(dim("height") || vb?.[3] || 0);
+            item.svg = sanitizeSvg(text);
+          } else if (ext === "json") {
+            try {
+              const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+              if (!Array.isArray(data.layers) || typeof data.fr !== "number") continue;
+              item.data = data;
+              item.width = data.w || 0;
+              item.height = data.h || 0;
+              item.fps = data.fr;
+              item.frames = Math.max(0, (data.op ?? 0) - (data.ip ?? 0));
+              item.duration = item.fps ? item.frames / item.fps : 0;
+              item.layers = data.layers.length;
+            } catch {
+              continue;
+            }
+          } else if (ext === "png") {
+            const buf = await file.arrayBuffer();
+            if (buf.byteLength >= 24) {
+              const dv = new DataView(buf);
+              if (dv.getUint32(0) === 0x89504e47) {
+                item.width = dv.getUint32(16);
+                item.height = dv.getUint32(20);
+              }
+            }
+            const url = URL.createObjectURL(file);
+            objectUrls.push(url);
+            item.url = url;
+          } else {
+            const url = URL.createObjectURL(file);
+            objectUrls.push(url);
+            item.fontFamily = "ARKLiveFont_" + fontIdx++;
+            fontRules.push(`@font-face { font-family: "${item.fontFamily}"; src: url("${url}"); }`);
+          }
+          loaded.push(item);
+        }
+
+        let styleTag = document.getElementById("dynamic-fonts");
+        if (!styleTag) {
+          styleTag = el("style");
+          styleTag.id = "dynamic-fonts";
+          document.head.append(styleTag);
+        }
+        styleTag.textContent = fontRules.join("\n");
+
+        assets = loaded.sort((a, b) => a.shortPath.localeCompare(b.shortPath, "en"));
+        $("dropzone").hidden = assets.length > 0;
+        $("workspace").hidden = assets.length === 0;
+        $("stats").hidden = assets.length === 0;
+        $("pick-btn").textContent = assets.length > 0 ? "Refresh Folder" : "Open assets/ Folder";
+
+        $("stats").replaceChildren();
+        const totalBytes = assets.reduce((s, a) => s + a.bytes, 0);
+        for (const [val, label] of [
+          [assets.length, "assets"],
+          [assets.filter((a) => a.kind === "svg").length, "SVG"],
+          [assets.filter((a) => a.kind === "lottie").length, "Lottie"],
+          [assets.filter((a) => a.kind === "png").length, "PNG"],
+          [fmtBytes(totalBytes), "total"],
+        ]) {
+          const s = el("span", "stat");
+          s.append(el("b", "", String(val)), document.createTextNode(" " + label));
+          $("stats").append(s);
+        }
+        render();
+      }
+
+      function clearGrid() {
+        observer?.disconnect();
+        for (const anim of previews.values()) anim?.destroy();
+        previews.clear();
+      }
+
+      function render() {
+        clearGrid();
+        const q = $("search").value.trim().toLowerCase();
+        const sort = $("sort").value;
+        const list = assets.filter(
+          (a) =>
+            (!activeFolder || a.folder === activeFolder) &&
+            (!q || (a.path + " " + a.name).toLowerCase().includes(q)),
+        );
+        list.sort((a, b) =>
+          sort === "size"
+            ? b.bytes - a.bytes
+            : sort === "duration"
+              ? (b.duration || 0) - (a.duration || 0)
+              : sort === "name"
+                ? a.name.localeCompare(b.name, "en")
+                : a.shortPath.localeCompare(b.shortPath, "en"),
+        );
+
+        $("grid").replaceChildren();
+        $("count").textContent = `Showing ${list.length} of ${assets.length}`;
+        $("empty").hidden = list.length > 0;
+
+        observer = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const card = entry.target;
+              if (entry.isIntersecting && !previews.has(card)) {
+                const anim = playLottie(card.querySelector(".lottie-box"), card._item, false, card._dark);
+                if (anim) previews.set(card, anim);
+              } else if (!entry.isIntersecting && previews.has(card)) {
+                previews.get(card)?.destroy();
+                previews.delete(card);
+              }
+            }
+          },
+          { rootMargin: "100px" },
+        );
+
+        for (const item of list) {
+          const card = el("button", "card");
+          card.type = "button";
+          card.dataset.folder = item.folder;
+          const surf = cardSurface(item);
+          card._item = item;
+          card._dark = isDark(surf);
+
+          const prev = el("div", "preview " + surf);
+          if (item.kind === "svg") {
+            const box = el("div", "svg-box");
+            box.innerHTML = item.svg;
+            prev.append(box);
+          } else if (item.kind === "png") {
+            const img = el("img", "png-img");
+            img.src = item.url;
+            img.alt = item.name;
+            prev.append(img);
+          } else if (item.kind === "lottie") {
+            prev.append(el("div", "lottie-box"));
+          } else {
+            const fb = el("div", "font-box", "Aa Яя 01");
+            fb.style.fontFamily = `"${item.fontFamily}", sans-serif`;
+            prev.append(fb);
+          }
+          prev.append(el("span", "badge", item.kind));
+
+          const info = el("div", "card-info");
+          info.append(el("span", "card-name", item.name));
+          const meta = el("span", "card-meta");
+          const left =
+            item.kind === "lottie"
+              ? fmtSec(item.duration)
+              : item.width && item.height
+                ? `${item.width}×${item.height}`
+                : item.folder;
+          meta.append(el("span", "", left), el("span", "", fmtBytes(item.bytes)));
+          info.append(meta);
+
+          card.append(prev, info);
+          card.onclick = () => openDetail(item);
+          card.onpointerenter = () => previews.get(card)?.play();
+          card.onpointerleave = () => previews.get(card)?.goToAndStop(Math.floor(item.frames * 0.35), true);
+          $("grid").append(card);
+          if (item.kind === "lottie") observer.observe(card);
+        }
+      }
+
+      function renderStage() {
+        if (!current) return;
+        modalPlayer?.destroy();
+        modalPlayer = null;
+        const surf = $("stage-surface").value;
+        $("stage").className = "stage " + surf;
+        $("stage").replaceChildren();
+
+        if (current.kind === "svg") {
+          const box = el("div", "svg-stage");
+          box.innerHTML = current.svg;
+          $("stage").append(box);
+        } else if (current.kind === "png") {
+          const img = el("img", "png-stage");
+          img.src = current.url;
+          img.alt = current.name;
+          $("stage").append(img);
+        } else if (current.kind === "font") {
+          const fb = el("div", "font-box", "ARK Knowledge Ecosystem — АБВГД 012345");
+          fb.style.fontFamily = `"${current.fontFamily}", sans-serif`;
+          $("stage").append(fb);
+        } else {
+          const box = el("div", "lottie-stage");
+          $("stage").append(box);
+          $("seek").max = String(Math.max(0, Math.ceil(current.frames) - 1));
+          $("seek").value = "0";
+          $("play").textContent = "Pause";
+          modalPlayer = playLottie(box, current, true, isDark(surf));
+          modalPlayer?.setSpeed(Number($("speed").value));
+          modalPlayer?.addEventListener("enterFrame", () => {
+            if (!modalPlayer) return;
+            $("seek").value = String(Math.floor(modalPlayer.currentFrame));
+            $("time").textContent = `${fmtSec(modalPlayer.currentFrame / current.fps)} / ${fmtSec(current.duration)}`;
+          });
+        }
+      }
+
+      function openDetail(item) {
+        current = item;
+        $("detail-type").textContent = `${item.folder.toUpperCase()} · ${item.kind.toUpperCase()}`;
+        $("detail-name").textContent = item.name;
+        $("path").textContent = item.path;
+        $("controls").hidden = item.kind !== "lottie";
+        $("stage-surface").value =
+          item.name === "tray-icon"
+            ? "surface-graphite"
+            : item.kind === "png"
+              ? "surface-checker"
+              : document.documentElement.dataset.theme === "graphite"
+                ? "surface-graphite"
+                : "surface-parchment";
+
+        $("metadata").replaceChildren();
+        const rows = [
+          ["Size", fmtBytes(item.bytes)],
+          ["Dimensions", item.width && item.height ? `${item.width} × ${item.height} px` : "Scalable"],
+          ["Folder", item.folder],
+        ];
+        if (item.kind === "lottie") {
+          rows.push(["Duration", fmtSec(item.duration)], ["FPS", `${item.fps} fps`], ["Layers", String(item.layers)]);
+        }
+        for (const [k, v] of rows) {
+          const d = el("div");
+          d.append(el("dt", "", k), el("dd", "", v));
+          $("metadata").append(d);
+        }
+        $("detail").showModal();
+        renderStage();
+      }
+
+      async function readEntryTree(entry, prefix = "") {
+        if (entry.isFile) {
+          const file = await new Promise((res, rej) => entry.file(res, rej));
+          return [{ file, relPath: prefix + file.name }];
+        }
+        if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const out = [];
+          while (true) {
+            const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+            if (!batch.length) break;
+            for (const child of batch) {
+              out.push(...(await readEntryTree(child, `${prefix}${entry.name}/`)));
+            }
+          }
+          return out;
+        }
+        return [];
+      }
+
+      $("pick-btn").onclick = () => $("dir-input").click();
+      $("drop-pick-btn").onclick = () => $("dir-input").click();
+      $("dir-input").onchange = async (e) => {
+        const files = [...(e.target.files || [])].map((file) => ({
+          file,
+          relPath: file.webkitRelativePath || file.name,
+        }));
+        if (files.length) await loadFiles(files);
+        e.target.value = "";
+      };
+
+      window.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        document.body.classList.add("dragging");
+      });
+      window.addEventListener("dragleave", (e) => {
+        if (!e.relatedTarget) document.body.classList.remove("dragging");
+      });
+      window.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        document.body.classList.remove("dragging");
+        const items = [...(e.dataTransfer?.items || [])];
+        const entries = items.map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+        if (entries.length) {
+          const all = [];
+          for (const entry of entries) all.push(...(await readEntryTree(entry)));
+          if (all.length) await loadFiles(all);
+        } else if (e.dataTransfer?.files?.length) {
+          await loadFiles([...e.dataTransfer.files].map((file) => ({ file, relPath: file.name })));
+        }
+      });
+
+      $("theme-btn").onclick = () => {
+        const root = document.documentElement;
+        const next = root.dataset.theme === "graphite" ? "parchment" : "graphite";
+        root.dataset.theme = next;
+        $("theme-btn").textContent = next === "graphite" ? "Parchment Light" : "Graphite Dark";
+        if (assets.length) render();
+      };
+      $("tabs").onclick = (e) => {
+        const btn = e.target.closest("button[data-folder]");
+        if (!btn) return;
+        activeFolder = btn.dataset.folder;
+        for (const b of $("tabs").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+        render();
+      };
+      $("search").oninput = render;
+      $("sort").onchange = render;
+      $("card-surface").onchange = () => assets.length && render();
+      $("stage-surface").onchange = renderStage;
+
+      $("play").onclick = () => {
+        if (!modalPlayer) return;
+        if (modalPlayer.isPaused) { modalPlayer.play(); $("play").textContent = "Pause"; }
+        else { modalPlayer.pause(); $("play").textContent = "Play"; }
+      };
+      $("seek").oninput = () => {
+        if (!modalPlayer) return;
+        modalPlayer.pause();
+        modalPlayer.goToAndStop(Number($("seek").value), true);
+        $("play").textContent = "Play";
+      };
+      $("speed").onchange = () => modalPlayer?.setSpeed(Number($("speed").value));
+      $("close").onclick = () => $("detail").close();
+      $("detail").onclick = (e) => { if (e.target === $("detail")) $("detail").close(); };
+      $("detail").addEventListener("close", () => {
+        modalPlayer?.destroy();
+        modalPlayer = null;
+        current = null;
+        $("stage").replaceChildren();
+        $("copy-path").textContent = "Copy Path";
+      });
+      $("copy-path").onclick = async () => {
+        if (!current) return;
+        await navigator.clipboard.writeText(current.path);
+        $("copy-path").textContent = "Copied!";
+        setTimeout(() => { $("copy-path").textContent = "Copy Path"; }, 1200);
+      };
+    })();
+  </script>
+</body>
+</html>

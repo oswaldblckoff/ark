@@ -140,7 +140,12 @@ impl PersonalVault {
             ));
         }
 
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(25)))
             .build();
         let agent: ureq::Agent = config.into();
