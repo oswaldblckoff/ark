@@ -12,6 +12,7 @@
   import ArkIcon from "../components/ArkIcon.svelte";
   import ArkLottie from "../components/ArkLottie.svelte";
   import FolderTreeNode, { type TreeBranch } from "../components/FolderTreeNode.svelte";
+  import SidebarResizer from "../components/SidebarResizer.svelte";
 
   interface Props {
     initialNotePath?: string;
@@ -57,6 +58,10 @@
 
   let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let lastLoadedInitialPath = "";
+  let sidebarWidth = $state(
+    Math.min(500, Math.max(220, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.vault") : 0) || 280)),
+  );
+  let didInitialVaultLoad = false;
 
   onDestroy(() => {
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
@@ -128,6 +133,7 @@
   }
 
   const liveRenderedHtml = $derived.by(() => {
+    if (editorMode === "edit") return "";
     const lines = noteBody.replace(/\r\n/g, "\n").split("\n");
     const out: string[] = [];
     let inCode = false;
@@ -654,7 +660,10 @@
   }
 
   $effect(() => {
-    void refreshFoldersTrashAndBacklinks();
+    if (!didInitialVaultLoad) {
+      didInitialVaultLoad = true;
+      void refreshFoldersTrashAndBacklinks();
+    }
     if (initialNotePath && initialNotePath !== lastLoadedInitialPath) {
       const match = notes.find((n) => n.entry_path === initialNotePath);
       if (match) {
@@ -668,7 +677,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="vault-layout" onkeydown={handleEditorKeydown}>
+<div class="vault-layout" style="--sidebar-w: {sidebarWidth}px;" onkeydown={handleEditorKeydown}>
   <aside class="notes-sidebar">
     <div class="side-tabs">
       <button
@@ -847,6 +856,16 @@
     {/if}
   </aside>
 
+  <SidebarResizer
+    width={sidebarWidth}
+    minWidth={220}
+    maxWidth={500}
+    defaultWidth={280}
+    storageKey="ark.sidebar.vault"
+    label="Resize notes sidebar"
+    onResize={(w) => (sidebarWidth = w)}
+  />
+
   <section class="editor-pane">
     <div class="editor-top">
       <select
@@ -980,7 +999,7 @@
         <button
           type="button"
           title="Insert Spatial Geo Coordinate Tag"
-          onclick={() => insertFormatting("geo:", "", "40.4093,49.8671")}
+          onclick={() => insertFormatting("geo:", "", "51.4769,0.0005")}
         >
           📍 Geo
         </button>
@@ -1084,12 +1103,13 @@
 <style>
   .vault-layout {
     height: 100%;
-    display: grid;
-    grid-template-columns: 280px 1fr;
+    display: flex;
     overflow: hidden;
   }
   .notes-sidebar {
-    border-right: 1px solid var(--ark-line);
+    width: var(--sidebar-w, 280px);
+    min-width: 0;
+    flex-shrink: 0;
     background: var(--ark-bg-elev);
     padding: 10px;
     display: flex;
@@ -1444,11 +1464,11 @@
   }
   @media (max-width: 820px) {
     .vault-layout {
-      grid-template-columns: 1fr;
+      flex-direction: column;
     }
     .notes-sidebar {
+      width: 100%;
       max-height: 220px;
-      border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }
     .studio-stage.mode-split {

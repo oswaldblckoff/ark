@@ -6,6 +6,7 @@
   import { workspaceStore } from "../lib/workspace.svelte";
   import type { DownloadProgressEvent, MotionTier, PmTilesHeaderInfo } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import SidebarResizer from "../components/SidebarResizer.svelte";
 
   interface Props {
     motionTier: MotionTier;
@@ -44,10 +45,14 @@
   let viewW = $state(760);
   let viewH = $state(480);
   let isPanning = $state(false);
+  let sidebarWidth = $state(
+    Math.min(520, Math.max(260, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.maps") : 0) || 320)),
+  );
 
   const PRESETS = [
     { label: "Florence", lat: 43.7696, lon: 11.2558, radius: 35 },
-    { label: "Baku", lat: 40.4093, lon: 49.8671, radius: 120 },
+    { label: "London", lat: 51.5074, lon: -0.1278, radius: 90 },
+    { label: "Tokyo", lat: 35.6762, lon: 139.6503, radius: 100 },
     { label: "Europe", lat: 47.5, lon: 13.5, radius: 1600 },
     { label: "World", lat: 22, lon: 12, radius: 8500 },
   ];
@@ -60,7 +65,7 @@
     [[-78, 9], [-62, 11], [-35, -6], [-39, -18], [-53, -34], [-68, -55], [-75, -48], [-71, -30], [-77, -12], [-81, -4], [-78, 9]],
     // Greenland
     [[-52, 60], [-22, 70], [-18, 81], [-56, 82], [-70, 76], [-52, 60]],
-    // Eurasia (including Italian peninsula & Caucasus reference)
+    // Eurasia
     [[-9, 37], [-9, 43], [-2, 44], [-4, 48], [4, 52], [9, 55], [10, 58], [5, 61], [16, 69], [30, 71], [65, 73], [105, 77], [145, 71], [178, 66], [160, 54], [141, 52], [131, 43], [122, 37], [121, 23], [108, 12], [103, 2], [98, 16], [88, 22], [78, 8], [68, 23], [56, 26], [50, 30], [59, 22], [44, 12], [35, 28], [35, 36], [27, 37], [23, 38], [20, 40], [18, 40], [16, 38], [14, 41], [12, 42], [10, 44], [6, 43], [3, 42], [-2, 36], [-9, 37]],
     // Great Britain
     [[-5, 50], [1, 51], [0, 54], [-3, 58], [-6, 57], [-5, 50]],
@@ -455,7 +460,7 @@
   });
 </script>
 
-<div class="maps-layout">
+<div class="maps-layout" style="--sidebar-w: {sidebarWidth}px;">
   <aside class="maps-sidebar">
     <div class="side-head">
       <ArkIcon name="map-layers" size={18} {motionTier} />
@@ -540,9 +545,9 @@
     </div>
 
     <div class="sec-box">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
         <span class="sec-lbl">Nearby Articles ({nearby.length})</span>
-        <div style="display:flex;gap:4px">
+        <div style="display:flex;gap:4px;flex-wrap:wrap">
           <button
             type="button"
             class={["ark-btn", dropPinMode && "pin-mode-active"]}
@@ -607,7 +612,7 @@
             Browse…
           </button>
         </div>
-        <input bind:value={mapId} placeholder="Map ID (e.g. maps.caucasus)" />
+        <input bind:value={mapId} placeholder="Map ID (e.g. maps.region)" />
         <button type="button" class="ark-btn-primary" onclick={mountLocalPmtiles}>Mount File</button>
       </div>
     </details>
@@ -616,6 +621,16 @@
       <div class="side-status">{statusMsg}</div>
     {/if}
   </aside>
+
+  <SidebarResizer
+    width={sidebarWidth}
+    minWidth={260}
+    maxWidth={520}
+    defaultWidth={320}
+    storageKey="ark.sidebar.maps"
+    label="Resize offline maps sidebar"
+    onResize={(w) => (sidebarWidth = w)}
+  />
 
   <main bind:this={stageEl} class="map-stage">
     <canvas
@@ -646,18 +661,20 @@
 <style>
   .maps-layout {
     height: 100%;
-    display: grid;
-    grid-template-columns: 300px 1fr;
+    display: flex;
     overflow: hidden;
   }
   .maps-sidebar {
-    border-right: 1px solid var(--ark-line);
+    width: var(--sidebar-w, 320px);
+    min-width: 0;
+    flex-shrink: 0;
     background: var(--ark-bg-elev);
     padding: 13px;
     display: flex;
     flex-direction: column;
     gap: 12px;
     overflow-y: auto;
+    overflow-x: hidden;
   }
   .side-head {
     display: flex;
@@ -701,6 +718,7 @@
   .sec-box {
     display: grid;
     gap: 6px;
+    min-width: 0;
   }
   .sec-lbl {
     font-size: 10.5px;
@@ -736,8 +754,17 @@
   }
   .coord-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 5px;
+    min-width: 0;
+  }
+  .coord-grid input,
+  .coord-grid button,
+  .pin-form input,
+  .pin-form button {
+    min-width: 0;
+    width: 100%;
+    justify-content: center;
   }
   .pin-form {
     display: grid;
@@ -746,6 +773,7 @@
     background: var(--ark-bg-card);
     border: 1px solid var(--ark-line);
     border-radius: var(--ark-radius-sm);
+    min-width: 0;
   }
   .pin-list {
     display: grid;
@@ -786,6 +814,8 @@
   }
   .map-stage {
     position: relative;
+    flex: 1;
+    min-width: 0;
     height: 100%;
     overflow: hidden;
     background: var(--ark-bg-card);
@@ -839,11 +869,11 @@
   }
   @media (max-width: 720px) {
     .maps-layout {
-      grid-template-columns: 1fr;
+      flex-direction: column;
     }
     .maps-sidebar {
+      width: 100%;
       max-height: 240px;
-      border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }
   }

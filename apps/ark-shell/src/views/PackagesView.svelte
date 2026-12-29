@@ -34,8 +34,17 @@
     onRefreshEngine,
   }: Props = $props();
 
-  type StoreTab = "all" | "starters" | "maps" | "encyclopedia" | "tech";
+  type StoreTab =
+    | "all"
+    | "starters"
+    | "encyclopedia"
+    | "books"
+    | "medicine"
+    | "tech"
+    | "maps";
   let activeTab = $state<StoreTab>("all");
+  let langFilter = $state<"all" | "ru" | "en">("all");
+  let catalogQuery = $state("");
 
   let catalog = $state<OverlayPackageManifest[]>([]);
   let selectedPkgs = $state<string[]>(["ark:pkg:kiwix.alpinelinux.en"]);
@@ -58,12 +67,28 @@
   const installedIdSet = $derived(new Set(installed.map((p) => p.id)));
 
   const filteredCatalog = $derived.by(() => {
-    if (activeTab === "all") return catalog;
-    if (activeTab === "starters") return catalog.filter((c) => c.download_bytes <= 50 * 1024 ** 2);
-    if (activeTab === "maps")
-      return catalog.filter((c) => c.format === "pmtiles" || c.category === "maps");
-    if (activeTab === "encyclopedia") return catalog.filter((c) => c.category === "encyclopedia");
-    return catalog.filter((c) => c.category === "computing" || c.category === "engineering");
+    const q = catalogQuery.trim().toLowerCase();
+    return catalog.filter((c) => {
+      if (activeTab === "starters" && c.download_bytes > 50 * 1024 ** 2) return false;
+      if (activeTab === "maps" && c.format !== "pmtiles" && c.category !== "maps") return false;
+      if (activeTab === "encyclopedia" && c.category !== "encyclopedia") return false;
+      if (activeTab === "books" && c.category !== "books") return false;
+      if (activeTab === "medicine" && c.category !== "medicine" && c.category !== "survival")
+        return false;
+      if (activeTab === "tech" && c.category !== "computing" && c.category !== "engineering")
+        return false;
+      if (langFilter !== "all" && !c.languages.includes(langFilter)) return false;
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.description.toLowerCase().includes(q) &&
+        !c.package_id.toLowerCase().includes(q) &&
+        !c.category.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
   });
 
   function fmt(b: number): string {
@@ -327,23 +352,51 @@
     </div>
   {/if}
 
-  <nav class="cat-tabs" aria-label="Catalog Categories">
-    {#each [
-      { id: "all", label: `All (${catalog.length})` },
-      { id: "starters", label: "Quick Starters (<50 MB)" },
-      { id: "maps", label: "Offline Maps" },
-      { id: "encyclopedia", label: "Encyclopaedias" },
-      { id: "tech", label: "Tech & Repair" },
-    ] as t}
-      <button
-        type="button"
-        class={["cat-tab", activeTab === t.id && "active"]}
-        onclick={() => (activeTab = t.id as StoreTab)}
-      >
-        {t.label}
-      </button>
-    {/each}
-  </nav>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between">
+    <nav class="cat-tabs" aria-label="Catalog Categories">
+      {#each [
+        { id: "all", label: `All (${catalog.length})` },
+        { id: "starters", label: "Quick Starters (<50 MB)" },
+        { id: "encyclopedia", label: "Encyclopaedias" },
+        { id: "books", label: "Books & Dictionaries" },
+        { id: "medicine", label: "Medicine & Survival" },
+        { id: "tech", label: "Tech & Engineering" },
+        { id: "maps", label: "Offline Maps" },
+      ] as t}
+        <button
+          type="button"
+          class={["cat-tab", activeTab === t.id && "active"]}
+          onclick={() => (activeTab = t.id as StoreTab)}
+        >
+          {t.label}
+        </button>
+      {/each}
+    </nav>
+
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+      <div style="display:inline-flex;gap:2px;padding:2px;background:var(--ark-bg-elev);border:1px solid var(--ark-line);border-radius:var(--ark-radius-sm)">
+        {#each [
+          { id: "all", label: "All Lang" },
+          { id: "ru", label: "RU" },
+          { id: "en", label: "EN" },
+        ] as lf}
+          <button
+            type="button"
+            class={["cat-tab", langFilter === lf.id && "active"]}
+            style="padding:3px 9px;font-size:11.5px"
+            onclick={() => (langFilter = lf.id as typeof langFilter)}
+          >
+            {lf.label}
+          </button>
+        {/each}
+      </div>
+      <input
+        bind:value={catalogQuery}
+        placeholder="Filter catalog (Python, Wiki, Med…)"
+        style="width:210px;font-size:12px"
+      />
+    </div>
+  </div>
 
   <div class="store-grid">
     {#each filteredCatalog as item}

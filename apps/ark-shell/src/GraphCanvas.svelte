@@ -253,7 +253,7 @@
     const energy = stepPhysics();
     drawCanvas();
 
-    if (energy > 0.045 || draggingNodeId !== null) {
+    if (energy > 0.08 || draggingNodeId !== null) {
       physicsAwake = true;
       rafId = requestAnimationFrame(tickLoop);
     } else {

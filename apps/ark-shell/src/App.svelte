@@ -40,10 +40,16 @@
 
   async function refreshEngine() {
     try {
-      snapshot = await invoke<EngineSnapshot>("get_engine_snapshot");
-      hardware = await invoke<HardwareTelemetry>("get_hardware_telemetry");
-      packages = await invoke<InstalledPackageRecord[]>("list_installed_packages");
-      notes = await invoke<SavedNoteSummary[]>("list_vault_notes");
+      const [snap, hw, pkgs, noteList] = await Promise.all([
+        invoke<EngineSnapshot>("get_engine_snapshot"),
+        invoke<HardwareTelemetry>("get_hardware_telemetry"),
+        invoke<InstalledPackageRecord[]>("list_installed_packages"),
+        invoke<SavedNoteSummary[]>("list_vault_notes"),
+      ]);
+      snapshot = snap;
+      hardware = hw;
+      packages = pkgs;
+      notes = noteList;
     } catch {
       // Non-Tauri browser preview fallback
     }
@@ -122,25 +128,49 @@
     };
 
     // Ensure every <input>, <select>, and <textarea> always carries a unique `name` attribute
-    // so Chromium / WebView2 DevTools never flags unnamed form controls.
+    // without re-scanning the entire DOM tree on every keystroke/animation mutation.
     let fieldSeq = 0;
-    const ensureNamedFormFields = () => {
-      const unnamed = document.querySelectorAll<HTMLElement>(
-        "input:not([name]):not([id]), select:not([name]):not([id]), textarea:not([name]):not([id])",
-      );
-      for (const el of unnamed) {
+    const tagElement = (el: HTMLElement) => {
+      if (!el.hasAttribute("name") && !el.hasAttribute("id")) {
         fieldSeq += 1;
         el.setAttribute("name", `ark-field-${fieldSeq}`);
       }
     };
-    ensureNamedFormFields();
-    const formObserver = new MutationObserver(ensureNamedFormFields);
+    const scanContainer = (root: ParentNode) => {
+      if (root instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA)$/.test(root.tagName)) {
+        tagElement(root);
+      }
+      root.querySelectorAll<HTMLElement>("input, select, textarea").forEach(tagElement);
+    };
+    scanContainer(document.body);
+    const pendingRoots = new Set<HTMLElement>();
+    let scanTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushPending = () => {
+      scanTimer = null;
+      for (const node of pendingRoots) {
+        if (node.isConnected) scanContainer(node);
+      }
+      pendingRoots.clear();
+    };
+    const formObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const added of m.addedNodes) {
+          if (added instanceof HTMLElement) {
+            pendingRoots.add(added);
+          }
+        }
+      }
+      if (pendingRoots.size > 0 && scanTimer === null) {
+        scanTimer = setTimeout(flushPending, 200);
+      }
+    });
     formObserver.observe(document.body, { childList: true, subtree: true });
 
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
       if (splashTimer) clearTimeout(splashTimer);
+      if (scanTimer) clearTimeout(scanTimer);
       formObserver.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("keydown", handleGlobalShortcuts);

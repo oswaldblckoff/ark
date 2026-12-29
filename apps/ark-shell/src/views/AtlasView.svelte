@@ -32,8 +32,8 @@
     { map_id: string; min_zoom: number; max_zoom: number; tile_format: string }[]
   >([]);
   let downloadingStarterMap = $state(false);
-  let lat = $state(40.4093);
-  let lon = $state(49.8671);
+  let lat = $state(51.4769);
+  let lon = $state(0.0005);
   let radiusKm = $state(120);
   let nearby = $state<
     {
@@ -549,7 +549,7 @@
     <details class="mount-local-details">
       <summary>Mount a custom local .pmtiles file from disk</summary>
       <div class="bar-row" style="margin-top:8px">
-        <input bind:value={mapId} placeholder="Map ID (e.g. caucasus.osm)" style="width:170px" />
+        <input bind:value={mapId} placeholder="Map ID (e.g. region.osm)" style="width:170px" />
         <input bind:value={mapPath} placeholder="Full path to local .pmtiles archive…" style="flex:1" />
         <button type="button" class="ark-btn" onclick={mountPmtiles}>
           <ArkIcon name="act-import" size={14} {motionTier} />

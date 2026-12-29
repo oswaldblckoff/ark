@@ -1662,7 +1662,7 @@ pub fn run() {
         let _ = engine.save_vault_note(
             "welcome/ark-handbook",
             "Welcome to ARK Ecosystem",
-            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:40.4093,49.8671` (Caspian Observatory).",
+            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:51.4769,0.0005` (Royal Observatory, Greenwich).",
         );
         let _ = engine.save_vault_note(
             "welcome/tiling-and-graph",

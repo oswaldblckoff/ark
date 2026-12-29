@@ -35,6 +35,8 @@
   let instantAnswer = $state<{ label: string; value: string; detail?: string } | null>(null);
   let isSearching = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let evalTimer: ReturnType<typeof setTimeout> | null = null;
+  let evalSeq = 0;
 
   const COMMANDS: CommandAction[] = [
     {
@@ -200,10 +202,12 @@
   });
 
   async function evaluateLiveInput(raw: string) {
+    const seq = ++evalSeq;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith(":") || trimmed.startsWith(">")) {
       instantAnswer = null;
       searchHits = [];
+      isSearching = false;
       return;
     }
 
@@ -216,12 +220,13 @@
           fromUnit: unitMatch[2],
           toUnit: unitMatch[3],
         });
+        if (seq !== evalSeq) return;
         instantAnswer = {
           label: `Unit Conversion (${res.category})`,
           value: res.formatted,
         };
       } catch {
-        instantAnswer = null;
+        if (seq === evalSeq) instantAnswer = null;
       }
     } else if (/[0-9]/.test(trimmed) && /^[0-9a-fxob+\-*/^().%\sA-Za-z_]+$/.test(trimmed) && /[+\-*/^()]|^0[xbo]/i.test(trimmed)) {
       try {
@@ -229,13 +234,14 @@
           "eval_scientific_calc",
           { expression: trimmed },
         );
+        if (seq !== evalSeq) return;
         instantAnswer = {
           label: "Scientific Calculator",
           value: calc.formatted,
           detail: calc.hex_int ?? undefined,
         };
       } catch {
-        instantAnswer = null;
+        if (seq === evalSeq) instantAnswer = null;
       }
     } else {
       instantAnswer = null;
@@ -244,31 +250,44 @@
     // 2. Hybrid RRF Search across all knowledge bases & Vault
     isSearching = true;
     try {
-      searchHits = await invoke<FusedSearchResult[]>("search_knowledge", {
+      const hits = await invoke<FusedSearchResult[]>("search_knowledge", {
         text: trimmed,
         mode: "hybrid",
         limit: 12,
       });
+      if (seq === evalSeq) searchHits = hits;
     } catch {
-      searchHits = [];
+      if (seq === evalSeq) searchHits = [];
     } finally {
-      isSearching = false;
+      if (seq === evalSeq) isSearching = false;
     }
   }
 
   $effect(() => {
     if (open) {
+      if (evalTimer) {
+        clearTimeout(evalTimer);
+        evalTimer = null;
+      }
+      evalSeq += 1;
       query = "";
       selectedIdx = 0;
       instantAnswer = null;
       searchHits = [];
+      isSearching = false;
       queueMicrotask(() => inputEl?.focus());
     }
   });
 
   function onInput() {
     selectedIdx = 0;
-    void evaluateLiveInput(query);
+    if (evalTimer) clearTimeout(evalTimer);
+    const snapshotQuery = query;
+    if (!snapshotQuery.trim() || snapshotQuery.trimStart().startsWith(":") || snapshotQuery.trimStart().startsWith(">")) {
+      void evaluateLiveInput(snapshotQuery);
+      return;
+    }
+    evalTimer = setTimeout(() => void evaluateLiveInput(snapshotQuery), 90);
   }
 
   async function executeSelection(inSplit = false) {
