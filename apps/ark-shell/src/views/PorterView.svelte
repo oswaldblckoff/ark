@@ -488,13 +488,13 @@
 
 <style>
   .porter-page {
+    width: 100%;
     height: 100%;
     overflow-y: auto;
-    padding: 18px 22px;
+    padding: 18px 24px 32px;
     display: grid;
     gap: 14px;
     align-content: start;
-    max-width: 860px;
   }
   .porter-hero {
     display: flex;

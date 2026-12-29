@@ -70,6 +70,8 @@
   let simMap = new Map<string, SimNode>();
   let rafId: number | null = null;
   let lastGraphSig = "";
+  // D3-style simulated annealing temperature — guarantees smooth settling with ZERO jitter!
+  let alpha = 0;
 
   function syncSimulationFromSubgraph() {
     const sig = `${subgraph.center_id}|${subgraph.nodes.map((n) => n.node_id).sort().join(",")}|${subgraph.edges.length}`;
@@ -136,34 +138,35 @@
 
     if (motionTier === "off") {
       // Settle statically without burning animation frames in Eco mode
-      for (let i = 0; i < 85; i += 1) {
+      alpha = 1.0;
+      for (let i = 0; i < 120; i += 1) {
         stepPhysics();
       }
+      alpha = 0;
+      fitAllNodes(false);
       drawCanvas();
     } else {
-      wakePhysics();
+      wakePhysics(1.0);
     }
   }
 
   /**
-   * Inertial force-directed physics step:
-   * - Coulomb node-node repulsion prevents overlap
-   * - Hooke's law edge springs pull linked neighbors together when dragging any node!
-   * - Soft center gravity keeps disconnected clusters inside view
-   * - Velocity damping gives natural organic momentum & smooth settle
+   * Softened force-directed physics with simulated annealing (`alpha` cooling):
+   * - Softened Coulomb repulsion prevents explosion when nodes overlap
+   * - Hooke's law springs pull linked clusters together smoothly
+   * - Strong velocity damping + alpha decay guarantees complete stillness in ~1.2s (0% idle CPU)
    */
   function stepPhysics(): number {
     const count = simNodes.length;
     if (count === 0) return 0;
 
-    const repulsionStrength = 6200;
-    const springRestLength = 122;
-    const springK = 0.048;
-    const centerGravity = 0.0085;
-    const damping = 0.84;
-    const maxSpeed = 24;
+    const springRestLength = count > 45 ? 105 : 122;
+    const springK = 0.036 * alpha;
+    const centerGravity = (count > 45 ? 0.0055 : 0.0085) * alpha;
+    const damping = 0.76;
+    const maxSpeed = 12;
 
-    // 1. Repulsion between all pairs
+    // 1. Softened repulsion between all pairs (never explodes at small distances)
     for (let i = 0; i < count; i += 1) {
       const a = simNodes[i];
       for (let j = i + 1; j < count; j += 1) {
@@ -177,7 +180,7 @@
           distSq = dx * dx + dy * dy;
         }
         const dist = Math.sqrt(distSq);
-        const force = repulsionStrength / distSq;
+        const force = Math.min(10, 3200 / (distSq + 700)) * alpha;
         const fx = (dx / dist) * force;
         const fy = (dy / dist) * force;
 
@@ -223,7 +226,7 @@
         n.vy = 0;
         continue;
       }
-      const pull = n.node_id === subgraph.center_id ? centerGravity * 2.2 : centerGravity;
+      const pull = n.node_id === subgraph.center_id ? centerGravity * 1.8 : centerGravity;
       n.vx -= n.x * pull;
       n.vy -= n.y * pull;
 
@@ -241,6 +244,12 @@
       totalEnergy += speed * speed;
     }
 
+    if (draggingNodeId === null) {
+      alpha *= 0.945;
+    } else {
+      alpha = Math.max(alpha, 0.18);
+    }
+
     return totalEnergy;
   }
 
@@ -248,29 +257,59 @@
     rafId = null;
     if (listMode) {
       physicsAwake = false;
+      alpha = 0;
       return;
     }
     const energy = stepPhysics();
     drawCanvas();
 
-    if (energy > 0.08 || draggingNodeId !== null) {
+    if (draggingNodeId !== null || (alpha > 0.015 && energy > 0.02)) {
       physicsAwake = true;
       rafId = requestAnimationFrame(tickLoop);
     } else {
+      alpha = 0;
+      for (const n of simNodes) {
+        n.vx = 0;
+        n.vy = 0;
+      }
       physicsAwake = false;
     }
   }
 
-  function wakePhysics() {
+  function wakePhysics(targetAlpha = 0.35) {
     if (motionTier === "off") {
+      alpha = targetAlpha;
       stepPhysics();
+      alpha = 0;
       drawCanvas();
       return;
     }
+    alpha = Math.max(alpha, targetAlpha);
     if (rafId === null && !listMode) {
       physicsAwake = true;
       rafId = requestAnimationFrame(tickLoop);
     }
+  }
+
+  function fitAllNodes(redraw = true) {
+    if (simNodes.length === 0) return;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of simNodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const spanW = Math.max(120, maxX - minX + 120);
+    const spanH = Math.max(100, maxY - minY + 100);
+    const fitZoom = Math.min(1.8, Math.max(0.28, Math.min(viewWidth / spanW, viewHeight / spanH)));
+    zoom = Number(fitZoom.toFixed(3));
+    panX = -((minX + maxX) / 2) * zoom;
+    panY = -((minY + maxY) / 2) * zoom;
+    if (redraw) drawCanvas();
   }
 
   function screenToWorld(clientX: number, clientY: number): { wx: number; wy: number } {
@@ -332,10 +371,13 @@
       }
     });
     if (motionTier === "off") {
-      for (let i = 0; i < 65; i += 1) stepPhysics();
+      alpha = 1.0;
+      for (let i = 0; i < 100; i += 1) stepPhysics();
+      alpha = 0;
+      fitAllNodes(false);
       drawCanvas();
     } else {
-      wakePhysics();
+      wakePhysics(0.9);
     }
   }
 
@@ -615,6 +657,9 @@
       </div>
 
       <div class="hud-controls">
+        <button type="button" title="Fit Entire Graph to Screen" onclick={() => fitAllNodes(true)}>
+          Fit All
+        </button>
         <button type="button" title="Zoom In" onclick={() => adjustZoom(1.2)}>+</button>
         <span class="ark-mono zoom-readout">{Math.round(zoom * 100)}%</span>
         <button type="button" title="Zoom Out" onclick={() => adjustZoom(0.83)}>−</button>

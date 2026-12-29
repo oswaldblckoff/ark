@@ -215,9 +215,16 @@
       justVerified = true;
     } catch (err) {
       const msg = String(err);
-      if (msg.toLowerCase().includes("paused by user")) {
+      const lower = msg.toLowerCase();
+      if (lower.includes("cancelled and partial file removed")) {
         isError = false;
-        status = `Paused "${manifest.name}". Partial file kept — click Resume Download anytime.`;
+        const next = { ...progressByPkg };
+        delete next[manifest.package_id];
+        progressByPkg = next;
+        status = `Cancelled "${manifest.name}" and removed partial file.`;
+      } else if (lower.includes("paused by user")) {
+        isError = false;
+        status = `Paused "${manifest.name}". Partial file kept — click Resume Download or Cancel.`;
       } else {
         isError = true;
         status = `Download failed: ${msg}`;
@@ -230,10 +237,26 @@
     }
   }
 
-  async function cancelDownload(packageId: string) {
+  async function pauseDownload(packageId: string) {
     try {
-      await invoke("cancel_overlay_download", { packageId });
+      await invoke("cancel_overlay_download", { packageId, discardPartial: false });
     } catch {}
+  }
+
+  async function cancelAndDiscardDownload(packageId: string, name?: string) {
+    try {
+      await invoke("cancel_overlay_download", { packageId, discardPartial: true });
+      if (installingId !== packageId) {
+        const next = { ...progressByPkg };
+        delete next[packageId];
+        progressByPkg = next;
+        isError = false;
+        status = `Cancelled "${name ?? packageId}" and removed partial file.`;
+      }
+    } catch (err) {
+      isError = true;
+      status = String(err);
+    }
   }
 
   async function removeInstalled(packageId: string) {
@@ -324,10 +347,25 @@
               <button
                 type="button"
                 class="ark-btn pause-btn"
-                onclick={() => cancelDownload(activeEvt.package_id)}
+                title="Pause and keep partial file to resume later"
+                onclick={() => pauseDownload(activeEvt.package_id)}
               >
                 <ArkIcon name="act-pause" size={12} {motionTier} />
                 Pause
+              </button>
+              <button
+                type="button"
+                class="ark-btn pause-btn"
+                style="color:var(--ark-danger);border-color:color-mix(in srgb, var(--ark-danger) 45%, var(--ark-line))"
+                title="Cancel download and delete partial file"
+                onclick={() =>
+                  cancelAndDiscardDownload(
+                    activeEvt.package_id,
+                    catalog.find((c) => c.package_id === activeEvt.package_id)?.name,
+                  )}
+              >
+                <ArkIcon name="ui-close" size={12} motionTier="off" />
+                Cancel
               </button>
             {/if}
           </div>
@@ -455,25 +493,48 @@
                     {fmt(evt.received_bytes)} / {fmt(evt.total_bytes)}
                     {#if evt.eta_seconds !== null} · {fmtEta(evt.eta_seconds)}{/if}
                   </span>
-                  <button
-                    type="button"
-                    class="ark-btn pause-btn"
-                    onclick={() => cancelDownload(item.package_id)}
-                  >
-                    Pause
-                  </button>
+                  <div style="display:flex;gap:5px">
+                    <button
+                      type="button"
+                      class="ark-btn pause-btn"
+                      title="Pause and keep partial file"
+                      onclick={() => pauseDownload(item.package_id)}
+                    >
+                      Pause
+                    </button>
+                    <button
+                      type="button"
+                      class="ark-btn pause-btn"
+                      style="color:var(--ark-danger)"
+                      title="Cancel download and delete partial file"
+                      onclick={() => cancelAndDiscardDownload(item.package_id, item.name)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               {:else if evt.stage === "cancelled"}
-                <button
-                  type="button"
-                  class="ark-btn-primary"
-                  style="justify-content:center;width:100%;margin-top:4px"
-                  disabled={installingId !== null}
-                  onclick={() => installPackage(item)}
-                >
-                  <ArkIcon name="act-play" size={13} {motionTier} />
-                  Resume Download ({fmt(evt.received_bytes)} saved)
-                </button>
+                <div style="display:flex;gap:6px;margin-top:4px">
+                  <button
+                    type="button"
+                    class="ark-btn-primary"
+                    style="justify-content:center;flex:1"
+                    disabled={installingId !== null}
+                    onclick={() => installPackage(item)}
+                  >
+                    <ArkIcon name="act-play" size={13} {motionTier} />
+                    Resume ({fmt(evt.received_bytes)})
+                  </button>
+                  <button
+                    type="button"
+                    class="ark-btn"
+                    style="color:var(--ark-danger)"
+                    title="Discard partial download file"
+                    onclick={() => cancelAndDiscardDownload(item.package_id, item.name)}
+                  >
+                    Cancel
+                  </button>
+                </div>
               {/if}
             </div>
           {/each}
