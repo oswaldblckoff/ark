@@ -11,6 +11,7 @@
     SearchMode,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import ArkLottie from "../components/ArkLottie.svelte";
 
   interface Props {
     packages: InstalledPackageRecord[];
@@ -502,8 +503,11 @@
                 <p class="snippet">{@html hit.snippet}</p>
               </div>
             {:else}
-              <div class="empty-box">
-                No matching documents found for “{query}”. Try switching to <b>Smart Search</b> or clearing the source filter.
+              <div class="empty-box" style="display:grid;justify-items:center;gap:8px">
+                <ArkLottie name="special-search-not-found" size={76} loop={false} {motionTier} />
+                <div>
+                  No matching documents found for “{query}”. Try switching to <b>Smart Search</b> or clearing the source filter.
+                </div>
               </div>
             {/each}
           </div>

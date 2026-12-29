@@ -7,6 +7,7 @@
     OptionalModuleId,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import ArkLottie from "../components/ArkLottie.svelte";
 
   interface Props {
     installed: InstalledPackageRecord[];
@@ -410,9 +411,12 @@
 
           {#if lanSession}
             <div class="lan-box">
-              <div>
-                <strong>Open this link on your phone / other PC (same Wi-Fi):</strong>
-                <div class="ark-mono" style="font-size:12.5px;margin-top:3px">{lanSession.pairing_url}</div>
+              <div style="display:flex;align-items:center;gap:12px">
+                <ArkLottie name="special-porter-transfer" size={56} loop={true} {motionTier} />
+                <div>
+                  <strong>Open this link on your phone / other PC (same Wi-Fi):</strong>
+                  <div class="ark-mono" style="font-size:12.5px;margin-top:3px">{lanSession.pairing_url}</div>
+                </div>
               </div>
               <div style="display:flex;gap:6px">
                 <button type="button" class="ark-btn" onclick={() => navigator.clipboard.writeText(lanSession!.pairing_url)}>

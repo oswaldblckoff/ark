@@ -14,6 +14,7 @@
     ResourceMode,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import ArkLottie from "../components/ArkLottie.svelte";
 
   interface Props {
     snapshot: EngineSnapshot | null;
@@ -52,6 +53,7 @@
   let customMirrorUrl = $state("");
   let status = $state<string | null>(null);
   let isError = $state(false);
+  let justVerified = $state(false);
 
   const installedIdSet = $derived(new Set(installed.map((p) => p.id)));
 
@@ -157,6 +159,7 @@
   async function installPackage(manifest: OverlayPackageManifest) {
     installingId = manifest.package_id;
     isError = false;
+    justVerified = false;
     progressByPkg = {
       ...progressByPkg,
       [manifest.package_id]: {
@@ -184,6 +187,7 @@
         manifest.format === "pmtiles"
           ? `Downloaded & mounted map "${manifest.name}". Open Offline Maps to explore!`
           : `Installed, verified, and indexed "${manifest.name}". Ready in Library!`;
+      justVerified = true;
     } catch (err) {
       const msg = String(err);
       if (msg.toLowerCase().includes("paused by user")) {
@@ -273,9 +277,12 @@
     {#each [progressByPkg[installingId]] as activeEvt}
       <div class="live-banner">
         <div class="live-banner-top">
-          <strong>
-            {stageLabel(activeEvt.stage)} · {catalog.find((c) => c.package_id === activeEvt.package_id)?.name ?? activeEvt.package_id}
-          </strong>
+          <div style="display:flex;align-items:center;gap:9px">
+            <ArkLottie name="special-indexing-pulse" size={28} loop={true} {motionTier} />
+            <strong>
+              {stageLabel(activeEvt.stage)} · {catalog.find((c) => c.package_id === activeEvt.package_id)?.name ?? activeEvt.package_id}
+            </strong>
+          </div>
           <div class="live-stats ark-mono">
             <span>{activeEvt.percent.toFixed(1)}%</span>
             <span>·</span>
@@ -312,7 +319,12 @@
       </div>
     {/each}
   {:else if status}
-    <div class={["status-banner", isError && "err"]}>{status}</div>
+    <div class={["status-banner", isError && "err"]} style="display:flex;align-items:center;gap:10px">
+      {#if justVerified && !isError}
+        <ArkLottie name="special-verify-success" size={32} loop={false} {motionTier} />
+      {/if}
+      <span>{status}</span>
+    </div>
   {/if}
 
   <nav class="cat-tabs" aria-label="Catalog Categories">
