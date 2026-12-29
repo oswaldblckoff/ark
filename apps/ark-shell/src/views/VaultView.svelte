@@ -3,6 +3,7 @@
   import { workspaceStore } from "../lib/workspace.svelte";
   import type { MotionTier, SavedNoteSummary, TrashedNoteSummary } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import FolderTreeNode, { type TreeBranch } from "../components/FolderTreeNode.svelte";
 
   interface Props {
     initialNotePath?: string;
@@ -15,21 +16,157 @@
 
   let sideMode = $state<"active" | "trash">("active");
   let trashedNotes = $state<TrashedNoteSummary[]>([]);
+  let folders = $state<string[]>([]);
+  let expandedFolders = $state<Set<string>>(new Set(["welcome"]));
+  let activeFolder = $state<string>("");
+  let noteSearch = $state("");
 
-  let notePath = $state("ideas/field-note");
+  let showNewFolderBox = $state(false);
+  let newFolderName = $state("");
+
+  let currentEntryPath = $state<string>("");
+  let noteFolder = $state<string>("");
+  let noteSlug = $state("field-note");
   let noteTitle = $state("New Field Note");
-  let noteBody = $state("# Key Observations\n\nLink any knowledge concept using [[Welcome to ARK Ecosystem]].");
+  let noteBody = $state(
+    "# Key Observations\n\nLink any concept or note using [[Welcome to ARK Ecosystem]].",
+  );
   let clipUrl = $state("");
   let status = $state<string | null>(null);
 
-  async function refreshTrash() {
+  function extractFolderAndSlug(entryPath: string): { folder: string; slug: string } {
+    const clean = entryPath.replace(/^notes\//, "").replace(/^clips\//, "").replace(/\.md$/i, "");
+    const lastSlash = clean.lastIndexOf("/");
+    if (lastSlash === -1) return { folder: "", slug: clean };
+    return { folder: clean.slice(0, lastSlash), slug: clean.slice(lastSlash + 1) };
+  }
+
+  // Build recursive folder tree merging explicit empty folders & every note's directory path
+  const treeData = $derived.by<{ branches: TreeBranch[]; rootNotes: SavedNoteSummary[] }>(() => {
+    const needle = noteSearch.trim().toLowerCase();
+    const visibleNotes = needle
+      ? notes.filter(
+          (n) =>
+            n.title.toLowerCase().includes(needle) ||
+            n.entry_path.toLowerCase().includes(needle),
+        )
+      : notes;
+
+    const branchMap = new Map<string, TreeBranch>();
+    const ensureBranch = (path: string): TreeBranch => {
+      const existing = branchMap.get(path);
+      if (existing) return existing;
+      const parts = path.split("/");
+      const branch: TreeBranch = {
+        path,
+        name: parts[parts.length - 1],
+        children: [],
+        notes: [],
+      };
+      branchMap.set(path, branch);
+      if (parts.length > 1) {
+        const parentPath = parts.slice(0, -1).join("/");
+        const parent = ensureBranch(parentPath);
+        if (!parent.children.some((c) => c.path === path)) {
+          parent.children.push(branch);
+        }
+      }
+      return branch;
+    };
+
+    for (const f of folders) {
+      if (f) ensureBranch(f);
+    }
+
+    const rootNotes: SavedNoteSummary[] = [];
+    for (const n of visibleNotes) {
+      if (n.kind === "clip" || n.entry_path.startsWith("clips/")) {
+        const clipsBranch = ensureBranch("clips");
+        clipsBranch.notes.push(n);
+        continue;
+      }
+      const { folder } = extractFolderAndSlug(n.entry_path);
+      if (!folder) {
+        rootNotes.push(n);
+      } else {
+        ensureBranch(folder).notes.push(n);
+      }
+    }
+
+    const sortBranch = (b: TreeBranch) => {
+      b.children.sort((a, c) => a.name.localeCompare(c.name));
+      b.notes.sort((a, c) => a.title.localeCompare(c.title));
+      b.children.forEach(sortBranch);
+    };
+
+    const topBranches = Array.from(branchMap.values()).filter((b) => !b.path.includes("/"));
+    topBranches.sort((a, c) => a.name.localeCompare(c.name));
+    topBranches.forEach(sortBranch);
+
+    return { branches: topBranches, rootNotes };
+  });
+
+  async function refreshFoldersAndTrash() {
     try {
+      folders = await invoke<string[]>("list_vault_folders_cmd");
       trashedNotes = await invoke<TrashedNoteSummary[]>("list_vault_trash");
     } catch {}
   }
 
+  function toggleFolder(folderPath: string) {
+    const next = new Set(expandedFolders);
+    if (next.has(folderPath)) next.delete(folderPath);
+    else next.add(folderPath);
+    expandedFolders = next;
+  }
+
+  async function createNestedFolder() {
+    const raw = newFolderName.trim().replace(/^\/+|\/+$/g, "");
+    if (!raw) return;
+    const fullPath = activeFolder && !raw.includes("/") ? `${activeFolder}/${raw}` : raw;
+    try {
+      const created = await invoke<string>("create_vault_folder_cmd", {
+        folderRelPath: fullPath,
+      });
+      await refreshFoldersAndTrash();
+      const nextExpanded = new Set(expandedFolders);
+      const parts = created.split("/");
+      let acc = "";
+      for (const p of parts) {
+        acc = acc ? `${acc}/${p}` : p;
+        nextExpanded.add(acc);
+      }
+      expandedFolders = nextExpanded;
+      activeFolder = created;
+      newFolderName = "";
+      showNewFolderBox = false;
+      status = `Created folder "${created}"`;
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
+  async function deleteFolder(folderPath: string) {
+    try {
+      const movedCount = await invoke<number>("delete_vault_folder_cmd", {
+        folderRelPath: folderPath,
+      });
+      if (activeFolder === folderPath || activeFolder.startsWith(`${folderPath}/`)) {
+        activeFolder = "";
+      }
+      await onRefreshEngine();
+      await refreshFoldersAndTrash();
+      status = `Deleted folder "${folderPath}" (${movedCount} note(s) moved safely to Trash).`;
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
   async function selectNote(item: SavedNoteSummary) {
-    notePath = item.entry_path.replace(/^notes\//, "").replace(/\.md$/i, "");
+    currentEntryPath = item.entry_path;
+    const parsed = extractFolderAndSlug(item.entry_path);
+    noteFolder = item.entry_path.startsWith("clips/") ? "clips" : parsed.folder;
+    noteSlug = parsed.slug;
     noteTitle = item.title;
     try {
       noteBody = await invoke<string>("read_vault_note_raw", { entryPath: item.entry_path });
@@ -41,22 +178,52 @@
 
   function startNewNote() {
     sideMode = "active";
-    notePath = `idea-${Date.now().toString(36).slice(-4)}`;
+    currentEntryPath = "";
+    noteFolder = activeFolder;
+    noteSlug = `note-${Date.now().toString(36).slice(-4)}`;
     noteTitle = "Untitled Note";
     noteBody = "";
-    status = null;
+    status = activeFolder ? `New note inside folder "${activeFolder}"` : "New root note";
   }
 
   async function saveNote() {
     if (!noteTitle.trim()) return;
+    const cleanSlug = (noteSlug.trim() || "untitled").replace(/^\/+|\/+$/g, "");
+    const relPath = noteFolder ? `${noteFolder}/${cleanSlug}` : cleanSlug;
     try {
       const saved = await invoke<SavedNoteSummary>("save_vault_note", {
-        noteRelPath: notePath.trim() || "untitled",
+        noteRelPath: relPath,
         title: noteTitle.trim(),
         markdownBody: noteBody,
       });
+      currentEntryPath = saved.entry_path;
       await onRefreshEngine();
-      status = `Saved & indexed ${saved.entry_path}`;
+      await refreshFoldersAndTrash();
+      status = `Saved & indexed "${saved.entry_path}"`;
+    } catch (err) {
+      status = String(err);
+    }
+  }
+
+  async function moveCurrentNoteToFolder(targetFolder: string) {
+    noteFolder = targetFolder;
+    if (!currentEntryPath || currentEntryPath.startsWith("clips/")) return;
+    const cleanSlug = (noteSlug.trim() || "untitled").replace(/^\/+|\/+$/g, "");
+    const dstRel = targetFolder ? `${targetFolder}/${cleanSlug}` : cleanSlug;
+    try {
+      const moved = await invoke<SavedNoteSummary>("move_vault_note_cmd", {
+        fromEntryPath: currentEntryPath,
+        toRelPath: dstRel,
+      });
+      currentEntryPath = moved.entry_path;
+      if (targetFolder) {
+        const nextExpanded = new Set(expandedFolders);
+        nextExpanded.add(targetFolder);
+        expandedFolders = nextExpanded;
+      }
+      await onRefreshEngine();
+      await refreshFoldersAndTrash();
+      status = `Moved note to "${moved.entry_path}"`;
     } catch (err) {
       status = String(err);
     }
@@ -65,9 +232,10 @@
   async function moveToTrash(entryPath: string) {
     try {
       await invoke("delete_vault_note", { entryPath });
+      if (currentEntryPath === entryPath) currentEntryPath = "";
       await onRefreshEngine();
-      await refreshTrash();
-      status = `Moved "${entryPath}" to Trash (can be restored anytime).`;
+      await refreshFoldersAndTrash();
+      status = `Moved "${entryPath}" to Trash (restorable anytime).`;
     } catch (err) {
       status = String(err);
     }
@@ -77,7 +245,7 @@
     try {
       const restored = await invoke<SavedNoteSummary>("restore_vault_trash_item", { trashId });
       await onRefreshEngine();
-      await refreshTrash();
+      await refreshFoldersAndTrash();
       status = `Restored "${restored.title}" from Trash.`;
       await selectNote(restored);
       sideMode = "active";
@@ -89,7 +257,7 @@
   async function purgeFromTrash(trashId: string) {
     try {
       await invoke("purge_vault_trash_item", { trashId });
-      await refreshTrash();
+      await refreshFoldersAndTrash();
       status = "Permanently deleted item from Trash.";
     } catch (err) {
       status = String(err);
@@ -99,7 +267,7 @@
   async function emptyAllTrash() {
     try {
       const count = await invoke<number>("empty_vault_trash_cmd");
-      await refreshTrash();
+      await refreshFoldersAndTrash();
       status = `Emptied Trash (${count} item(s) permanently removed).`;
     } catch (err) {
       status = String(err);
@@ -115,6 +283,7 @@
       });
       clipUrl = "";
       await onRefreshEngine();
+      await refreshFoldersAndTrash();
       status = `Clipped "${clipped.title}" offline`;
       workspaceStore.openDocument("ark:pkg:user.vault", clipped.entry_path, clipped.title, "split");
     } catch (err) {
@@ -123,7 +292,7 @@
   }
 
   $effect(() => {
-    void refreshTrash();
+    void refreshFoldersAndTrash();
     if (initialNotePath) {
       const match = notes.find((n) => n.entry_path === initialNotePath);
       if (match) void selectNote(match);
@@ -139,7 +308,7 @@
         class={["side-tab", sideMode === "active" && "active"]}
         onclick={() => (sideMode = "active")}
       >
-        <ArkIcon name="src-note" size={14} {motionTier} />
+        <ArkIcon name="src-note" size={13} {motionTier} />
         Notes ({notes.length})
       </button>
       <button
@@ -147,72 +316,118 @@
         class={["side-tab", sideMode === "trash" && "active"]}
         onclick={() => {
           sideMode = "trash";
-          void refreshTrash();
+          void refreshFoldersAndTrash();
         }}
       >
-        <ArkIcon name="ui-trash" size={14} {motionTier} />
+        <ArkIcon name="ui-trash" size={13} {motionTier} />
         Trash ({trashedNotes.length})
-      </button>
-      <button type="button" class="ark-btn" title="New Note" onclick={startNewNote}>
-        <ArkIcon name="ui-plus" size={14} {motionTier} />
       </button>
     </div>
 
     {#if sideMode === "active"}
+      <div class="tree-toolbar">
+        <button
+          type="button"
+          class="ark-btn"
+          style="flex:1;justify-content:center;font-size:11.5px"
+          title="Create a new note inside the selected folder"
+          onclick={startNewNote}
+        >
+          <ArkIcon name="ui-plus" size={13} {motionTier} />
+          Note
+        </button>
+        <button
+          type="button"
+          class="ark-btn"
+          style="flex:1;justify-content:center;font-size:11.5px"
+          title="Create a new folder or nested subfolder (e.g. a/b)"
+          onclick={() => (showNewFolderBox = !showNewFolderBox)}
+        >
+          <ArkIcon name="nav-vault" size={13} {motionTier} />
+          Folder
+        </button>
+      </div>
+
+      {#if showNewFolderBox}
+        <div class="new-folder-box">
+          <input
+            bind:value={newFolderName}
+            onkeydown={(e) => e.key === "Enter" && createNestedFolder()}
+            placeholder={activeFolder ? `Subfolder in ${activeFolder}/…` : "e.g. projects/hardware"}
+            style="flex:1;font-size:12px"
+          />
+          <button type="button" class="ark-btn-primary" onclick={createNestedFolder}>
+            Create
+          </button>
+        </div>
+      {/if}
+
+      <input
+        bind:value={noteSearch}
+        placeholder="Filter notes & folders…"
+        style="font-size:12px"
+      />
+
+      <div class="tree-scroll">
+        <button
+          type="button"
+          class={["root-reset-row", activeFolder === "" && "selected"]}
+          onclick={() => (activeFolder = "")}
+        >
+          <ArkIcon name="nav-library" size={12} {motionTier} />
+          <span>Root / All Vault</span>
+        </button>
+
+        {#each treeData.branches as branch (branch.path)}
+          <FolderTreeNode
+            node={branch}
+            {activeFolder}
+            activeNotePath={currentEntryPath}
+            expandedSet={expandedFolders}
+            {motionTier}
+            onToggleFolder={toggleFolder}
+            onSelectFolder={(p) => (activeFolder = p)}
+            onSelectNote={selectNote}
+            onOpenNoteSplit={(n) =>
+              workspaceStore.openDocument("ark:pkg:user.vault", n.entry_path, n.title, "split")}
+            onTrashNote={moveToTrash}
+            onDeleteFolder={deleteFolder}
+          />
+        {/each}
+
+        {#each treeData.rootNotes as item (item.entry_path)}
+          <div class={["root-note-row", currentEntryPath === item.entry_path && "active"]}>
+            <button type="button" class="note-pick" onclick={() => selectNote(item)}>
+              <ArkIcon name="src-note" size={13} {motionTier} />
+              <span class="n-title">{item.title}</span>
+            </button>
+            <button
+              type="button"
+              class="row-del"
+              title="Move to Trash"
+              onclick={() => moveToTrash(item.entry_path)}
+            >
+              <ArkIcon name="ui-trash" size={12} motionTier="off" />
+            </button>
+          </div>
+        {/each}
+      </div>
+
       <div class="clip-bar">
         <input
           bind:value={clipUrl}
           onkeydown={(e) => e.key === "Enter" && clipWebPage()}
-          placeholder="https://… Web Clipper"
+          placeholder="Clip URL offline (https://…)"
+          style="font-size:11.5px"
         />
         <button type="button" class="ark-btn" title="Save Web Page Offline" onclick={clipWebPage}>
-          <ArkIcon name="act-clip-web" size={15} {motionTier} />
+          <ArkIcon name="act-clip-web" size={14} {motionTier} />
         </button>
-      </div>
-
-      <div class="notes-list">
-        {#each notes as item}
-          <div class="note-row">
-            <button type="button" class="note-pick" onclick={() => selectNote(item)}>
-              <ArkIcon
-                name={item.kind === "clip" ? "src-webclip" : "src-note"}
-                size={16}
-                {motionTier}
-              />
-              <div class="note-meta">
-                <strong>{item.title}</strong>
-                <span class="ark-mono">{item.entry_path} · {item.outgoing_link_count} links</span>
-              </div>
-            </button>
-            <button
-              type="button"
-              title="Open Rendered Note (Shift+Click to split)"
-              onclick={(e) =>
-                workspaceStore.openDocument(
-                  "ark:pkg:user.vault",
-                  item.entry_path,
-                  item.title,
-                  e.shiftKey ? "split" : "current",
-                )}
-            >
-              <ArkIcon name="src-book" size={14} {motionTier} />
-            </button>
-            <button
-              type="button"
-              title="Move to Trash"
-              onclick={() => moveToTrash(item.entry_path)}
-            >
-              <ArkIcon name="ui-trash" size={14} {motionTier} />
-            </button>
-          </div>
-        {:else}
-          <p class="empty-msg">Vault is empty. Click + to create a note.</p>
-        {/each}
       </div>
     {:else}
       {#if trashedNotes.length > 0}
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px">
-          <span style="color:var(--ark-ink-muted)">Deleted notes stay safe here</span>
+          <span style="color:var(--ark-ink-muted)">Deleted items stay safe here</span>
           <button
             type="button"
             class="ark-btn"
@@ -224,15 +439,14 @@
         </div>
       {/if}
 
-      <div class="notes-list">
+      <div class="tree-scroll">
         {#each trashedNotes as tr}
-          <div class="note-row">
-            <div class="note-pick" style="display:flex;align-items:center;gap:7px">
-              <ArkIcon name="src-note" size={15} {motionTier} />
-              <div class="note-meta">
-                <strong>{tr.title}</strong>
-                <span class="ark-mono">{tr.original_entry_path}</span>
-              </div>
+          <div class="trash-row">
+            <div style="flex:1;min-width:0">
+              <strong style="display:block;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{tr.title}</strong>
+              <span class="ark-mono" style="font-size:10px;color:var(--ark-ink-muted)">
+                {tr.original_entry_path}
+              </span>
             </div>
             <button
               type="button"
@@ -260,32 +474,51 @@
 
   <section class="editor-pane">
     <div class="editor-top">
-      <input bind:value={notePath} class="ark-mono" placeholder="folder/slug" style="width:185px" />
+      <select
+        title="Folder location (select to move note)"
+        value={noteFolder}
+        onchange={(e) =>
+          moveCurrentNoteToFolder((e.currentTarget as HTMLSelectElement).value)}
+        style="max-width:170px;font-size:12px"
+      >
+        <option value="">/ (root)</option>
+        {#each folders as f}
+          <option value={f}>/{f}</option>
+        {/each}
+      </select>
+
+      <input bind:value={noteSlug} class="ark-mono" placeholder="slug" style="width:130px;font-size:12px" />
       <input bind:value={noteTitle} placeholder="Note Title" style="flex:1;font-weight:650" />
+
       <button type="button" class="ark-btn-primary" onclick={saveNote}>
-        <ArkIcon name="ui-check" size={15} {motionTier} />
-        Save &amp; Index
+        <ArkIcon name="ui-check" size={14} {motionTier} />
+        Save
       </button>
       <button
         type="button"
         class="ark-btn"
-        title="Open Rendered Reader Side-by-Side (Clickable [[WikiLinks]]!)"
+        title="Open Rendered Reader Side-by-Side (Clickable [[WikiLinks]])"
         onclick={async () => {
           await saveNote();
-          const clean = notePath.trim().replace(/\.md$/i, "");
-          const normalized = clean.startsWith("notes/") ? `${clean}.md` : `notes/${clean}.md`;
-          workspaceStore.openDocument("ark:pkg:user.vault", normalized, noteTitle, "split");
+          if (currentEntryPath) {
+            workspaceStore.openDocument(
+              "ark:pkg:user.vault",
+              currentEntryPath,
+              noteTitle,
+              "split",
+            );
+          }
         }}
       >
-        <ArkIcon name="ui-sidebar" size={15} {motionTier} />
-        Read &amp; Follow Links
+        <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+        Preview
       </button>
     </div>
 
     <textarea
       bind:value={noteBody}
       class="md-area ark-mono"
-      placeholder="Write Markdown notes. Use [[Concept Title]] or [Label](other-note.md) — click 'Read & Follow Links' to navigate them!"
+      placeholder="Write Markdown notes. Connect any topic or offline article with [[Topic Title]] or [Label](other.md) — click Preview to follow links."
     ></textarea>
 
     {#if status}
@@ -304,26 +537,32 @@
   .notes-sidebar {
     border-right: 1px solid var(--ark-line);
     background: var(--ark-bg-elev);
-    padding: 11px;
+    padding: 10px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    overflow-y: auto;
+    gap: 8px;
+    overflow: hidden;
   }
   .side-tabs,
+  .tree-toolbar,
+  .new-folder-box,
   .clip-bar,
   .editor-top {
     display: flex;
     align-items: center;
     gap: 5px;
+    flex-wrap: wrap;
+  }
+  .clip-bar {
+    flex-wrap: nowrap;
   }
   .side-tab {
     flex: 1;
     justify-content: center;
-    font-size: 12px;
+    font-size: 11.5px;
     border: 1px solid var(--ark-line);
     background: var(--ark-bg-card);
-    padding: 5px 7px;
+    padding: 5px 6px;
   }
   .side-tab.active {
     background: var(--ark-accent);
@@ -331,45 +570,65 @@
     border-color: var(--ark-accent);
     font-weight: 600;
   }
-  .clip-bar input {
+  .tree-scroll {
     flex: 1;
-    min-width: 0;
-  }
-  .notes-list {
+    overflow-y: auto;
     display: grid;
-    gap: 5px;
+    align-content: start;
+    gap: 2px;
   }
-  .note-row {
+  .root-reset-row {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+    border-radius: var(--ark-radius-sm);
+  }
+  .root-reset-row.selected {
+    background: color-mix(in srgb, var(--ark-accent) 10%, var(--ark-bg-card));
+    color: var(--ark-ink);
+    font-weight: 600;
+  }
+  .root-note-row,
+  .trash-row {
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 4px 6px;
-    background: var(--ark-bg-card);
-    border: 1px solid var(--ark-line);
+    gap: 4px;
+    padding: 3px 6px;
     border-radius: var(--ark-radius-sm);
+  }
+  .root-note-row.active {
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line-strong);
   }
   .note-pick {
     flex: 1;
     min-width: 0;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 3px 4px;
+    font-size: 12.2px;
     text-align: left;
-    padding: 4px;
   }
-  .note-meta {
-    display: grid;
-    min-width: 0;
-  }
-  .note-meta strong {
-    font-size: 12.5px;
+  .n-title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .note-meta span {
-    font-size: 10.5px;
+  .row-del {
+    padding: 3px;
     color: var(--ark-ink-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    opacity: 0.6;
+  }
+  .row-del:hover {
+    color: var(--ark-danger);
+    opacity: 1;
+  }
+  .clip-bar input {
+    flex: 1;
+    min-width: 0;
   }
   .empty-msg {
     font-size: 12px;
@@ -389,7 +648,7 @@
     width: 100%;
     resize: none;
     padding: 14px;
-    line-height: 1.6;
+    line-height: 1.62;
     font-size: 13.5px;
   }
   .status-bar {
@@ -401,7 +660,7 @@
       grid-template-columns: 1fr;
     }
     .notes-sidebar {
-      max-height: 210px;
+      max-height: 230px;
       border-right: 0;
       border-bottom: 1px solid var(--ark-line);
     }

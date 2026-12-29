@@ -502,4 +502,239 @@ impl PersonalVault {
             .map_err(|e| ArkError::CatalogFailure(format!("delete_note failed: {e}")))?;
         Ok(())
     }
+
+    fn normalize_folder_rel(folder_rel_path: &str) -> Result<String, ArkError> {
+        let cleaned = folder_rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_owned();
+        let without_prefix = cleaned
+            .strip_prefix("notes/")
+            .unwrap_or(&cleaned)
+            .trim_matches('/');
+        if without_prefix.is_empty() {
+            return Err(ArkError::InvalidManifest(
+                "folder path must not be empty".into(),
+            ));
+        }
+        let vpath = VirtualPath::parse(&format!("notes/{without_prefix}"))?;
+        Ok(vpath
+            .as_str()
+            .strip_prefix("notes/")
+            .unwrap_or(without_prefix)
+            .to_owned())
+    }
+
+    /// Creates a nested folder inside `notes/` (e.g. `projects/hardware/esp32`).
+    pub fn create_folder(&self, folder_rel_path: &str) -> Result<String, ArkError> {
+        let rel = Self::normalize_folder_rel(folder_rel_path)?;
+        let target = self.content_dir.join("notes").join(&rel);
+        fs::create_dir_all(&target)?;
+        Ok(rel)
+    }
+
+    /// Recursively lists all folders inside `notes/` as sorted forward-slash relative paths.
+    pub fn list_folders(&self) -> Result<Vec<String>, ArkError> {
+        fn walk_dirs(root: &std::path::Path, current: &std::path::Path, out: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(current) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    let rel_str = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if !rel_str.is_empty() && !rel_str.starts_with('.') {
+                        out.push(rel_str);
+                        walk_dirs(root, &path, out);
+                    }
+                }
+            }
+        }
+
+        let notes_root = self.content_dir.join("notes");
+        fs::create_dir_all(&notes_root)?;
+        let mut folders = Vec::new();
+        walk_dirs(&notes_root, &notes_root, &mut folders);
+        folders.sort();
+        folders.dedup();
+        Ok(folders)
+    }
+
+    /// Moves/renames a note safely across nested folders while preserving SQLite links and metadata.
+    pub fn move_note(
+        &self,
+        from_entry_path: &str,
+        to_rel_path: &str,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let src_vpath = VirtualPath::parse(from_entry_path.trim().trim_start_matches('/'))?;
+        let src_full = self.content_dir.join(src_vpath.as_str());
+        if !src_full.exists() {
+            return Err(ArkError::EntryNotFound {
+                package: "ark:pkg:user.vault".into(),
+                path: src_vpath.as_str().to_owned(),
+            });
+        }
+
+        let trimmed = to_rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_owned();
+        let prefixed = if trimmed.starts_with("notes/") {
+            trimmed
+        } else {
+            format!("notes/{trimmed}")
+        };
+        let with_ext = if prefixed.to_ascii_lowercase().ends_with(".md") {
+            prefixed
+        } else {
+            format!("{prefixed}.md")
+        };
+        let dst_vpath = VirtualPath::parse(&with_ext)?;
+        if src_vpath.as_str() == dst_vpath.as_str() {
+            let guard = self
+                .conn
+                .lock()
+                .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+            let (title, kind, source_url, updated_unix): (String, String, Option<String>, i64) =
+                guard
+                    .query_row(
+                        "SELECT title, kind, source_url, updated_unix FROM vault_notes WHERE entry_path = ?1",
+                        params![src_vpath.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|_| ArkError::EntryNotFound {
+                        package: "ark:pkg:user.vault".into(),
+                        path: src_vpath.as_str().to_owned(),
+                    })?;
+            return Ok(SavedNoteSummary {
+                entry_path: src_vpath.as_str().to_owned(),
+                title,
+                kind,
+                source_url,
+                updated_unix: u64::try_from(updated_unix).unwrap_or(0),
+                outgoing_link_count: 0,
+            });
+        }
+
+        let dst_full = self.content_dir.join(dst_vpath.as_str());
+        if let Some(parent) = dst_full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&src_full, &dst_full)?;
+
+        let (title, kind, source_url): (String, String, Option<String>) = {
+            let guard = self
+                .conn
+                .lock()
+                .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+            let meta = guard
+                .query_row(
+                    "SELECT title, kind, source_url FROM vault_notes WHERE entry_path = ?1",
+                    params![src_vpath.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap_or_else(|_| (dst_vpath.as_str().to_owned(), "note".to_owned(), None));
+            let _ = guard.execute(
+                "DELETE FROM vault_notes WHERE entry_path = ?1",
+                params![src_vpath.as_str()],
+            );
+            meta
+        };
+
+        let raw = fs::read_to_string(&dst_full).unwrap_or_default();
+        let links = extract_markdown_links(&raw);
+        let updated_unix = now_unix_secs();
+        self.record_vault_entry(
+            dst_vpath.as_str(),
+            &title,
+            &kind,
+            source_url.as_deref(),
+            updated_unix,
+            &links,
+        )?;
+
+        Ok(SavedNoteSummary {
+            entry_path: dst_vpath.as_str().to_owned(),
+            title,
+            kind,
+            source_url,
+            updated_unix,
+            outgoing_link_count: links.len(),
+        })
+    }
+
+    /// Safely deletes a nested folder under `notes/` by moving every contained note into Trash first.
+    pub fn delete_folder(&self, folder_rel_path: &str) -> Result<usize, ArkError> {
+        let rel = Self::normalize_folder_rel(folder_rel_path)?;
+        let prefix = format!("notes/{rel}/");
+        let notes_in_folder: Vec<String> = self
+            .list_notes()?
+            .into_iter()
+            .filter(|n| n.entry_path.starts_with(&prefix))
+            .map(|n| n.entry_path)
+            .collect();
+
+        let mut trashed_count = 0usize;
+        for entry_path in notes_in_folder {
+            if self.trash_note(&entry_path).is_ok() {
+                trashed_count += 1;
+            }
+        }
+
+        let target = self.content_dir.join("notes").join(&rel);
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        Ok(trashed_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manages_nested_folders_moves_notes_and_trashes_folder_safely() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ark_vault_nested_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let vault = PersonalVault::open(&tmp).expect("open vault");
+
+        let created = vault
+            .create_folder("projects/hardware/esp32")
+            .expect("create nested folder");
+        assert_eq!(created, "projects/hardware/esp32");
+
+        let note = vault
+            .save_note("drafts/pinout", "ESP32 Pinout", "Links to [[Power]].")
+            .expect("save note");
+        let moved = vault
+            .move_note(&note.entry_path, "projects/hardware/esp32/pinout")
+            .expect("move note into nested folder");
+        assert_eq!(moved.entry_path, "notes/projects/hardware/esp32/pinout.md");
+
+        let folders = vault.list_folders().expect("list folders");
+        assert!(folders.contains(&"projects".to_owned()));
+        assert!(folders.contains(&"projects/hardware".to_owned()));
+        assert!(folders.contains(&"projects/hardware/esp32".to_owned()));
+
+        let trashed_count = vault.delete_folder("projects").expect("delete folder");
+        assert_eq!(trashed_count, 1);
+        assert!(vault.list_notes().expect("list notes").is_empty());
+        assert_eq!(vault.list_trashed_notes().expect("list trash").len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

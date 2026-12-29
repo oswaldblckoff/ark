@@ -44,7 +44,16 @@ export interface EngineSnapshot {
   mirror_catalog_count: number;
   vault_enabled: boolean;
   micro_format_version: number;
+  data_root_path?: string | null;
   budget_report: BudgetReport;
+}
+
+export interface WorkspaceStorageInfo {
+  current_data_dir: string;
+  default_data_dir: string;
+  is_custom: boolean;
+  pointer_file_path: string;
+  free_disk_bytes: number;
 }
 
 export interface HardwareTelemetry {

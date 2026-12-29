@@ -451,12 +451,12 @@ mod tests {
             "file:///E:/offline-usb/devdocs_en_rust.zim"
         );
 
-        // Import generation 3 update and verify custom mirror survives feed refresh
-        let gen3 = r#"{
+        // Import generation 4 update and verify custom mirror survives feed refresh
+        let gen4 = r#"{
             "feed_id": "ark.official.seed",
             "feed_name": "ARK Curated Open Knowledge Mirrors",
-            "generation": 3,
-            "updated_at": "2026-12-27T00:00:00Z",
+            "generation": 4,
+            "updated_at": "2026-12-30T00:00:00Z",
             "packages": [{
                 "schema_version": 1,
                 "package_id": "ark:pkg:kiwix.devdocs.rust",
@@ -482,19 +482,19 @@ mod tests {
             }]
         }"#;
         store
-            .import_feed_json(gen3, None)
-            .expect("gen 3 feed imports");
+            .import_feed_json(gen4, None)
+            .expect("gen 4 feed imports");
 
-        let after_gen3 = store.list_packages(Some("computing")).expect("list");
-        let updated_rust = after_gen3
+        let after_gen4 = store.list_packages(Some("computing")).expect("list");
+        let updated_rust = after_gen4
             .iter()
             .find(|p| p.package_id == devdocs)
             .expect("rust devdocs");
         assert_eq!(updated_rust.version, "2026-11");
         assert_eq!(updated_rust.mirrors.len(), 2);
 
-        // Attempting to replay older generation 2 must fail with rollback protection!
-        let replay_gen2 = default_seed_feed_json();
-        assert!(store.import_feed_json(replay_gen2, None).is_err());
+        // Attempting to replay older generation 3 must fail with rollback protection!
+        let replay_gen3 = default_seed_feed_json();
+        assert!(store.import_feed_json(replay_gen3, None).is_err());
     }
 }

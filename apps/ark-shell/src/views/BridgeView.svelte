@@ -12,15 +12,79 @@
 
   let { snapshot, notes, motionTier, onOpenOmnibar }: Props = $props();
 
-  const TILES: { kind: ViewKind; title: string; sub: string; icon: string }[] = [
-    { kind: "library", title: "Library", sub: "ZIM · EPUB · PDF · Markdown", icon: "nav-library" },
-    { kind: "atlas", title: "Atlas & Maps", sub: "Graph & PMTiles Vector Maps", icon: "nav-atlas" },
-    { kind: "vault", title: "Vault & Clipper", sub: "Notes · [[Backlinks]] · Web Clips", icon: "nav-vault" },
-    { kind: "learn", title: "ARK Learn", sub: "FSRS-4.5 Cards & Offline Courses", icon: "nav-learn" },
-    { kind: "toolbox", title: "Toolbox", sub: "Calc · Units · Cyber · Field Ref", icon: "nav-toolbox" },
-    { kind: "packages", title: "Packages", sub: "Mirrors & Resource Budget Bar", icon: "nav-packages" },
-    { kind: "porter", title: "ARK Porter", sub: "USB · Wi-Fi QR · ESP32 .arkmicro", icon: "nav-porter" },
-    { kind: "settings", title: "Appearance", sub: "Profiles · Themes · JSON Dotfiles", icon: "nav-settings" },
+  interface HubGroup {
+    title: string;
+    subtitle: string;
+    tiles: { kind: ViewKind; title: string; sub: string; icon: string }[];
+  }
+
+  const HUB_GROUPS: HubGroup[] = [
+    {
+      title: "Knowledge",
+      subtitle: "Read, write, and connect everything in one place",
+      tiles: [
+        {
+          kind: "library",
+          title: "Library",
+          sub: "Search & browse all notes, books, and wikis",
+          icon: "nav-library",
+        },
+        {
+          kind: "vault",
+          title: "Vault & Folders",
+          sub: "Nested Markdown notes, backlinks & web clips",
+          icon: "nav-vault",
+        },
+        {
+          kind: "atlas",
+          title: "Atlas & Maps",
+          sub: "Living physics graph & offline vector maps",
+          icon: "nav-atlas",
+        },
+      ],
+    },
+    {
+      title: "Study & Tools",
+      subtitle: "Active learning and offline utilities",
+      tiles: [
+        {
+          kind: "learn",
+          title: "ARK Learn",
+          sub: "Spaced-repetition flashcards & courses",
+          icon: "nav-learn",
+        },
+        {
+          kind: "toolbox",
+          title: "Mini-Apps Toolbox",
+          sub: "Calculator, unit converter, crypto & reference",
+          icon: "nav-toolbox",
+        },
+      ],
+    },
+    {
+      title: "System & Sync",
+      subtitle: "Get archives, transfer to devices, and pick your storage folder",
+      tiles: [
+        {
+          kind: "packages",
+          title: "Catalog & Downloads",
+          sub: "Download Wikipedia, docs & offline maps",
+          icon: "nav-packages",
+        },
+        {
+          kind: "porter",
+          title: "ARK Porter",
+          sub: "Step-by-step transfer to USB, Phone, or ESP32",
+          icon: "nav-porter",
+        },
+        {
+          kind: "settings",
+          title: "Settings & Storage",
+          sub: "External data folder, themes & reading style",
+          icon: "nav-settings",
+        },
+      ],
+    },
   ];
 
   function launch(e: MouseEvent, kind: ViewKind) {
@@ -38,7 +102,7 @@
   <div class="bridge-inner">
     <div class="hero">
       <div class="hero-mark">
-        <ArkIcon name="logo-mark" size={44} {motionTier} />
+        <ArkIcon name="logo-mark" size={42} {motionTier} />
       </div>
       <h1>ARK</h1>
       <p class="tagline">Preserve. Connect. Explore.</p>
@@ -46,7 +110,7 @@
 
     <button type="button" class="hero-search" onclick={onOpenOmnibar}>
       <ArkIcon name="act-search" size={18} {motionTier} />
-      <span>Search civilization archives, compute expressions, or run :commands…</span>
+      <span>Search your notes &amp; archives, calculate, or run commands…</span>
       <kbd>Ctrl K</kbd>
     </button>
 
@@ -84,7 +148,7 @@
       <div class="status-strip">
         <button type="button" class="pill" onclick={() => workspaceStore.openView("library")}>
           <ArkIcon name="src-wiki" size={14} {motionTier} />
-          <b>{snapshot.catalog_document_count}</b> indexed articles
+          <b>{snapshot.catalog_document_count}</b> indexed items
         </button>
         <button type="button" class="pill" onclick={() => workspaceStore.openView("atlas")}>
           <ArkIcon name="node-concept" size={14} {motionTier} />
@@ -92,39 +156,56 @@
         </button>
         <button type="button" class="pill" onclick={() => workspaceStore.openView("learn")}>
           <ArkIcon name="learn-cards-horizontal" size={14} {motionTier} />
-          <b>{snapshot.flashcard_due_count}</b> cards due today
+          <b>{snapshot.flashcard_due_count}</b> due cards
         </button>
-        <button type="button" class="pill" onclick={() => workspaceStore.openView("packages")}>
-          <ArkIcon name="res-disk" size={14} {motionTier} />
-          Budget: <b>{(snapshot.budget_report.storage.utilization_permille / 10).toFixed(1)}%</b>
-        </button>
+        {#if snapshot.data_root_path}
+          <button
+            type="button"
+            class="pill"
+            title={snapshot.data_root_path}
+            onclick={() => workspaceStore.openView("settings")}
+          >
+            <ArkIcon name="res-disk" size={14} {motionTier} />
+            Folder: <b class="folder-name">{snapshot.data_root_path.split(/[\\/]/).filter(Boolean).pop() || "ark-data"}</b>
+          </button>
+        {/if}
       </div>
     {/if}
 
-    <div class="module-grid">
-      {#each TILES as tile}
-        <button
-          type="button"
-          class="module-card"
-          title="Click to open · Shift+Click to split side-by-side"
-          onclick={(e) => launch(e, tile.kind)}
-        >
-          <span class="mod-icon">
-            <ArkIcon name={tile.icon} size={22} {motionTier} />
-          </span>
-          <div class="mod-copy">
-            <strong>{tile.title}</strong>
-            <span>{tile.sub}</span>
+    <div class="groups-stack">
+      {#each HUB_GROUPS as group}
+        <section class="hub-group">
+          <div class="group-head">
+            <span class="section-cap">{group.title}</span>
+            <span class="group-sub">{group.subtitle}</span>
           </div>
-        </button>
+          <div class="module-grid">
+            {#each group.tiles as tile}
+              <button
+                type="button"
+                class="module-card"
+                title="Click to open · Shift+Click to split side-by-side"
+                onclick={(e) => launch(e, tile.kind)}
+              >
+                <span class="mod-icon">
+                  <ArkIcon name={tile.icon} size={21} {motionTier} />
+                </span>
+                <div class="mod-copy">
+                  <strong>{tile.title}</strong>
+                  <span>{tile.sub}</span>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </section>
       {/each}
     </div>
 
     {#if notes.length > 0}
       <div class="recent-notes">
-        <span class="section-cap">Continue Reading</span>
+        <span class="section-cap">Recent Notes</span>
         <div class="note-chips">
-          {#each notes.slice(0, 4) as n}
+          {#each notes.slice(0, 5) as n}
             <button
               type="button"
               class="ark-btn"
@@ -136,7 +217,11 @@
                   e.shiftKey ? "split" : "current",
                 )}
             >
-              <ArkIcon name={n.kind === "clip" ? "src-webclip" : "src-note"} size={14} {motionTier} />
+              <ArkIcon
+                name={n.kind === "clip" ? "src-webclip" : "src-note"}
+                size={14}
+                {motionTier}
+              />
               {n.title}
             </button>
           {/each}
@@ -151,13 +236,14 @@
     height: 100%;
     overflow-y: auto;
     display: grid;
-    place-items: center;
-    padding: 28px 20px;
+    justify-items: center;
+    padding: 26px 20px 42px;
   }
   .bridge-inner {
-    width: min(760px, 100%);
+    width: min(820px, 100%);
     display: grid;
     gap: 18px;
+    align-content: start;
   }
   .hero {
     text-align: center;
@@ -166,37 +252,37 @@
     gap: 4px;
   }
   .hero-mark {
-    width: 64px;
-    height: 64px;
+    width: 60px;
+    height: 60px;
     border-radius: calc(var(--ark-radius) + 4px);
     background: var(--ark-accent);
     color: var(--ark-accent-fg);
     display: grid;
     place-items: center;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
   }
   h1 {
     margin: 0;
-    font-size: 28px;
+    font-size: 26px;
     letter-spacing: 0.14em;
     font-weight: 750;
   }
   .tagline {
     margin: 0;
     color: var(--ark-ink-muted);
-    font-size: 13.5px;
+    font-size: 13px;
     letter-spacing: 0.04em;
   }
   .hero-search {
     width: 100%;
-    padding: 13px 16px;
+    padding: 12px 16px;
     background: var(--ark-bg-elev);
     border: 1px solid var(--ark-line-strong);
     border-radius: var(--ark-radius);
     justify-content: space-between;
     color: var(--ark-ink-muted);
-    font-size: 14px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
+    font-size: 13.5px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.05);
   }
   .hero-search:hover {
     color: var(--ark-ink);
@@ -243,7 +329,7 @@
     display: flex;
     justify-content: center;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 7px;
   }
   .pill {
     border: 1px solid var(--ark-line);
@@ -256,10 +342,42 @@
   .pill b {
     color: var(--ark-ink);
   }
+  .folder-name {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .groups-stack {
+    display: grid;
+    gap: 16px;
+  }
+  .hub-group {
+    display: grid;
+    gap: 8px;
+  }
+  .group-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .section-cap {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--ark-ink-muted);
+  }
+  .group-sub {
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+    opacity: 0.85;
+  }
   .module-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    gap: 9px;
   }
   .module-card {
     text-align: left;
@@ -294,19 +412,12 @@
   .mod-copy span {
     font-size: 11.5px;
     color: var(--ark-ink-muted);
-    line-height: 1.3;
+    line-height: 1.35;
   }
   .recent-notes {
     display: grid;
     gap: 8px;
     padding-top: 4px;
-  }
-  .section-cap {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--ark-ink-muted);
   }
   .note-chips {
     display: flex;

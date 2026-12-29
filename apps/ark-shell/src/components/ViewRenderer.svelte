@@ -75,5 +75,5 @@
 {:else if tab.kind === "console"}
   <ConsoleView {snapshot} {hardware} {packages} {notes} {motionTier} {onSetResourceMode} />
 {:else if tab.kind === "settings"}
-  <SettingsView {snapshot} {motionTier} {onSetResourceMode} />
+  <SettingsView {snapshot} {motionTier} {onSetResourceMode} {onRefreshEngine} />
 {/if}

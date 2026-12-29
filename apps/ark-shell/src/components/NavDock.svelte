@@ -11,15 +11,88 @@
 
   let { motionTier, dueCardCount }: Props = $props();
 
-  const NAV_ITEMS: { kind: ViewKind; label: string; icon: string; badge?: () => number }[] = [
-    { kind: "library", label: "Library", icon: "nav-library" },
-    { kind: "atlas", label: "Atlas & Maps", icon: "nav-atlas" },
-    { kind: "vault", label: "Vault & Clipper", icon: "nav-vault" },
-    { kind: "learn", label: "ARK Learn", icon: "nav-learn", badge: () => dueCardCount },
-    { kind: "toolbox", label: "Toolbox", icon: "nav-toolbox" },
-    { kind: "packages", label: "Packages", icon: "nav-packages" },
-    { kind: "porter", label: "ARK Porter", icon: "nav-porter" },
-    { kind: "settings", label: "Settings", icon: "nav-settings" },
+  interface NavItemDef {
+    kind: ViewKind;
+    label: string;
+    hint: string;
+    icon: string;
+    badge?: () => number;
+  }
+
+  interface NavGroupDef {
+    id: string;
+    title: string;
+    items: NavItemDef[];
+  }
+
+  const NAV_GROUPS: NavGroupDef[] = [
+    {
+      id: "knowledge",
+      title: "Knowledge",
+      items: [
+        {
+          kind: "library",
+          label: "Library",
+          hint: "Browse & search all notes, books, and wikis",
+          icon: "nav-library",
+        },
+        {
+          kind: "vault",
+          label: "Vault",
+          hint: "Personal Markdown notes, nested folders & web clips",
+          icon: "nav-vault",
+        },
+        {
+          kind: "atlas",
+          label: "Atlas & Maps",
+          hint: "Living physics knowledge graph & offline vector maps",
+          icon: "nav-atlas",
+        },
+      ],
+    },
+    {
+      id: "tools",
+      title: "Study & Tools",
+      items: [
+        {
+          kind: "learn",
+          label: "Learn",
+          hint: "Spaced-repetition flashcards & offline courses",
+          icon: "nav-learn",
+          badge: () => dueCardCount,
+        },
+        {
+          kind: "toolbox",
+          label: "Toolbox",
+          hint: "Offline calculator, unit converter & mini-apps",
+          icon: "nav-toolbox",
+        },
+      ],
+    },
+    {
+      id: "system",
+      title: "System",
+      items: [
+        {
+          kind: "packages",
+          label: "Catalog",
+          hint: "Download offline encyclopaedias, docs & maps",
+          icon: "nav-packages",
+        },
+        {
+          kind: "porter",
+          label: "Porter",
+          hint: "Send or receive ARK bundles (USB, Wi-Fi, ESP32)",
+          icon: "nav-porter",
+        },
+        {
+          kind: "settings",
+          label: "Settings",
+          hint: "Storage folder, themes & reading comfort",
+          icon: "nav-settings",
+        },
+      ],
+    },
   ];
 
   const activeKind = $derived(workspaceStore.activeTab?.kind ?? "bridge");
@@ -38,34 +111,45 @@
 
 {#if pos !== "hidden" && !workspaceStore.zenMode}
   <nav class="nav-dock dock-{pos}" aria-label="Primary Navigation">
-    <div class="dock-list">
-      {#each NAV_ITEMS as item}
-        <button
-          type="button"
-          class={[
-            "dock-item",
-            (activeKind === item.kind || (item.kind === "library" && activeKind === "reader")) && "active",
-          ]}
-          title="{item.label} (Click: open · Ctrl+Click: new tab · Shift+Click: split tile)"
-          onclick={(e) => handleNavClick(e, item.kind)}
-        >
-          <ArkIcon name={item.icon} size={20} {motionTier} />
-          {#if pos === "top"}
-            <span class="dock-label">{item.label}</span>
-          {/if}
-          {#if item.badge && item.badge() > 0}
-            <span class="dock-badge">{item.badge() > 99 ? "99+" : item.badge()}</span>
-          {/if}
-        </button>
+    <div class="dock-groups">
+      {#each NAV_GROUPS as group, gIdx}
+        {#if gIdx > 0}
+          <span class="group-divider" aria-hidden="true"></span>
+        {/if}
+
+        <div class="dock-group" role="group" aria-label={group.title}>
+          {#each group.items as item}
+            <button
+              type="button"
+              class={[
+                "dock-item",
+                (activeKind === item.kind ||
+                  (item.kind === "library" && activeKind === "reader")) &&
+                  "active",
+              ]}
+              title="{group.title} · {item.label} — {item.hint} (Shift+Click: split)"
+              onclick={(e) => handleNavClick(e, item.kind)}
+            >
+              <ArkIcon name={item.icon} size={19} {motionTier} />
+              {#if pos === "top"}
+                <span class="dock-label">{item.label}</span>
+              {/if}
+              {#if item.badge && item.badge() > 0}
+                <span class="dock-badge">{item.badge() > 99 ? "99+" : item.badge()}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
       {/each}
     </div>
 
     {#if pos === "left"}
       <div class="dock-footer">
+        <span class="group-divider" aria-hidden="true"></span>
         <button
           type="button"
           class={["dock-item", activeKind === "console" && "active"]}
-          title="ARK TUI Console (Shift+Click to split)"
+          title="System · ARK Console — Command palette & diagnostics (Shift+Click to split)"
           onclick={(e) => handleNavClick(e, "console")}
         >
           <ArkIcon name="tool-cyber" size={18} {motionTier} />
@@ -83,28 +167,46 @@
     z-index: 20;
   }
   .dock-left {
-    width: 50px;
+    width: 52px;
     border-right: 1px solid var(--ark-line);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     padding: 8px 6px;
   }
-  .dock-left .dock-list,
+  .dock-left .dock-groups,
+  .dock-left .dock-group,
   .dock-left .dock-footer {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
+  }
+  .group-divider {
+    display: block;
+    background: var(--ark-line-strong);
+    opacity: 0.65;
+  }
+  .dock-left .group-divider {
+    width: 24px;
+    height: 1px;
+    margin: 5px 0;
+  }
+  .dock-top .group-divider,
+  .dock-bottom .group-divider {
+    width: 1px;
+    height: 20px;
+    margin: 0 4px;
   }
   .dock-top {
     border-bottom: 1px solid var(--ark-line);
     padding: 4px 10px;
   }
-  .dock-top .dock-list {
+  .dock-top .dock-groups,
+  .dock-top .dock-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     overflow-x: auto;
   }
   .dock-bottom {
@@ -119,10 +221,11 @@
     background: color-mix(in srgb, var(--ark-bg-card) 92%, transparent);
     backdrop-filter: blur(10px);
   }
-  .dock-bottom .dock-list {
+  .dock-bottom .dock-groups,
+  .dock-bottom .dock-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
   }
   .dock-item {
     position: relative;
@@ -137,7 +240,7 @@
     width: auto;
     height: 30px;
     padding: 0 10px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .dock-item:hover {
     color: var(--ark-ink);
