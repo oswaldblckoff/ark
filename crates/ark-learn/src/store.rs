@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ark_types::{ArkError, PackageId};
+use ark_types::{ArkError, LEARN_SQLITE_SCHEMA_VERSION, PackageId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +81,16 @@ impl LearnStore {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > LEARN_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "ARK Learn database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{LEARN_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| ArkError::CatalogFailure(format!("learn wal checkpoint failed: {e}")))
@@ -91,6 +101,16 @@ impl LearnStore {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > LEARN_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "ARK Learn database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{LEARN_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -134,6 +154,16 @@ impl LearnStore {
                  );",
             )
             .map_err(|e| ArkError::CatalogFailure(format!("learn schema init failed: {e}")))?;
+
+        if existing_ver < LEARN_SQLITE_SCHEMA_VERSION {
+            guard
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {LEARN_SQLITE_SCHEMA_VERSION};"
+                ))
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("learn user_version stamp failed: {e}"))
+                })?;
+        }
         Ok(())
     }
 

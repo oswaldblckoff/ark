@@ -48,6 +48,7 @@
 
   const SPECS: CmdSpec[] = [
     { cmd: "help", usage: "help", desc: "List all commands and argument syntax" },
+    { cmd: "version", usage: "version", desc: "Show lockstep SemVer, commit SHA, and data schema contracts" },
     { cmd: "status", usage: "status", desc: "Engine governor, database, and motion telemetry" },
     { cmd: "hw", usage: "hw", desc: "Host CPU cores, free RAM, and disk space" },
     { cmd: "ls", usage: "ls [packages|notes]", desc: "List mounted archives or personal Vault notes", args: () => ["packages", "notes"] },
@@ -78,7 +79,7 @@
   let lines = $state<ConsoleEntry[]>([
     {
       kind: "out",
-      text: "ARK Interactive Console v0.1 · Start typing for live autocomplete (Tab to complete, Enter to run).",
+      text: "ARK Interactive Console · Type 'version', 'status', or press Tab for live autocomplete.",
     },
   ]);
   let input = $state("");
@@ -189,6 +190,16 @@
         );
       } else if (cmd === "clear") {
         lines = [];
+      } else if (cmd === "version") {
+        const ver = snapshot?.engine_version ?? "0.1.0";
+        const sha = snapshot?.git_commit ?? "local";
+        const ch = snapshot?.build_channel ?? "dev";
+        const c = snapshot?.contracts;
+        push(
+          "out",
+          `ARK v${ver} (${ch} · commit ${sha}) — 14 workspace crates lockstep\n  Schemas: workspace=v${c?.workspace_schema_version ?? 1} | vault_db=v${c?.vault_sqlite_schema_version ?? 1} | learn_db=v${c?.learn_sqlite_schema_version ?? 1} | porter=v${c?.porter_bundle_schema_version ?? 1} | catalog=v${c?.catalog_feed_schema_version ?? 1} | arkmicro=v${c?.micro_format_version ?? 1}`,
+          performance.now() - t0,
+        );
       } else if (cmd === "status") {
         if (snapshot) {
           push(
@@ -330,7 +341,7 @@
 
 <div class="console ark-mono">
   <div class="quick-chips">
-    {#each ["status", "hw", "ls packages", "ls notes", "float toolbox", "help"] as chip}
+    {#each ["version", "status", "hw", "ls packages", "ls notes", "float toolbox", "help"] as chip}
       <button type="button" class="chip" onclick={() => void runCommand(chip)}>
         {chip}
       </button>

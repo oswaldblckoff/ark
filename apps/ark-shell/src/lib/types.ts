@@ -25,8 +25,22 @@ export interface BudgetReport {
   background_jobs_allowed: boolean;
 }
 
+export interface VersionContractsReport {
+  workspace_schema_version: number;
+  vault_sqlite_schema_version: number;
+  learn_sqlite_schema_version: number;
+  porter_bundle_schema_version: number;
+  catalog_feed_schema_version: number;
+  overlay_manifest_schema_version: number;
+  micro_format_version: number;
+}
+
 export interface EngineSnapshot {
   engine_version: string;
+  git_commit?: string;
+  build_channel?: string;
+  workspace_schema_version?: number;
+  contracts?: VersionContractsReport;
   active_mode: WorkspaceMode;
   resource_mode: ResourceMode;
   form_factor: "desktop" | "phone" | "tablet" | "embedded";
