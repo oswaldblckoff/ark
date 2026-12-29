@@ -11,7 +11,8 @@
     "tauri": "tauri",
     "version:status": "node ../../scripts/version.mjs status",
     "version:bump": "node ../../scripts/version.mjs bump",
-    "version:set": "node ../../scripts/version.mjs set"
+    "version:set": "node ../../scripts/version.mjs set",
+    "dev:center": "node ../../scripts/dev-center.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.0",
