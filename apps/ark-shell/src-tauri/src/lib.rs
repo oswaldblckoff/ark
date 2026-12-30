@@ -54,6 +54,8 @@ pub struct AppState {
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
     storage_mode: String,
+    close_to_tray: AtomicBool,
+    quitting: AtomicBool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -278,6 +280,8 @@ impl Default for AppState {
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
             storage_mode: "in_memory_test".to_owned(),
+            close_to_tray: AtomicBool::new(true),
+            quitting: AtomicBool::new(false),
         }
     }
 }
@@ -286,6 +290,140 @@ impl Default for AppState {
 fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     let guard = state.lock_engine();
     Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn set_tray_preferences(close_to_tray: bool, state: State<'_, AppState>) -> Result<bool, String> {
+    state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+    Ok(close_to_tray)
+}
+
+#[tauri::command]
+fn hide_to_system_tray(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_ark_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.quitting.store(true, Ordering::Relaxed);
+    app.exit(0);
+}
+
+#[cfg(desktop)]
+fn show_and_focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItemBuilder::with_id("show", "Open ARK").build(app)?;
+    let hide_item = MenuItemBuilder::with_id("hide", "Hide to System Tray").build(app)?;
+    let omnibar_item = MenuItemBuilder::with_id("omnibar", "Quick Search & Commands").build(app)?;
+    let note_item = MenuItemBuilder::with_id("new_note", "New Vault Note").build(app)?;
+    let library_item =
+        MenuItemBuilder::with_id("library", "Library & Knowledge Graph").build(app)?;
+    let eco_item = MenuItemBuilder::with_id("mode_eco", "Power: Battery Saver (Eco)").build(app)?;
+    let bal_item = MenuItemBuilder::with_id("mode_balanced", "Power: Balanced").build(app)?;
+    let perf_item = MenuItemBuilder::with_id("mode_perf", "Power: Maximum Speed").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit ARK Completely").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&show_item)
+        .item(&hide_item)
+        .separator()
+        .item(&omnibar_item)
+        .item(&note_item)
+        .item(&library_item)
+        .separator()
+        .item(&eco_item)
+        .item(&bal_item)
+        .item(&perf_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let mut tray_builder = TrayIconBuilder::with_id("ark-main-tray")
+        .menu(&menu)
+        .tooltip("ARK — Offline Knowledge Ecosystem")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_and_focus_main_window(app),
+            "hide" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            "omnibar" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "omnibar");
+            }
+            "new_note" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "new_note");
+            }
+            "library" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "library");
+            }
+            "mode_eco" | "mode_balanced" | "mode_perf" => {
+                let target_mode = match event.id().as_ref() {
+                    "mode_eco" => ResourceMode::Eco,
+                    "mode_perf" => ResourceMode::Performance,
+                    _ => ResourceMode::Balanced,
+                };
+                let state = app.state::<AppState>();
+                let snap = {
+                    let mut guard = state.lock_engine();
+                    let current_storage = guard.resource_budget().storage_limit_bytes;
+                    let budget = ResourceBudget::preset(target_mode, current_storage);
+                    guard.set_resource_budget(budget);
+                    guard.snapshot()
+                };
+                let _ = app.emit("ark://tray-snapshot", snap);
+            }
+            "quit" => {
+                let state = app.state::<AppState>();
+                state.quitting.store(true, Ordering::Relaxed);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("main") {
+                    if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
+                        let _ = win.set_focus();
+                    } else {
+                        show_and_focus_main_window(app);
+                    }
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+    let _ = tray_builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1926,6 +2064,23 @@ pub fn run() {
         );
     }
 
+    let (initial_close_to_tray, initial_start_minimized) =
+        std::fs::read_to_string(data_dir.join("config").join("ui-settings.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|val| {
+                let close_tray = val
+                    .get("closeToTray")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                let start_min = val
+                    .get("startMinimizedToTray")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                (close_tray, start_min)
+            })
+            .unwrap_or((true, false));
+
     let builder = tauri::Builder::default()
         .manage(AppState {
             engine: Mutex::new(engine),
@@ -1933,6 +2088,34 @@ pub fn run() {
             default_data_dir,
             pointer_file_path,
             storage_mode,
+            close_to_tray: AtomicBool::new(initial_close_to_tray),
+            quitting: AtomicBool::new(false),
+        })
+        .setup(move |app| {
+            #[cfg(desktop)]
+            {
+                let _ = setup_system_tray(app);
+                if initial_start_minimized && let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = (app, initial_start_minimized);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if !state.quitting.load(Ordering::Relaxed)
+                    && state.close_to_tray.load(Ordering::Relaxed)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = (window, event);
         })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -1940,6 +2123,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_snapshot,
+            set_tray_preferences,
+            hide_to_system_tray,
+            quit_ark_app,
             get_hardware_telemetry,
             get_seed_catalog,
             import_catalog_feed_json,

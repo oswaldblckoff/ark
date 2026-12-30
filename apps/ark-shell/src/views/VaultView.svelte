@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     BacklinkRecord,
@@ -27,6 +28,10 @@
 
   let sideMode = $state<"active" | "trash">("active");
   let editorMode = $state<EditorMode>("split");
+  let mobileNotesOpen = $state(false);
+  const effectiveEditorMode = $derived<EditorMode>(
+    themeStore.isMobile && editorMode === "split" ? "edit" : editorMode,
+  );
   let trashedNotes = $state<TrashedNoteSummary[]>([]);
   let folders = $state<string[]>([]);
   let expandedFolders = $state<Set<string>>(new Set(["welcome"]));
@@ -581,6 +586,13 @@
   }
 
   async function moveToTrash(entryPath: string) {
+    if (
+      themeStore.config.confirmBeforeTrash &&
+      typeof window !== "undefined" &&
+      !window.confirm(`Move "${entryPath}" to Trash?`)
+    ) {
+      return;
+    }
     try {
       await invoke("delete_vault_note", { entryPath });
       if (currentEntryPath === entryPath) {
@@ -677,8 +689,17 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="vault-layout" style="--sidebar-w: {sidebarWidth}px;" onkeydown={handleEditorKeydown}>
-  <aside class="notes-sidebar">
+<div
+  class={["vault-layout", themeStore.isMobile && "is-mobile"]}
+  style="--sidebar-w: {sidebarWidth}px;"
+  onkeydown={handleEditorKeydown}
+>
+  {#if themeStore.isMobile && mobileNotesOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="drawer-backdrop" onclick={() => (mobileNotesOpen = false)}></div>
+  {/if}
+
+  <aside class={["notes-sidebar", themeStore.isMobile && "mobile-drawer", mobileNotesOpen && "open"]}>
     <div class="side-tabs">
       <button
         type="button"
@@ -699,6 +720,17 @@
         <ArkIcon name="ui-trash" size={13} {motionTier} />
         Trash ({trashedNotes.length})
       </button>
+      {#if themeStore.isMobile}
+        <button
+          type="button"
+          class="side-tab"
+          style="flex:0 0 auto;padding:5px 7px"
+          aria-label="Close notes drawer"
+          onclick={() => (mobileNotesOpen = false)}
+        >
+          <ArkIcon name="ui-close" size={13} motionTier="off" />
+        </button>
+      {/if}
     </div>
 
     {#if sideMode === "active"}
@@ -708,7 +740,10 @@
           class="ark-btn-primary"
           style="flex:1;justify-content:center;font-size:11.5px"
           title="Create a new note inside the selected folder"
-          onclick={() => void startNewNote()}
+          onclick={() => {
+            mobileNotesOpen = false;
+            void startNewNote();
+          }}
         >
           <ArkIcon name="ui-plus" size={13} {motionTier} />
           New Note
@@ -764,17 +799,37 @@
             {motionTier}
             onToggleFolder={toggleFolder}
             onSelectFolder={(p) => (activeFolder = p)}
-            onSelectNote={selectNote}
+            onSelectNote={(n) => {
+              mobileNotesOpen = false;
+              void selectNote(n);
+            }}
             onOpenNoteSplit={(n) =>
-              workspaceStore.openDocument("ark:pkg:user.vault", n.entry_path, n.title, "split")}
+              workspaceStore.openDocument(
+                "ark:pkg:user.vault",
+                n.entry_path,
+                n.title,
+                themeStore.isMobile ? "current" : "split",
+              )}
             onTrashNote={moveToTrash}
             onDeleteFolder={deleteFolder}
           />
         {/each}
 
         {#each treeData.rootNotes as item (item.entry_path)}
-          <div class={["root-note-row", currentEntryPath === item.entry_path && "active"]}>
-            <button type="button" class="note-pick" onclick={() => selectNote(item)}>
+          <div
+            class={["root-note-row", currentEntryPath === item.entry_path && "active"]}
+            data-ark-ctx-kind="note"
+            data-ark-entry={item.entry_path}
+            data-ark-title={item.title}
+          >
+            <button
+              type="button"
+              class="note-pick"
+              onclick={() => {
+                mobileNotesOpen = false;
+                void selectNote(item);
+              }}
+            >
               <ArkIcon name="src-note" size={13} {motionTier} />
               <span class="n-title">{item.title}</span>
             </button>
@@ -856,30 +911,45 @@
     {/if}
   </aside>
 
-  <SidebarResizer
-    width={sidebarWidth}
-    minWidth={220}
-    maxWidth={500}
-    defaultWidth={280}
-    storageKey="ark.sidebar.vault"
-    label="Resize notes sidebar"
-    onResize={(w) => (sidebarWidth = w)}
-  />
+  {#if !themeStore.isMobile}
+    <SidebarResizer
+      width={sidebarWidth}
+      minWidth={220}
+      maxWidth={500}
+      defaultWidth={280}
+      storageKey="ark.sidebar.vault"
+      label="Resize notes sidebar"
+      onResize={(w) => (sidebarWidth = w)}
+    />
+  {/if}
 
   <section class="editor-pane">
     <div class="editor-top">
-      <select
-        title="Folder location (select to move note)"
-        value={noteFolder}
-        onchange={(e) =>
-          moveCurrentNoteToFolder((e.currentTarget as HTMLSelectElement).value)}
-        style="max-width:155px;font-size:12px"
-      >
-        <option value="">/ (root)</option>
-        {#each folders as f}
-          <option value={f}>/{f}</option>
-        {/each}
-      </select>
+      {#if themeStore.isMobile}
+        <button
+          type="button"
+          class="ark-btn"
+          style="padding:5px 8px;font-size:12px"
+          title="Browse Notes & Folders"
+          onclick={() => (mobileNotesOpen = !mobileNotesOpen)}
+        >
+          <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+          Notes
+        </button>
+      {:else}
+        <select
+          title="Folder location (select to move note)"
+          value={noteFolder}
+          onchange={(e) =>
+            moveCurrentNoteToFolder((e.currentTarget as HTMLSelectElement).value)}
+          style="max-width:155px;font-size:12px"
+        >
+          <option value="">/ (root)</option>
+          {#each folders as f}
+            <option value={f}>/{f}</option>
+          {/each}
+        </select>
+      {/if}
 
       <input
         bind:value={noteTitle}
@@ -889,14 +959,19 @@
       />
 
       <div class="mode-seg" role="group" aria-label="Editor View Mode">
-        {#each [
-          { id: "edit", label: "Edit" },
-          { id: "split", label: "Split" },
-          { id: "read", label: "Read" },
-        ] as m}
+        {#each (themeStore.isMobile
+          ? [
+              { id: "edit", label: "Edit" },
+              { id: "read", label: "Read" },
+            ]
+          : [
+              { id: "edit", label: "Edit" },
+              { id: "split", label: "Split" },
+              { id: "read", label: "Read" },
+            ]) as m}
           <button
             type="button"
-            class={["seg-btn", editorMode === m.id && "active"]}
+            class={["seg-btn", effectiveEditorMode === m.id && "active"]}
             onclick={() => (editorMode = m.id as EditorMode)}
           >
             {m.label}
@@ -904,15 +979,17 @@
         {/each}
       </div>
 
-      <span class={["save-indicator", isDirty && "dirty"]}>
-        {#if isSaving}
-          Saving…
-        {:else if isDirty}
-          ● Unsaved
-        {:else}
-          ✓ Saved
-        {/if}
-      </span>
+      {#if !themeStore.isMobile}
+        <span class={["save-indicator", isDirty && "dirty"]}>
+          {#if isSaving}
+            Saving…
+          {:else if isDirty}
+            ● Unsaved
+          {:else}
+            ✓ Saved
+          {/if}
+        </span>
+      {/if}
 
       <button
         type="button"
@@ -921,30 +998,32 @@
         onclick={() => void saveNote(false)}
       >
         <ArkIcon name="ui-check" size={14} {motionTier} />
-        Save
+        {#if !themeStore.isMobile}Save{/if}
       </button>
 
-      <button
-        type="button"
-        class="ark-btn"
-        title="Open Full Reader Pane Side-by-Side"
-        onclick={async () => {
-          await saveNote(true);
-          if (currentEntryPath) {
-            workspaceStore.openDocument(
-              "ark:pkg:user.vault",
-              currentEntryPath,
-              noteTitle,
-              "split",
-            );
-          }
-        }}
-      >
-        <ArkIcon name="ui-sidebar" size={14} {motionTier} />
-      </button>
+      {#if !themeStore.isMobile}
+        <button
+          type="button"
+          class="ark-btn"
+          title="Open Full Reader Pane Side-by-Side"
+          onclick={async () => {
+            await saveNote(true);
+            if (currentEntryPath) {
+              workspaceStore.openDocument(
+                "ark:pkg:user.vault",
+                currentEntryPath,
+                noteTitle,
+                "split",
+              );
+            }
+          }}
+        >
+          <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+        </button>
+      {/if}
     </div>
 
-    {#if editorMode !== "read"}
+    {#if effectiveEditorMode !== "read"}
       <div class="fmt-bar">
         <button type="button" title="Heading 1" onclick={() => insertFormatting("# ", "", "Heading")}>H1</button>
         <button type="button" title="Heading 2" onclick={() => insertFormatting("## ", "", "Section")}>H2</button>
@@ -1030,18 +1109,18 @@
       </div>
     {/if}
 
-    <div class={["studio-stage", `mode-${editorMode}`]}>
-      {#if editorMode !== "read"}
+    <div class={["studio-stage", `mode-${effectiveEditorMode}`]}>
+      {#if effectiveEditorMode !== "read"}
         <textarea
           bind:this={textareaEl}
           bind:value={noteBody}
           oninput={scheduleAutoSave}
           class="md-area ark-mono"
-          placeholder="Write Markdown notes. Connect any topic or offline article with [[Topic Title]] or [Label](other.md) — links are clickable live on the right!"
+          placeholder="Write Markdown notes. Connect any topic or offline article with [[Topic Title]] or [Label](other.md)!"
         ></textarea>
       {/if}
 
-      {#if editorMode !== "edit"}
+      {#if effectiveEditorMode !== "edit"}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="live-preview" onclick={handlePreviewClick}>
@@ -1464,10 +1543,10 @@
     background: var(--ark-bg-elev);
   }
   @media (max-width: 820px) {
-    .vault-layout {
+    .vault-layout:not(.is-mobile) {
       flex-direction: column;
     }
-    .notes-sidebar {
+    .vault-layout:not(.is-mobile) .notes-sidebar {
       width: 100%;
       max-height: 220px;
       border-bottom: 1px solid var(--ark-line);
@@ -1475,5 +1554,30 @@
     .studio-stage.mode-split {
       grid-template-columns: 1fr;
     }
+  }
+  .vault-layout.is-mobile {
+    position: relative;
+  }
+  .drawer-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.38);
+    z-index: 24;
+  }
+  .notes-sidebar.mobile-drawer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(300px, 86vw);
+    max-height: none;
+    z-index: 25;
+    border-right: 1px solid var(--ark-line-strong);
+    box-shadow: 16px 0 38px rgba(0, 0, 0, 0.28);
+    transform: translateX(-104%);
+    transition: transform 0.18s ease;
+  }
+  .notes-sidebar.mobile-drawer.open {
+    transform: translateX(0);
   }
 </style>

@@ -1,8 +1,108 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { DockPosition, ReaderFontFamily, ThemePalette, UiCustomization, UiProfile } from "./types";
+import type {
+  DockPosition,
+  LayoutFormMode,
+  ReaderFontFamily,
+  ShortcutActionId,
+  ShortcutBindings,
+  ThemePalette,
+  UiCustomization,
+  UiProfile,
+} from "./types";
 
 const STORAGE_KEY = "ark.ui.customization.v1";
+export const MOBILE_BREAKPOINT_PX = 760;
+
+export const DEFAULT_SHORTCUTS: ShortcutBindings = {
+  omnibar: "Ctrl+K",
+  newNote: "Ctrl+N",
+  settings: "Ctrl+,",
+  toggleTheme: "Alt+T",
+  zenMode: "F11",
+  splitRight: "Alt+\\",
+  splitDown: "Alt+-",
+  zoomTile: "Alt+F",
+  closeTab: "Alt+W",
+};
+
+export const SHORTCUT_DESCRIPTIONS: {
+  id: ShortcutActionId;
+  label: string;
+  desc: string;
+}[] = [
+  {
+    id: "omnibar",
+    label: "Search & Command Palette",
+    desc: "Open global document search, calculator & :commands",
+  },
+  {
+    id: "newNote",
+    label: "Open Vault / Write Note",
+    desc: "Jump directly to Personal Vault to write or clip a note",
+  },
+  {
+    id: "settings",
+    label: "Open Settings",
+    desc: "Open ARK Settings & Customization",
+  },
+  {
+    id: "toggleTheme",
+    label: "Switch Light / Dark Theme",
+    desc: "Toggle between warm paper and low-glare dark mode",
+  },
+  {
+    id: "zenMode",
+    label: "Zen Focus Mode",
+    desc: "Hide navigation bars and tab strips for distraction-free focus",
+  },
+  {
+    id: "splitRight",
+    label: "Split Tile Right",
+    desc: "Divide active pane into side-by-side columns (desktop mode)",
+  },
+  {
+    id: "splitDown",
+    label: "Split Tile Down",
+    desc: "Divide active pane into top & bottom rows (desktop mode)",
+  },
+  {
+    id: "zoomTile",
+    label: "Maximize / Restore Active Tile",
+    desc: "Temporarily expand focused split tile to fill workspace",
+  },
+  {
+    id: "closeTab",
+    label: "Close Active Tab",
+    desc: "Close currently focused tab in active pane",
+  },
+];
+
+const MODIFIER_ONLY_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "OS"]);
+
+/** Normalizes a KeyboardEvent into a canonical shortcut string (e.g. `Ctrl+K`, `Alt+\`, `F11`). */
+export function formatShortcutFromEvent(e: KeyboardEvent): string | null {
+  if (MODIFIER_ONLY_KEYS.has(e.key)) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey || e.metaKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+
+  let base = e.key;
+  if (base === " ") base = "Space";
+  else if (base.length === 1) base = base.toUpperCase();
+
+  parts.push(base);
+  return parts.join("+");
+}
+
+/** Checks whether a KeyboardEvent matches a configured canonical shortcut string. */
+export function matchesShortcut(e: KeyboardEvent, binding: string | undefined): boolean {
+  if (!binding) return false;
+  const pressed = formatShortcutFromEvent(e);
+  if (!pressed) return false;
+  return pressed.toLowerCase() === binding.trim().toLowerCase();
+}
 
 export const BUILTIN_THEMES: ThemePalette[] = [
   {
@@ -114,7 +214,13 @@ const DEFAULT_CONFIG: UiCustomization = {
   themeId: "parchment",
   customPalette: null,
   dockPosition: "left",
+  layoutMode: "auto",
   nativeWindowFrame: false,
+  closeToTray: true,
+  startMinimizedToTray: false,
+  customContextMenu: true,
+  confirmBeforeTrash: false,
+  defaultSearchScope: "all",
   radiusPx: 12,
   tileGapPx: 8,
   activeBorderPx: 1,
@@ -123,6 +229,7 @@ const DEFAULT_CONFIG: UiCustomization = {
   readerMaxWidthCh: 72,
   autoRestoreSession: false,
   showSplashOnBoot: true,
+  shortcuts: { ...DEFAULT_SHORTCUTS },
   topBar: {
     workspaces: false,
     telemetry: false,
@@ -131,19 +238,26 @@ const DEFAULT_CONFIG: UiCustomization = {
   },
 };
 
+function mergeConfig(parsed: Partial<UiCustomization>): UiCustomization {
+  return {
+    ...structuredClone(DEFAULT_CONFIG),
+    ...parsed,
+    shortcuts: {
+      ...DEFAULT_SHORTCUTS,
+      ...(parsed.shortcuts ?? {}),
+    },
+    topBar: {
+      ...DEFAULT_CONFIG.topBar,
+      ...(parsed.topBar ?? {}),
+    },
+  };
+}
+
 function loadInitial(): UiCustomization {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return structuredClone(DEFAULT_CONFIG);
-    const parsed = JSON.parse(raw) as Partial<UiCustomization>;
-    return {
-      ...structuredClone(DEFAULT_CONFIG),
-      ...parsed,
-      topBar: {
-        ...DEFAULT_CONFIG.topBar,
-        ...(parsed.topBar ?? {}),
-      },
-    };
+    return mergeConfig(JSON.parse(raw) as Partial<UiCustomization>);
   } catch {
     return structuredClone(DEFAULT_CONFIG);
   }
@@ -167,8 +281,28 @@ export function hexToNormalizedRgb(hex: string): [number, number, number] {
 
 class ThemeController {
   config = $state<UiCustomization>(loadInitial());
+  viewportWidth = $state<number>(typeof window !== "undefined" ? window.innerWidth : 1280);
   private portableSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private hydrating = false;
+
+  constructor() {
+    if (typeof window !== "undefined") {
+      const onResize = () => {
+        this.viewportWidth = window.innerWidth;
+        if (typeof document !== "undefined") {
+          document.documentElement.dataset.mobile = this.isMobile ? "true" : "false";
+        }
+      };
+      window.addEventListener("resize", onResize, { passive: true });
+    }
+  }
+
+  /** True when ARK should render its thumb-friendly single-pane Mobile / Compact UX. */
+  get isMobile(): boolean {
+    if (this.config.layoutMode === "mobile") return true;
+    if (this.config.layoutMode === "desktop") return false;
+    return this.viewportWidth < MOBILE_BREAKPOINT_PX;
+  }
 
   get activePalette(): ThemePalette {
     if (this.config.themeId === "custom" && this.config.customPalette) {
@@ -185,23 +319,18 @@ class ThemeController {
     try {
       const raw = await invoke<string | null>("read_portable_config", { key: "ui-settings" });
       if (!raw) {
-        // Seed current config into the portable workspace folder on first boot
         void invoke("write_portable_config", {
           key: "ui-settings",
           jsonValue: JSON.stringify(this.config),
+        }).catch(() => {});
+        void invoke("set_tray_preferences", {
+          closeToTray: this.config.closeToTray,
         }).catch(() => {});
         return;
       }
       const parsed = JSON.parse(raw) as Partial<UiCustomization>;
       this.hydrating = true;
-      this.config = {
-        ...structuredClone(DEFAULT_CONFIG),
-        ...parsed,
-        topBar: {
-          ...DEFAULT_CONFIG.topBar,
-          ...(parsed.topBar ?? {}),
-        },
-      };
+      this.config = mergeConfig(parsed);
       this.persistAndApply();
     } catch {
       // Browser preview fallback
@@ -228,11 +357,17 @@ class ThemeController {
       // Ignore storage quota errors
     }
     this.schedulePortableWrite();
+    if (typeof window !== "undefined") {
+      void invoke("set_tray_preferences", {
+        closeToTray: this.config.closeToTray,
+      }).catch(() => {});
+    }
     if (typeof document === "undefined") return;
     const p = this.activePalette;
     const root = document.documentElement;
     root.style.colorScheme = p.isDark ? "dark" : "light";
     root.dataset.profile = this.config.profile;
+    root.dataset.mobile = this.isMobile ? "true" : "false";
     root.style.setProperty("--ark-bg", p.bg);
     root.style.setProperty("--ark-bg-elev", p.bgElev);
     root.style.setProperty("--ark-bg-card", p.bgCard);
@@ -246,7 +381,10 @@ class ThemeController {
     root.style.setProperty("--ark-warn", p.warn);
     root.style.setProperty("--ark-danger", p.danger);
     root.style.setProperty("--ark-radius", `${this.config.radiusPx}px`);
-    root.style.setProperty("--ark-radius-sm", `${Math.max(0, Math.round(this.config.radiusPx * 0.65))}px`);
+    root.style.setProperty(
+      "--ark-radius-sm",
+      `${Math.max(0, Math.round(this.config.radiusPx * 0.65))}px`,
+    );
     root.style.setProperty("--ark-gap", `${this.config.tileGapPx}px`);
     root.style.setProperty("--ark-active-border", `${this.config.activeBorderPx}px`);
     root.style.setProperty("--ark-reader-size", `${this.config.readerFontSizePx}px`);
@@ -279,8 +417,29 @@ class ThemeController {
     this.persistAndApply();
   }
 
+  setLayoutMode(mode: LayoutFormMode) {
+    this.config.layoutMode = mode;
+    this.persistAndApply();
+  }
+
+  setShortcut(action: ShortcutActionId, binding: string) {
+    this.config.shortcuts = {
+      ...this.config.shortcuts,
+      [action]: binding,
+    };
+    this.persistAndApply();
+  }
+
+  resetShortcuts() {
+    this.config.shortcuts = { ...DEFAULT_SHORTCUTS };
+    this.persistAndApply();
+  }
+
   setTheme(themeId: string) {
-    if (BUILTIN_THEMES.some((t) => t.id === themeId) || (themeId === "custom" && this.config.customPalette)) {
+    if (
+      BUILTIN_THEMES.some((t) => t.id === themeId) ||
+      (themeId === "custom" && this.config.customPalette)
+    ) {
       this.config.themeId = themeId;
       this.persistAndApply();
     }
@@ -329,14 +488,18 @@ class ThemeController {
       customization?: Partial<UiCustomization>;
     };
     if (parsed.customization) {
-      this.config = {
+      this.config = mergeConfig({
         ...this.config,
         ...parsed.customization,
+        shortcuts: {
+          ...this.config.shortcuts,
+          ...(parsed.customization.shortcuts ?? {}),
+        },
         topBar: {
           ...this.config.topBar,
           ...(parsed.customization.topBar ?? {}),
         },
-      };
+      });
     }
     if (parsed.palette && parsed.palette.bg && parsed.palette.ink) {
       this.config.customPalette = {

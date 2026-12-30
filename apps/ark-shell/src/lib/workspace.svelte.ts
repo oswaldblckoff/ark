@@ -677,6 +677,32 @@ class WorkspaceController {
     this.closeLeaf(leafId);
   }
 
+  duplicateTab(leafId: string, tabId: string) {
+    const d = this.currentDesktop;
+    const leaf = findLeaf(d.root, leafId);
+    if (!leaf) return;
+    const idx = leaf.tabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const copy = structuredClone($state.snapshot(leaf.tabs[idx]));
+    copy.id = uid("tab");
+    leaf.tabs.splice(idx + 1, 0, copy);
+    leaf.activeTabId = copy.id;
+    d.activeLeafId = leaf.id;
+    this.saveSession();
+  }
+
+  closeOtherTabs(leafId: string, keepTabId: string) {
+    const d = this.currentDesktop;
+    const leaf = findLeaf(d.root, leafId);
+    if (!leaf) return;
+    const kept = leaf.tabs.find((t) => t.id === keepTabId);
+    if (!kept) return;
+    leaf.tabs = [kept];
+    leaf.activeTabId = kept.id;
+    d.activeLeafId = leaf.id;
+    this.saveSession();
+  }
+
   closeLeaf(leafId: string) {
     const d = this.currentDesktop;
     const nextRoot = removeLeafFromTree(d.root, leafId);

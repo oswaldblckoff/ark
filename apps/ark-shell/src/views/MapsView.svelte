@@ -45,6 +45,7 @@
   let viewW = $state(760);
   let viewH = $state(480);
   let isPanning = $state(false);
+  let mobileControlsOpen = $state(false);
   let sidebarWidth = $state(
     Math.min(520, Math.max(260, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.maps") : 0) || 320)),
   );
@@ -460,14 +461,31 @@
   });
 </script>
 
-<div class="maps-layout" style="--sidebar-w: {sidebarWidth}px;">
-  <aside class="maps-sidebar">
+<div class={["maps-layout", themeStore.isMobile && "is-mobile"]} style="--sidebar-w: {sidebarWidth}px;">
+  {#if themeStore.isMobile && mobileControlsOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="drawer-backdrop" onclick={() => (mobileControlsOpen = false)}></div>
+  {/if}
+
+  <aside class={["maps-sidebar", themeStore.isMobile && "mobile-drawer", mobileControlsOpen && "open"]}>
     <div class="side-head">
       <ArkIcon name="map-layers" size={18} {motionTier} />
-      <div>
+      <div style="flex:1">
         <strong>Offline Maps</strong>
         <div class="sub">Zero-copy PMTiles v3 &amp; geo pins</div>
       </div>
+      {#if themeStore.isMobile}
+        <button
+          type="button"
+          class="ark-btn"
+          style="padding:4px 6px"
+          aria-label="Close map controls"
+          onclick={() => (mobileControlsOpen = false)}
+        >
+          <ArkIcon name="ui-close" size={13} motionTier="off" />
+        </button>
+      {/if}
     </div>
 
     {#if mountedMaps.length === 0}
@@ -622,17 +640,30 @@
     {/if}
   </aside>
 
-  <SidebarResizer
-    width={sidebarWidth}
-    minWidth={260}
-    maxWidth={520}
-    defaultWidth={320}
-    storageKey="ark.sidebar.maps"
-    label="Resize offline maps sidebar"
-    onResize={(w) => (sidebarWidth = w)}
-  />
+  {#if !themeStore.isMobile}
+    <SidebarResizer
+      width={sidebarWidth}
+      minWidth={260}
+      maxWidth={520}
+      defaultWidth={320}
+      storageKey="ark.sidebar.maps"
+      label="Resize offline maps sidebar"
+      onResize={(w) => (sidebarWidth = w)}
+    />
+  {/if}
 
   <main bind:this={stageEl} class="map-stage">
+    {#if themeStore.isMobile}
+      <button
+        type="button"
+        class="mobile-map-btn"
+        onclick={() => (mobileControlsOpen = !mobileControlsOpen)}
+      >
+        <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+        Controls &amp; Pins ({nearby.length})
+      </button>
+    {/if}
+
     <canvas
       bind:this={canvasEl}
       style="width: 100%; height: {viewH}px;"
@@ -643,7 +674,9 @@
 
     <div class="map-hud ark-mono">
       {#if dropPinMode}
-        Click anywhere on map to place pin · Esc to cancel
+        Tap map to drop pin
+      {:else if themeStore.isMobile}
+        {lat.toFixed(3)}, {lon.toFixed(3)} · {radiusKm}km
       {:else}
         {lat.toFixed(4)}, {lon.toFixed(4)} · radius {radiusKm} km · drag to pan · scroll to zoom
       {/if}
@@ -663,6 +696,41 @@
     height: 100%;
     display: flex;
     overflow: hidden;
+    position: relative;
+  }
+  .drawer-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.36);
+    z-index: 24;
+  }
+  .maps-sidebar.mobile-drawer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(305px, 86vw);
+    max-height: none;
+    z-index: 25;
+    border-right: 1px solid var(--ark-line-strong);
+    box-shadow: 16px 0 38px rgba(0, 0, 0, 0.28);
+    transform: translateX(-104%);
+    transition: transform 0.18s ease;
+  }
+  .maps-sidebar.mobile-drawer.open {
+    transform: translateX(0);
+  }
+  .mobile-map-btn {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 18;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    background: color-mix(in srgb, var(--ark-bg-card) 94%, transparent);
+    border: 1px solid var(--ark-line-strong);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   }
   .maps-sidebar {
     width: var(--sidebar-w, 320px);
@@ -868,10 +936,10 @@
     text-align: center;
   }
   @media (max-width: 720px) {
-    .maps-layout {
+    .maps-layout:not(.is-mobile) {
       flex-direction: column;
     }
-    .maps-sidebar {
+    .maps-layout:not(.is-mobile) .maps-sidebar {
       width: 100%;
       max-height: 240px;
       border-bottom: 1px solid var(--ark-line);

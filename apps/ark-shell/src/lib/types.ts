@@ -413,6 +413,20 @@ export interface WorkspaceDesktop {
 export type UiProfile = "everyday" | "operator";
 export type DockPosition = "left" | "top" | "bottom" | "hidden";
 export type ReaderFontFamily = "sans" | "serif" | "mono";
+export type LayoutFormMode = "auto" | "desktop" | "mobile";
+
+export type ShortcutActionId =
+  | "omnibar"
+  | "newNote"
+  | "settings"
+  | "toggleTheme"
+  | "zenMode"
+  | "splitRight"
+  | "splitDown"
+  | "zoomTile"
+  | "closeTab";
+
+export type ShortcutBindings = Record<ShortcutActionId, string>;
 
 export interface ThemePalette {
   id: string;
@@ -437,7 +451,13 @@ export interface UiCustomization {
   themeId: string;
   customPalette: ThemePalette | null;
   dockPosition: DockPosition;
+  layoutMode: LayoutFormMode;
   nativeWindowFrame: boolean;
+  closeToTray: boolean;
+  startMinimizedToTray: boolean;
+  customContextMenu: boolean;
+  confirmBeforeTrash: boolean;
+  defaultSearchScope: "all" | "selected";
   radiusPx: number;
   tileGapPx: number;
   activeBorderPx: number;
@@ -446,6 +466,7 @@ export interface UiCustomization {
   readerMaxWidthCh: number;
   autoRestoreSession: boolean;
   showSplashOnBoot: boolean;
+  shortcuts: ShortcutBindings;
   topBar: {
     workspaces: boolean;
     telemetry: boolean;

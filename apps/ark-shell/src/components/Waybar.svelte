@@ -43,12 +43,14 @@
   });
 
   const showWorkspaces = $derived(
-    themeStore.config.profile === "operator" ||
-      themeStore.config.topBar.workspaces ||
-      workspaceStore.hasMultipleWorkspacesInUse,
+    !themeStore.isMobile &&
+      (themeStore.config.profile === "operator" ||
+        themeStore.config.topBar.workspaces ||
+        workspaceStore.hasMultipleWorkspacesInUse),
   );
   const showInlineTelemetry = $derived(
-    themeStore.config.profile === "operator" || themeStore.config.topBar.telemetry,
+    !themeStore.isMobile &&
+      (themeStore.config.profile === "operator" || themeStore.config.topBar.telemetry),
   );
 
   const canGoBack = $derived(
@@ -57,6 +59,10 @@
   const canGoForward = $derived(
     workspaceStore.activeTab?.kind === "reader" &&
       workspaceStore.activeTab.historyIndex < workspaceStore.activeTab.history.length - 1,
+  );
+
+  const omnibarBadge = $derived(
+    themeStore.config.shortcuts.omnibar.replace(/\+/g, " "),
   );
 
   function fmtMem(bytes: number): string {
@@ -95,217 +101,292 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<header class="waybar" onmousedown={startDrag}>
-  <div class="waybar-left">
-    <button
-      type="button"
-      class="brand-btn"
-      title="ARK Bridge (Home)"
-      onclick={() => workspaceStore.openView("bridge")}
-    >
-      <span class="brand-badge">
-        <ArkIcon name="logo-mark" size={16} {motionTier} />
-      </span>
-      <span class="brand-label">ARK</span>
-    </button>
+<header class={["waybar", themeStore.isMobile && "waybar-mobile"]} onmousedown={startDrag}>
+  {#if themeStore.isMobile}
+    <div class="m-left">
+      <button
+        type="button"
+        class="brand-btn"
+        title="ARK Bridge (Home)"
+        onclick={() => workspaceStore.openView("bridge")}
+      >
+        <span class="brand-badge">
+          <ArkIcon name="logo-mark" size={15} {motionTier} />
+        </span>
+      </button>
 
-    {#if showWorkspaces}
-      <div class="ws-pills" role="tablist" aria-label="Virtual Workspaces">
-        {#each workspaceStore.desktops as ws}
+      {#if canGoBack}
+        <button
+          type="button"
+          class="m-icon-btn"
+          title="Back"
+          onclick={() => workspaceStore.navigateHistory(-1)}
+        >
+          <ArkIcon name="ui-chevron-left" size={16} {motionTier} />
+        </button>
+      {/if}
+
+      <span class="m-title">
+        {workspaceStore.activeTab?.title ?? "ARK"}
+      </span>
+    </div>
+
+    <div class="m-right">
+      <button
+        type="button"
+        class="m-icon-btn"
+        title="Search & Commands ({themeStore.config.shortcuts.omnibar})"
+        onclick={onOpenOmnibar}
+      >
+        <ArkIcon name="act-search" size={16} {motionTier} />
+      </button>
+
+      <button
+        type="button"
+        class="m-icon-btn"
+        title="Switch Light / Dark Theme"
+        onclick={() => themeStore.toggleLightDark()}
+      >
+        <ArkIcon
+          name={themeStore.activePalette.isDark ? "ui-theme-light" : "ui-theme-dark"}
+          size={16}
+          {motionTier}
+        />
+      </button>
+
+      {#if !themeStore.config.nativeWindowFrame}
+        <div class="win-controls compact">
+          <button type="button" class="win-btn" title="Minimize" onclick={minWin}>
+            <ArkIcon name="ui-minus" size={13} motionTier="off" />
+          </button>
           <button
             type="button"
-            class={["ws-pill", workspaceStore.activeWorkspaceIndex === ws.index && "active"]}
-            title="Workspace {ws.label} (Alt+{ws.label})"
-            onclick={() => workspaceStore.switchWorkspace(ws.index)}
+            class="win-btn win-close"
+            title={themeStore.config.closeToTray ? "Hide to System Tray" : "Close"}
+            onclick={closeWin}
           >
-            {ws.label}
+            <ArkIcon name="ui-close" size={13} motionTier="off" />
           </button>
-        {/each}
-      </div>
-    {/if}
-
-    <div class="nav-history">
+        </div>
+      {/if}
+    </div>
+  {:else}
+    <div class="waybar-left">
       <button
         type="button"
-        disabled={!canGoBack}
-        title="Back"
-        onclick={() => workspaceStore.navigateHistory(-1)}
+        class="brand-btn"
+        title="ARK Bridge (Home)"
+        onclick={() => workspaceStore.openView("bridge")}
       >
-        <ArkIcon name="ui-chevron-left" size={15} {motionTier} />
+        <span class="brand-badge">
+          <ArkIcon name="logo-mark" size={16} {motionTier} />
+        </span>
+        <span class="brand-label">ARK</span>
       </button>
-      <button
-        type="button"
-        disabled={!canGoForward}
-        title="Forward"
-        onclick={() => workspaceStore.navigateHistory(1)}
-      >
-        <ArkIcon name="ui-chevron-right" size={15} {motionTier} />
+
+      {#if showWorkspaces}
+        <div class="ws-pills" role="tablist" aria-label="Virtual Workspaces">
+          {#each workspaceStore.desktops as ws}
+            <button
+              type="button"
+              class={["ws-pill", workspaceStore.activeWorkspaceIndex === ws.index && "active"]}
+              title="Workspace {ws.label} (Alt+{ws.label})"
+              onclick={() => workspaceStore.switchWorkspace(ws.index)}
+            >
+              {ws.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="nav-history">
+        <button
+          type="button"
+          disabled={!canGoBack}
+          title="Back"
+          onclick={() => workspaceStore.navigateHistory(-1)}
+        >
+          <ArkIcon name="ui-chevron-left" size={15} {motionTier} />
+        </button>
+        <button
+          type="button"
+          disabled={!canGoForward}
+          title="Forward"
+          onclick={() => workspaceStore.navigateHistory(1)}
+        >
+          <ArkIcon name="ui-chevron-right" size={15} {motionTier} />
+        </button>
+      </div>
+
+      {#if workspaceStore.activeTab}
+        <span class="crumb-title">{workspaceStore.activeTab.title}</span>
+      {/if}
+    </div>
+
+    <div class="waybar-center">
+      <button type="button" class="omnibar-trigger" onclick={onOpenOmnibar}>
+        <ArkIcon name="act-search" size={14} {motionTier} />
+        <span class="omnibar-placeholder">Search knowledge, calculate, or run :commands…</span>
+        <kbd>{omnibarBadge}</kbd>
       </button>
     </div>
 
-    {#if workspaceStore.activeTab}
-      <span class="crumb-title">{workspaceStore.activeTab.title}</span>
-    {/if}
-  </div>
+    <div class="waybar-right">
+      {#if showInlineTelemetry && snapshot}
+        <span class="telemetry-chip ark-mono" title="Active Storage & RAM Budget">
+          <ArkIcon name="res-disk" size={13} {motionTier} />
+          {fmtMem(snapshot.budget_report.storage.used_bytes)}
+          <span class="sep">·</span>
+          <ArkIcon name="res-ram" size={13} {motionTier} />
+          {fmtMem(hardware?.available_ram_bytes ?? snapshot.budget_report.ram.limit_bytes)}
+        </span>
+      {/if}
 
-  <div class="waybar-center">
-    <button type="button" class="omnibar-trigger" onclick={onOpenOmnibar}>
-      <ArkIcon name="act-search" size={14} {motionTier} />
-      <span class="omnibar-placeholder">Search knowledge, calculate, or run :commands…</span>
-      <kbd>Ctrl K</kbd>
-    </button>
-  </div>
+      {#if themeStore.config.topBar.splitControls}
+        <button
+          type="button"
+          class="icon-pill"
+          title="Split Tile Right ({themeStore.config.shortcuts.splitRight})"
+          onclick={() => workspaceStore.splitLeaf(workspaceStore.activeLeaf.id, "row")}
+        >
+          <ArkIcon name="ui-sidebar" size={15} {motionTier} />
+        </button>
+        <button
+          type="button"
+          class={["icon-pill", workspaceStore.zenMode && "active-pill"]}
+          title="Toggle Zen Mode ({themeStore.config.shortcuts.zenMode})"
+          onclick={() => (workspaceStore.zenMode = !workspaceStore.zenMode)}
+        >
+          <ArkIcon name="ui-fullscreen" size={15} {motionTier} />
+        </button>
+      {/if}
 
-  <div class="waybar-right">
-    {#if showInlineTelemetry && snapshot}
-      <span class="telemetry-chip ark-mono" title="Active Storage & RAM Budget">
-        <ArkIcon name="res-disk" size={13} {motionTier} />
-        {fmtMem(snapshot.budget_report.storage.used_bytes)}
-        <span class="sep">·</span>
-        <ArkIcon name="res-ram" size={13} {motionTier} />
-        {fmtMem(hardware?.available_ram_bytes ?? snapshot.budget_report.ram.limit_bytes)}
-      </span>
-    {/if}
-
-    {#if themeStore.config.topBar.splitControls}
       <button
         type="button"
         class="icon-pill"
-        title="Split Tile Right (Alt+\)"
-        onclick={() => workspaceStore.splitLeaf(workspaceStore.activeLeaf.id, "row")}
+        title="Switch Light / Dark Theme ({themeStore.config.shortcuts.toggleTheme})"
+        onclick={() => themeStore.toggleLightDark()}
       >
-        <ArkIcon name="ui-sidebar" size={15} {motionTier} />
+        <ArkIcon
+          name={themeStore.activePalette.isDark ? "ui-theme-light" : "ui-theme-dark"}
+          size={15}
+          {motionTier}
+        />
       </button>
-      <button
-        type="button"
-        class={["icon-pill", workspaceStore.zenMode && "active-pill"]}
-        title="Toggle Zen Mode (F11)"
-        onclick={() => (workspaceStore.zenMode = !workspaceStore.zenMode)}
-      >
-        <ArkIcon name="ui-fullscreen" size={15} {motionTier} />
-      </button>
-    {/if}
 
-    <button
-      type="button"
-      class="icon-pill"
-      title="Switch Light / Dark Theme"
-      onclick={() => themeStore.toggleLightDark()}
-    >
-      <ArkIcon
-        name={themeStore.activePalette.isDark ? "ui-theme-light" : "ui-theme-dark"}
-        size={15}
-        {motionTier}
-      />
-    </button>
+      {#if themeStore.config.topBar.networkStatus}
+        <div bind:this={statusWrapEl} class="status-wrap">
+          <button
+            type="button"
+            class="status-pill"
+            onclick={() => (showResourcePopover = !showResourcePopover)}
+            title="Offline Governor & Resource Budget Bar"
+          >
+            <span class={["status-dot", snapshot?.porter_lan_active && "porter-live"]}></span>
+            <span class="status-text">
+              {#if snapshot?.porter_lan_active}
+                Porter Wi-Fi
+              {:else}
+                {snapshot?.resource_mode ?? "balanced"}
+              {/if}
+            </span>
+          </button>
 
-    {#if themeStore.config.topBar.networkStatus}
-      <div bind:this={statusWrapEl} class="status-wrap">
-        <button
-          type="button"
-          class="status-pill"
-          onclick={() => (showResourcePopover = !showResourcePopover)}
-          title="Offline Governor & Resource Budget Bar"
-        >
-          <span class={["status-dot", snapshot?.porter_lan_active && "porter-live"]}></span>
-          <span class="status-text">
-            {#if snapshot?.porter_lan_active}
-              Porter Wi-Fi
-            {:else}
-              {snapshot?.resource_mode ?? "balanced"}
-            {/if}
-          </span>
-        </button>
+          {#if showResourcePopover && snapshot}
+            <div class="popover">
+              <div class="pop-head">
+                <strong>Resource Governor</strong>
+                <span class="ark-mono" style="font-size:11px;color:var(--ark-ink-muted)">
+                  Motion: {snapshot.motion_tier}
+                </span>
+              </div>
 
-        {#if showResourcePopover && snapshot}
-          <div class="popover">
-            <div class="pop-head">
-              <strong>Resource Governor</strong>
-              <span class="ark-mono" style="font-size:11px;color:var(--ark-ink-muted)">
-                Motion: {snapshot.motion_tier}
-              </span>
-            </div>
+              <div class="mode-row">
+                {#each [
+                  { id: "eco", label: "Eco", icon: "mode-eco" },
+                  { id: "balanced", label: "Balanced", icon: "mode-balanced" },
+                  { id: "performance", label: "Perf", icon: "mode-performance" },
+                ] as m}
+                  <button
+                    type="button"
+                    class={["mode-btn", snapshot.resource_mode === m.id && "selected"]}
+                    onclick={() => onChangeResourceMode(m.id as ResourceMode)}
+                  >
+                    <ArkIcon name={m.icon} size={14} {motionTier} />
+                    {m.label}
+                  </button>
+                {/each}
+              </div>
 
-            <div class="mode-row">
-              {#each [
-                { id: "eco", label: "Eco", icon: "mode-eco" },
-                { id: "balanced", label: "Balanced", icon: "mode-balanced" },
-                { id: "performance", label: "Perf", icon: "mode-performance" },
-              ] as m}
+              <div class="meter-block">
+                <div class="meter-label">
+                  <span>Persistent Storage</span>
+                  <span class="ark-mono">
+                    {fmtMem(snapshot.budget_report.storage.used_bytes)} / {fmtMem(snapshot.budget_report.storage.limit_bytes)}
+                  </span>
+                </div>
+                <div class="meter-track">
+                  <div
+                    class="meter-fill"
+                    style="width: {Math.min(100, snapshot.budget_report.storage.utilization_permille / 10)}%"
+                  ></div>
+                </div>
+              </div>
+
+              <div class="meter-block">
+                <div class="meter-label">
+                  <span>Module RAM Ceiling</span>
+                  <span class="ark-mono">
+                    {fmtMem(snapshot.budget_report.ram.used_bytes)} / {fmtMem(snapshot.budget_report.ram.limit_bytes)}
+                  </span>
+                </div>
+                <div class="meter-track">
+                  <div
+                    class="meter-fill"
+                    style="width: {Math.min(100, snapshot.budget_report.ram.utilization_permille / 10)}%"
+                  ></div>
+                </div>
+              </div>
+
+              <div class="pop-foot">
+                <span>{snapshot.catalog_document_count} indexed docs · {snapshot.installed_package_count} packs</span>
                 <button
                   type="button"
-                  class={["mode-btn", snapshot.resource_mode === m.id && "selected"]}
-                  onclick={() => onChangeResourceMode(m.id as ResourceMode)}
+                  class="ark-btn"
+                  style="padding:3px 8px;font-size:11.5px"
+                  onclick={() => {
+                    showResourcePopover = false;
+                    workspaceStore.openView("packages");
+                  }}
                 >
-                  <ArkIcon name={m.icon} size={14} {motionTier} />
-                  {m.label}
+                  Configure
                 </button>
-              {/each}
-            </div>
-
-            <div class="meter-block">
-              <div class="meter-label">
-                <span>Persistent Storage</span>
-                <span class="ark-mono">
-                  {fmtMem(snapshot.budget_report.storage.used_bytes)} / {fmtMem(snapshot.budget_report.storage.limit_bytes)}
-                </span>
-              </div>
-              <div class="meter-track">
-                <div
-                  class="meter-fill"
-                  style="width: {Math.min(100, snapshot.budget_report.storage.utilization_permille / 10)}%"
-                ></div>
               </div>
             </div>
+          {/if}
+        </div>
+      {/if}
 
-            <div class="meter-block">
-              <div class="meter-label">
-                <span>Module RAM Ceiling</span>
-                <span class="ark-mono">
-                  {fmtMem(snapshot.budget_report.ram.used_bytes)} / {fmtMem(snapshot.budget_report.ram.limit_bytes)}
-                </span>
-              </div>
-              <div class="meter-track">
-                <div
-                  class="meter-fill"
-                  style="width: {Math.min(100, snapshot.budget_report.ram.utilization_permille / 10)}%"
-                ></div>
-              </div>
-            </div>
-
-            <div class="pop-foot">
-              <span>{snapshot.catalog_document_count} indexed docs · {snapshot.installed_package_count} packs</span>
-              <button
-                type="button"
-                class="ark-btn"
-                style="padding:3px 8px;font-size:11.5px"
-                onclick={() => {
-                  showResourcePopover = false;
-                  workspaceStore.openView("packages");
-                }}
-              >
-                Configure
-              </button>
-            </div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if !themeStore.config.nativeWindowFrame}
-      <div class="win-controls">
-        <button type="button" class="win-btn" title="Minimize" onclick={minWin}>
-          <ArkIcon name="ui-minus" size={14} motionTier="off" />
-        </button>
-        <button type="button" class="win-btn" title="Maximize" onclick={maxWin}>
-          <span class="max-box"></span>
-        </button>
-        <button type="button" class="win-btn win-close" title="Close" onclick={closeWin}>
-          <ArkIcon name="ui-close" size={14} motionTier="off" />
-        </button>
-      </div>
-    {/if}
-  </div>
+      {#if !themeStore.config.nativeWindowFrame}
+        <div class="win-controls">
+          <button type="button" class="win-btn" title="Minimize" onclick={minWin}>
+            <ArkIcon name="ui-minus" size={14} motionTier="off" />
+          </button>
+          <button type="button" class="win-btn" title="Maximize" onclick={maxWin}>
+            <span class="max-box"></span>
+          </button>
+          <button
+            type="button"
+            class="win-btn win-close"
+            title={themeStore.config.closeToTray ? "Hide to System Tray" : "Close"}
+            onclick={closeWin}
+          >
+            <ArkIcon name="ui-close" size={14} motionTier="off" />
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
 </header>
 
 <style>
@@ -322,6 +403,41 @@
     flex-shrink: 0;
     z-index: 30;
   }
+  .waybar.waybar-mobile {
+    height: 42px;
+    display: flex;
+    justify-content: space-between;
+    padding: 0 6px;
+    gap: 6px;
+  }
+  .m-left,
+  .m-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .m-left {
+    flex: 1;
+  }
+  .m-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .m-icon-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    color: var(--ark-ink-muted);
+    flex-shrink: 0;
+  }
+  .m-icon-btn:hover {
+    color: var(--ark-ink);
+  }
   .waybar-left,
   .waybar-right {
     display: flex;
@@ -337,6 +453,9 @@
     font-weight: 700;
     letter-spacing: 0.06em;
     font-size: 12.5px;
+  }
+  .waybar-mobile .brand-btn {
+    padding: 4px;
   }
   .brand-badge {
     width: 24px;
@@ -384,7 +503,7 @@
     max-width: 200px;
   }
   .omnibar-trigger {
-    width: clamp(240px, 34vw, 440px);
+    width: clamp(220px, 32vw, 440px);
     justify-content: space-between;
     background: var(--ark-bg-card);
     border: 1px solid var(--ark-line);
@@ -459,7 +578,7 @@
     position: absolute;
     top: calc(100% + 6px);
     right: 0;
-    width: 290px;
+    width: min(290px, calc(100vw - 20px));
     background: var(--ark-bg-card);
     border: 1px solid var(--ark-line-strong);
     border-radius: var(--ark-radius);
@@ -521,6 +640,10 @@
     align-items: center;
     margin-left: 2px;
   }
+  .win-controls.compact .win-btn {
+    width: 26px;
+    height: 28px;
+  }
   .win-btn {
     width: 30px;
     height: 28px;
@@ -541,13 +664,13 @@
     border: 1.5px solid currentColor;
     border-radius: 2px;
   }
-  @media (max-width: 780px) {
+  @media (max-width: 920px) {
     .crumb-title,
     .telemetry-chip {
       display: none;
     }
     .omnibar-trigger {
-      width: 190px;
+      width: 200px;
     }
   }
 </style>
