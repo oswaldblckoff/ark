@@ -68,6 +68,8 @@ pub struct NormalizedDocument {
     pub safe_html: String,
     pub outline: Vec<OutlineHeading>,
     pub links: Vec<ExtractedLink>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub provenance: SourceProvenance,
 }
 
@@ -108,6 +110,36 @@ pub trait PackageReader: Send + Sync + fmt::Debug {
     fn read_raw_asset(&self, asset_path: &str) -> Result<RawAsset, ArkError>;
 
     fn list_entries(&self, offset: u32, limit: u32) -> Result<Vec<EntrySummary>, ArkError>;
+
+    /// Fast zero-index title/entry lookup (`O(log N)` on ZIM B-trees, in-memory scan on EPUB/Markdown).
+    fn search_titles_fast(&self, query: &str, limit: usize) -> Result<Vec<EntrySummary>, ArkError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let entries = self.list_entries(0, 200)?;
+        let mut out: Vec<EntrySummary> = entries
+            .into_iter()
+            .filter(|e| {
+                !e.is_redirect
+                    && (e.title.to_lowercase().contains(&needle)
+                        || e.entry_path.to_lowercase().contains(&needle))
+            })
+            .collect();
+        out.sort_by_key(|e| {
+            let tl = e.title.to_lowercase();
+            let rank = if tl == needle {
+                0u8
+            } else if tl.starts_with(&needle) {
+                1
+            } else {
+                2
+            };
+            (rank, e.title.len())
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
 }
 
 /// Generates a deterministic, URL-safe `DocumentId` scoped to `(package_id, entry_path)`.

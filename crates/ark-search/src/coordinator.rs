@@ -45,11 +45,33 @@ impl SearchCoordinator {
         let indexes_dir = data_root.as_ref().join("indexes");
         fs::create_dir_all(&indexes_dir)?;
         let catalog = GlobalCatalog::open_file(indexes_dir.join("global-catalog.sqlite"))?;
+        let mut package_indexes = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+
+        if let Ok(entries) = fs::read_dir(&indexes_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("arkidx"))
+                    && let Ok(manifest) = ArkIdxManifest::load_from_dir(&path)
+                    && let Ok(opened) =
+                        PackageTextIndex::open_or_create_dir(manifest.package_id.clone(), &path)
+                {
+                    let _ = opened.reload();
+                    package_indexes.insert(manifest.package_id.clone(), Arc::new(opened));
+                    manifests.insert(manifest.package_id.clone(), manifest);
+                }
+            }
+        }
+
         Ok(Self {
             catalog,
             index_root_dir: Some(indexes_dir),
-            package_indexes: BTreeMap::new(),
-            manifests: BTreeMap::new(),
+            package_indexes,
+            manifests,
         })
     }
 
@@ -68,6 +90,19 @@ impl SearchCoordinator {
             indexed_doc_count: m.indexed_doc_count,
             next_resume_offset: m.next_resume_offset,
             total_entries: m.total_entries,
+        })
+    }
+
+    /// Executes at most ONE bounded batch (`batch_size` entries) of full-text indexing and checkpoints
+    /// progress to disk so large multi-gigabyte archives index smoothly in the background without blocking.
+    pub fn index_package_single_batch(
+        &mut self,
+        reader: &dyn PackageReader,
+        batch_size: u32,
+    ) -> Result<IndexProgress, ArkError> {
+        let done_one = std::sync::atomic::AtomicBool::new(false);
+        self.index_package_incremental(reader, batch_size, || {
+            done_one.swap(true, std::sync::atomic::Ordering::SeqCst)
         })
     }
 

@@ -9,6 +9,7 @@
     open: boolean;
     motionTier: MotionTier;
     onClose: () => void;
+    onOpenQuickCapture?: () => void;
     onSetResourceMode: (mode: ResourceMode) => void;
     onRefreshEngine: () => void;
   }
@@ -17,6 +18,7 @@
     open,
     motionTier,
     onClose,
+    onOpenQuickCapture,
     onSetResourceMode,
     onRefreshEngine,
   }: Props = $props();
@@ -60,6 +62,16 @@
           subTab: "graph",
           ...(split ? { inSplit: "row" } : {}),
         }),
+    },
+    {
+      id: ":capture",
+      label: "Quick Capture Thought (Daily Log / Inbox)",
+      hint: themeStore.config.shortcuts.quickCapture,
+      icon: "ui-plus",
+      run: () => {
+        if (onOpenQuickCapture) onOpenQuickCapture();
+        else workspaceStore.openView("vault");
+      },
     },
     {
       id: ":new note",

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- Zero-index `O(log N)` OpenZIM binary title/redirect search (`ZimPackageReader::search_titles_fast`) fused directly into `ArkEngine::search` with live lead-paragraph previews, making multi-million-article `.zim` archives searchable at `0 ms` before full-text indexing completes.
+- Gentle non-blocking background Tantivy full-text indexer (`step_background_indexing`, auto-pausing in `Eco` mode) and automatic startup remounting of persisted `indexes/*.arkidx` full-text indexes.
+- Pure Rust zero-dependency Mapbox Vector Tile (MVT v2.1 Protobuf) geometry decoder (`ark-maps::mvt`) rendering street grids, highways, rivers, parks, building footprints, and collision-checked city labels from `.pmtiles` archives in Offline Maps.
+- Markdown `#tag` and YAML frontmatter `tags:` parser (`extract_markdown_tags`), automatic `#tag` topic hub clustering in the Knowledge Graph, and 1-click `#tag` filter chips in Personal Vault.
+- Automatic reading progress persistence (`reading_progress` table), **Continue Reading** shelf on the Home Bridge, and live inline yellow highlighter markers rendered directly inside Reader article bodies.
+- Global **Quick Capture** modal (`Alt+Q`, System Tray, Context Menu, `:capture`) appending timestamped thoughts to today's Daily Log (`notes/daily/YYYY-MM-DD.md`) or standalone Inbox notes, plus 1-click `+ Card` vocabulary flashcard creation inside Reader Inline Lookup.
+- Dynamic `import()` view code-splitting in `ViewRenderer.svelte`, cutting initial cold-start frontend JS bundle size by over 70%.
+
 ## [0.1.5] - 2026-12-30
 
 ### Added

@@ -218,6 +218,7 @@ impl PackageReader for PdfPackageReader {
                 anchor: "ark-h-1".into(),
             }],
             links,
+            tags: Vec::new(),
             provenance: SourceProvenance {
                 package_id: self.metadata.package_id.clone(),
                 format: PackageFormat::Pdf,

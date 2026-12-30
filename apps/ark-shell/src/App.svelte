@@ -7,6 +7,7 @@
   import type {
     EngineSnapshot,
     HardwareTelemetry,
+    IndexProgress,
     InstalledPackageRecord,
     MotionTier,
     ResourceMode,
@@ -18,6 +19,7 @@
   import TileTree from "./components/TileTree.svelte";
   import FloatingWindowLayer from "./components/FloatingWindowLayer.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import QuickCaptureModal from "./components/QuickCaptureModal.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import ArkIcon from "./components/ArkIcon.svelte";
   import ArkLottie from "./components/ArkLottie.svelte";
@@ -27,6 +29,8 @@
   let packages = $state<InstalledPackageRecord[]>([]);
   let notes = $state<SavedNoteSummary[]>([]);
   let omnibarOpen = $state(false);
+  let quickCaptureOpen = $state(false);
+  let bgIndexProgress = $state<IndexProgress | null>(null);
   let showSplash = $state(themeStore.config.showSplashOnBoot);
 
   const motionTier = $derived<MotionTier>(snapshot?.motion_tier ?? "essential");
@@ -89,6 +93,11 @@
     ) {
       e.preventDefault();
       omnibarOpen = !omnibarOpen;
+      return;
+    }
+    if (matchesShortcut(e, sc.quickCapture)) {
+      e.preventDefault();
+      quickCaptureOpen = !quickCaptureOpen;
       return;
     }
     if (matchesShortcut(e, sc.newNote)) {
@@ -162,6 +171,8 @@
     void listen<string>("ark://tray-action", (ev) => {
       if (ev.payload === "omnibar") {
         omnibarOpen = true;
+      } else if (ev.payload === "quick_capture") {
+        quickCaptureOpen = true;
       } else if (ev.payload === "new_note") {
         workspaceStore.openView("vault");
       } else if (ev.payload === "library") {
@@ -170,6 +181,33 @@
     })
       .then((fn) => (unlistenTrayAction = fn))
       .catch(() => {});
+
+    // Gentle non-blocking background full-text indexer (auto-pauses in Eco mode or when idle/done)
+    let bgBusy = false;
+    const bgIndexInterval = setInterval(() => {
+      if (
+        bgBusy ||
+        document.hidden ||
+        !snapshot?.budget_report.background_jobs_allowed ||
+        snapshot?.resource_mode === "eco"
+      ) {
+        return;
+      }
+      bgBusy = true;
+      void invoke<IndexProgress | null>("step_background_indexing")
+        .then((prog) => {
+          bgIndexProgress = prog;
+          if (prog) {
+            void invoke<EngineSnapshot>("get_engine_snapshot")
+              .then((s) => (snapshot = s))
+              .catch(() => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          bgBusy = false;
+        });
+    }, 2600);
 
     void listen<EngineSnapshot>("ark://tray-snapshot", (ev) => {
       snapshot = ev.payload;
@@ -238,6 +276,7 @@
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
+      clearInterval(bgIndexInterval);
       if (splashTimer) clearTimeout(splashTimer);
       if (scanTimer) clearTimeout(scanTimer);
       if (unlistenTrayAction) unlistenTrayAction();
@@ -254,8 +293,10 @@
     <Waybar
       {snapshot}
       {hardware}
+      {bgIndexProgress}
       {motionTier}
       onOpenOmnibar={() => (omnibarOpen = true)}
+      onOpenQuickCapture={() => (quickCaptureOpen = true)}
       onChangeResourceMode={setResourceMode}
     />
   {/if}
@@ -292,6 +333,7 @@
         {notes}
         {motionTier}
         onOpenOmnibar={() => (omnibarOpen = true)}
+        onOpenQuickCapture={() => (quickCaptureOpen = true)}
         onSetResourceMode={setResourceMode}
         onRefreshEngine={refreshEngine}
       />
@@ -334,13 +376,25 @@
     open={omnibarOpen}
     {motionTier}
     onClose={() => (omnibarOpen = false)}
+    onOpenQuickCapture={() => {
+      omnibarOpen = false;
+      quickCaptureOpen = true;
+    }}
     onSetResourceMode={setResourceMode}
     onRefreshEngine={() => void refreshEngine()}
+  />
+
+  <QuickCaptureModal
+    open={quickCaptureOpen}
+    {motionTier}
+    onClose={() => (quickCaptureOpen = false)}
+    onSaved={refreshEngine}
   />
 
   <ContextMenu
     {motionTier}
     onOpenOmnibar={() => (omnibarOpen = true)}
+    onOpenQuickCapture={() => (quickCaptureOpen = true)}
     onRefreshEngine={refreshEngine}
   />
 

@@ -175,6 +175,7 @@ export interface NormalizedDocument {
   safe_html: string;
   outline: DocumentOutlineHeading[];
   links: ExtractedDocLink[];
+  tags?: string[];
   provenance: {
     format: "zim" | "markdown" | "epub" | "pdf" | "pmtiles";
     source_title: string;
@@ -207,6 +208,32 @@ export interface SavedNoteSummary {
   source_url: string | null;
   updated_unix: number;
   outgoing_link_count: number;
+  tags?: string[];
+}
+
+export interface ReadingProgressRecord {
+  package_id: string;
+  entry_path: string;
+  title: string;
+  scroll_ratio: number;
+  heading_anchor: string | null;
+  updated_unix: number;
+}
+
+export interface IndexProgress {
+  package_id: string;
+  state: "building" | "paused" | "ready" | "failed";
+  indexed_doc_count: number;
+  next_resume_offset: number;
+  total_entries: number;
+}
+
+export interface DecodedMapViewport {
+  tile_zoom: number;
+  tiles_decoded: number;
+  polygons: { kind: string; rings: [number, number][][] }[];
+  lines: { kind: string; points: [number, number][] }[];
+  labels: { name: string; kind: string; lon: number; lat: number }[];
 }
 
 export interface TrashedNoteSummary {
@@ -417,6 +444,7 @@ export type LayoutFormMode = "auto" | "desktop" | "mobile";
 
 export type ShortcutActionId =
   | "omnibar"
+  | "quickCapture"
   | "newNote"
   | "settings"
   | "toggleTheme"

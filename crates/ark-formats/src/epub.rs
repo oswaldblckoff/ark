@@ -286,6 +286,7 @@ impl PackageReader for EpubPackageReader {
             safe_html: sanitized.safe_html,
             outline: sanitized.outline,
             links: sanitized.links,
+            tags: Vec::new(),
             provenance: SourceProvenance {
                 package_id: self.metadata.package_id.clone(),
                 format: PackageFormat::Epub,

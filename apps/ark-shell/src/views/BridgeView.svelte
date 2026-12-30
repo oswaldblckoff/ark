@@ -1,10 +1,12 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     AnnotationRecord,
     EngineSnapshot,
     MotionTier,
+    ReadingProgressRecord,
     SavedNoteSummary,
     ViewKind,
   } from "../lib/types";
@@ -15,11 +17,13 @@
     notes: SavedNoteSummary[];
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
+    onOpenQuickCapture?: () => void;
   }
 
-  let { snapshot, notes, motionTier, onOpenOmnibar }: Props = $props();
+  let { snapshot, notes, motionTier, onOpenOmnibar, onOpenQuickCapture }: Props = $props();
 
   let bookmarks = $state<AnnotationRecord[]>([]);
+  let recentReading = $state<ReadingProgressRecord[]>([]);
 
   $effect(() => {
     void invoke<AnnotationRecord[]>("list_all_annotations_cmd", {
@@ -27,6 +31,12 @@
       limit: 6,
     })
       .then((res) => (bookmarks = res))
+      .catch(() => {});
+
+    void invoke<ReadingProgressRecord[]>("list_recent_reading_progress_cmd", {
+      limit: 4,
+    })
+      .then((res) => (recentReading = res))
       .catch(() => {});
   });
 
@@ -129,17 +139,30 @@
     <button type="button" class="hero-search" onclick={onOpenOmnibar}>
       <ArkIcon name="act-search" size={18} {motionTier} />
       <span>Search your notes &amp; archives, calculate, or run commands…</span>
-      <kbd>Ctrl K</kbd>
+      {#if !themeStore.isMobile}
+        <kbd>{themeStore.config.shortcuts.omnibar.replace(/\+/g, " ")}</kbd>
+      {/if}
     </button>
 
     <div class="quick-actions-row">
+      {#if onOpenQuickCapture}
+        <button
+          type="button"
+          class="ark-btn-primary"
+          title="Quick Capture ({themeStore.config.shortcuts.quickCapture})"
+          onclick={onOpenQuickCapture}
+        >
+          <ArkIcon name="ui-plus" size={14} {motionTier} />
+          Quick Capture
+        </button>
+      {/if}
       <button
         type="button"
-        class="ark-btn-primary"
+        class={onOpenQuickCapture ? "ark-btn" : "ark-btn-primary"}
         onclick={() => workspaceStore.openView("vault")}
       >
-        <ArkIcon name="ui-plus" size={14} {motionTier} />
-        Write Note
+        <ArkIcon name="nav-vault" size={14} {motionTier} />
+        Vault Studio
       </button>
       <button
         type="button"
@@ -257,6 +280,43 @@
         </section>
       {/each}
     </div>
+
+    {#if recentReading.length > 0}
+      <div class="recent-notes">
+        <span class="section-cap">Continue Reading</span>
+        <div class="reading-grid">
+          {#each recentReading as rp (`${rp.package_id}|${rp.entry_path}`)}
+            <button
+              type="button"
+              class="reading-card"
+              onclick={(e) =>
+                workspaceStore.openDocument(
+                  rp.package_id,
+                  rp.entry_path,
+                  rp.title,
+                  !themeStore.isMobile && e.shiftKey ? "split" : "current",
+                )}
+            >
+              <div class="rc-top">
+                <ArkIcon
+                  name={rp.package_id === "ark:pkg:user.vault" ? "src-note" : "src-book"}
+                  size={15}
+                  {motionTier}
+                />
+                <strong>{rp.title}</strong>
+                <span class="rc-pct ark-mono">{Math.max(1, Math.round(rp.scroll_ratio * 100))}%</span>
+              </div>
+              <div class="rc-track">
+                <div
+                  class="rc-fill"
+                  style="width: {Math.max(3, Math.round(rp.scroll_ratio * 100))}%"
+                ></div>
+              </div>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
 
     {#if bookmarks.length > 0}
       <div class="recent-notes">
@@ -500,6 +560,50 @@
     display: grid;
     gap: 8px;
     padding-top: 4px;
+  }
+  .reading-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 8px;
+  }
+  .reading-card {
+    display: grid;
+    gap: 7px;
+    padding: 10px 12px;
+    background: var(--ark-bg-elev);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    text-align: left;
+  }
+  .reading-card:hover {
+    border-color: var(--ark-line-strong);
+  }
+  .rc-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .rc-top strong {
+    flex: 1;
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rc-pct {
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+  }
+  .rc-track {
+    height: 4px;
+    background: var(--ark-bg-card);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .rc-fill {
+    height: 100%;
+    background: var(--ark-accent);
   }
   .note-chips {
     display: flex;
