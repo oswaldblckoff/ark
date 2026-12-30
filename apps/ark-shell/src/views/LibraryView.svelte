@@ -63,15 +63,28 @@
   // --- Living Knowledge Graph State (Integrated Companion Feature of Library) ---
   let centerQuery = $state("");
   let includeCandidates = $state(true);
+  let graphMaxNodes = $state<number>(
+    Math.min(
+      500,
+      Math.max(
+        40,
+        Number(
+          typeof localStorage !== "undefined" ? localStorage.getItem("ark.graph.maxNodes") : 0,
+        ) || 220,
+      ),
+    ),
+  );
   let graphScope = $state<"all" | "notes" | "archives">("all");
   let subgraph = $state<GraphSubgraph | null>(null);
   let graphSuggestions = $state<GraphNode[]>([]);
   let showGraphSuggest = $state(false);
   let activeSuggestIdx = $state(0);
-  let fromConcept = $state("Welcome to ARK Ecosystem");
-  let toConcept = $state("Hybrid Tiling & Knowledge Graph");
+  let fromConcept = $state("");
+  let toConcept = $state("");
   let pathSteps = $state<PathStep[]>([]);
   let graphStatus = $state<string | null>(null);
+  let lastAppliedInitialSubTab = "";
+  let lastAppliedInitialQuery = "";
 
   const visiblePackages = $derived(
     packages.filter((p) => {
@@ -271,21 +284,19 @@
   }
 
   async function loadGraph(overrideQuery?: string) {
-    const q = (overrideQuery ?? centerQuery).trim();
+    const q = (overrideQuery !== undefined ? overrideQuery : centerQuery).trim();
     graphStatus = null;
     showGraphSuggest = false;
     try {
       const res = await invoke<GraphSubgraph>("explore_knowledge_graph", {
         centerQuery: q,
-        maxDepth: 2,
-        maxNodes: q ? 60 : 140,
+        maxDepth: q ? 2 : 3,
+        maxNodes: graphMaxNodes,
         includeCandidates,
       });
       subgraph = res;
-      const centerNode = res.nodes.find((n) => n.node_id === res.center_id);
-      if (centerNode && !q) centerQuery = centerNode.label;
       if (res.nodes.length === 0 && q) {
-        graphStatus = `No graph concepts matched "${q}". Try a shorter prefix.`;
+        graphStatus = `No graph concepts matched "${q}". Clear the filter to view the Full Graph.`;
       }
     } catch (err) {
       graphStatus = String(err);
@@ -367,22 +378,64 @@
   }
 
   function selectGraphNode(node: GraphNode) {
-    if (node.node_id === subgraph?.center_id && node.package_id && node.entry_path) {
-      workspaceStore.openDocument(node.package_id, node.entry_path, node.label, "split");
+    const isAlreadyFocused =
+      centerQuery.trim().length > 0 && node.node_id === subgraph?.center_id;
+    if (isAlreadyFocused && node.package_id && node.entry_path) {
+      workspaceStore.openDocument(
+        node.package_id,
+        node.entry_path,
+        node.label,
+        themeStore.isMobile ? "current" : "split",
+      );
       return;
     }
     centerQuery = node.label;
     void loadGraph(node.label);
   }
 
+  function openGraphNodeDocument(node: GraphNode) {
+    if (node.package_id && node.entry_path) {
+      workspaceStore.openDocument(
+        node.package_id,
+        node.entry_path,
+        node.label,
+        themeStore.isMobile ? "current" : "split",
+      );
+    } else {
+      centerQuery = node.label;
+      void loadGraph(node.label);
+    }
+  }
+
+  function updateGraphMaxNodes(nextMax: number) {
+    graphMaxNodes = nextMax;
+    try {
+      localStorage.setItem("ark.graph.maxNodes", String(nextMax));
+    } catch {}
+    void loadGraph();
+  }
+
   $effect(() => {
-    if (initialSubTab) subTab = initialSubTab;
-    if (initialQuery) centerQuery = initialQuery;
+    if (initialSubTab && initialSubTab !== lastAppliedInitialSubTab) {
+      lastAppliedInitialSubTab = initialSubTab;
+      subTab = initialSubTab;
+    }
+    if (initialQuery !== lastAppliedInitialQuery) {
+      lastAppliedInitialQuery = initialQuery;
+      if (initialQuery) {
+        centerQuery = initialQuery;
+        if (subTab === "graph") {
+          void loadGraph(initialQuery);
+        }
+      }
+    }
   });
 
   $effect(() => {
     if (subTab === "graph") {
-      void loadGraph(centerQuery || initialQuery || "");
+      if (!subgraph) {
+        void loadGraph(centerQuery);
+      }
     } else if (subTab === "saved") {
       void refreshSavedAnnotations();
     } else if (!selectedPkgId && packages.length > 0 && !query.trim()) {
@@ -833,15 +886,35 @@
     <div class="graph-tab-body">
       <div class="graph-toolbar">
         <div class="autocomplete-host">
-          <input
-            bind:value={centerQuery}
-            onfocus={fetchGraphSuggestions}
-            oninput={fetchGraphSuggestions}
-            onblur={() => setTimeout(() => (showGraphSuggest = false), 160)}
-            onkeydown={handleGraphKeydown}
-            placeholder="Search any concept or note (e.g. MA → MAİN)…"
-            style="width:100%"
-          />
+          <div class="graph-search-box">
+            <ArkIcon name="act-search" size={14} {motionTier} />
+            <input
+              bind:value={centerQuery}
+              onfocus={fetchGraphSuggestions}
+              oninput={() => {
+                void fetchGraphSuggestions();
+                if (!centerQuery.trim()) {
+                  void loadGraph("");
+                }
+              }}
+              onblur={() => setTimeout(() => (showGraphSuggest = false), 160)}
+              onkeydown={handleGraphKeydown}
+              placeholder="All installed documents & notes — type to focus a topic…"
+            />
+            {#if centerQuery}
+              <button
+                type="button"
+                class="clear-x"
+                title="Clear filter and show Full Graph"
+                onclick={() => {
+                  centerQuery = "";
+                  void loadGraph("");
+                }}
+              >
+                ✕
+              </button>
+            {/if}
+          </div>
           {#if showGraphSuggest && graphSuggestions.length > 0}
             <div class="suggest-dropdown">
               {#each graphSuggestions as item, idx}
@@ -876,7 +949,7 @@
 
         <button
           type="button"
-          class="ark-btn"
+          class={[!centerQuery.trim() ? "ark-btn-primary" : "ark-btn"]}
           title="Zoom out to show the entire connected knowledge graph across all installed packages"
           onclick={() => {
             centerQuery = "";
@@ -911,18 +984,25 @@
       {#if filteredSubgraph}
         <GraphCanvas
           subgraph={filteredSubgraph}
+          isGlobalOverview={!centerQuery.trim()}
+          maxNodes={graphMaxNodes}
           {motionTier}
           onSelectNode={selectGraphNode}
+          onOpenDocument={openGraphNodeDocument}
+          onChangeMaxNodes={updateGraphMaxNodes}
           onReviewEdge={reviewEdge}
         />
       {/if}
 
-      <div class="why-box">
-        <div class="graph-toolbar">
-          <ArkIcon name="act-explain-path" size={16} {motionTier} />
-          <input bind:value={fromConcept} placeholder="From concept…" style="flex:1" />
+      <details class="why-box" open={pathSteps.length > 0 || Boolean(graphStatus)}>
+        <summary class="why-summary">
+          <ArkIcon name="act-explain-path" size={15} {motionTier} />
+          <span>Path Finder — Explain how two concepts or documents connect</span>
+        </summary>
+        <div class="graph-toolbar" style="margin-top:8px">
+          <input bind:value={fromConcept} placeholder="From concept or document…" style="flex:1" />
           <span>→</span>
-          <input bind:value={toConcept} placeholder="To concept…" style="flex:1" />
+          <input bind:value={toConcept} placeholder="To concept or document…" style="flex:1" />
           <button type="button" class="ark-btn" onclick={explainConnection}>
             Why Connected?
           </button>
@@ -945,7 +1025,7 @@
         {#if graphStatus}
           <small style="color:var(--ark-ink-muted)">{graphStatus}</small>
         {/if}
-      </div>
+      </details>
     </div>
   {/if}
 </div>
@@ -1295,7 +1375,33 @@
   .autocomplete-host {
     position: relative;
     flex: 1;
-    min-width: 220px;
+    min-width: 210px;
+  }
+  .graph-search-box {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 9px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+  }
+  .graph-search-box input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    padding: 6px 2px;
+  }
+  .why-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ark-ink-muted);
+    user-select: none;
   }
   .suggest-dropdown {
     position: absolute;

@@ -177,6 +177,21 @@ impl PersistentKnowledgeGraph {
         Ok(u64::try_from(c).unwrap_or(0))
     }
 
+    pub fn package_node_count(&self, package_id: &PackageId) -> Result<u64, ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("graph sqlite mutex poisoned".into()))?;
+        let c: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM graph_nodes WHERE package_id = ?1",
+                params![package_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("package node count failed: {e}")))?;
+        Ok(u64::try_from(c).unwrap_or(0))
+    }
+
     /// Incrementally ingests a `NormalizedDocument`, extracts its explicit internal and `[[Concept]]`
     /// links, and automatically discovers cross-package connections without scanning the whole library.
     pub fn ingest_document(&self, doc: &NormalizedDocument) -> Result<usize, ArkError> {
@@ -659,13 +674,13 @@ impl PersistentKnowledgeGraph {
     }
 
     /// Returns a global overview of the entire installed knowledge graph (prioritizing personal notes,
-    /// highest-degree hub concepts, and connected documents across all mounted packages).
+    /// mounted archive documents, and multi-source hub concepts across all installed packages).
     pub fn explore_global_overview(
         &self,
         max_nodes: usize,
         include_candidates: bool,
     ) -> Result<GraphSubgraph, ArkError> {
-        let capped_nodes = max_nodes.clamp(2, 250);
+        let capped_nodes = max_nodes.clamp(2, 600);
         let guard = self
             .conn
             .lock()
@@ -686,7 +701,12 @@ impl PersistentKnowledgeGraph {
                   AND e.status != 'rejected'
                  GROUP BY n.node_id
                  ORDER BY
-                    CASE WHEN n.kind = 'personal_note' THEN 0 ELSE 1 END ASC,
+                    CASE
+                        WHEN n.kind = 'personal_note' THEN 0
+                        WHEN n.kind = 'document' THEN 1
+                        WHEN COUNT(e.edge_id) > 1 THEN 1
+                        ELSE 2
+                    END ASC,
                     deg DESC,
                     LENGTH(n.label_norm) ASC
                  LIMIT ?1",
@@ -796,7 +816,7 @@ impl PersistentKnowledgeGraph {
             return self.explore_global_overview(max_nodes, include_candidates);
         }
         let capped_depth = max_depth.clamp(1, 5);
-        let capped_nodes = max_nodes.clamp(2, 250);
+        let capped_nodes = max_nodes.clamp(2, 600);
 
         let guard = self
             .conn
