@@ -16,7 +16,8 @@ use ark_learn::{
 use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, DownloadProgressEvent, InstallationPlan, MirrorEndpoint, OptionalModuleId,
-    OverlayPackageManifest,
+    OverlayPackageManifest, ReleaseUpdateCheckReport, check_github_major_release,
+    fetch_remote_catalog_feed_json,
 };
 use ark_porter::{
     BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, MicroCompileConfig,
@@ -52,6 +53,7 @@ pub struct AppState {
     active_downloads: Mutex<HashMap<String, ActiveDownloadFlags>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
+    storage_mode: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -64,11 +66,74 @@ pub struct WorkspaceStorageInfo {
     pub current_data_dir: String,
     pub default_data_dir: String,
     pub is_custom: bool,
+    pub storage_mode: String,
     pub pointer_file_path: String,
     pub free_disk_bytes: u64,
 }
 
-fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
+fn resolve_os_user_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return Some(PathBuf::from(local_app_data).join("ARK").join("ark-data"));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA")
+            && !app_data.trim().is_empty()
+        {
+            return Some(PathBuf::from(app_data).join("ARK").join("ark-data"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ARK")
+                    .join("ark-data"),
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("ark").join("ark-data"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("ark")
+                    .join("ark-data"),
+            );
+        }
+    }
+
+    None
+}
+
+fn is_protected_system_install_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\program files")
+        || lower.starts_with("/applications")
+        || lower.starts_with("/usr/")
+        || lower.starts_with("/opt/")
+        || lower == "/"
+}
+
+fn resolve_pointer_file_path(fallback_dir: &Path) -> PathBuf {
     if let Ok(app_data) = std::env::var("APPDATA")
         && !app_data.trim().is_empty()
     {
@@ -79,12 +144,81 @@ fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("ark")
-            .join("workspace-pointer.json");
+        #[cfg(target_os = "macos")]
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("ARK")
+                .join("workspace-pointer.json");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("ark")
+                .join("workspace-pointer.json");
+        }
     }
-    base_dir.join("ark-workspace-pointer.json")
+    fallback_dir.join("ark-workspace-pointer.json")
+}
+
+/// Determines the safe default data directory, pointer file path, and active storage mode:
+/// 1. `portable_usb` if `ark-portable` / `ark-portable.txt` sits next to the executable (self-contained USB drive mode).
+/// 2. `dev_workspace` during `cargo tauri dev` inside the ARK Git repository.
+/// 3. `installed_os_user` in installed production builds (`%LOCALAPPDATA%\ARK\ark-data`, `~/Library/Application Support/ARK/ark-data`, `~/.local/share/ark/ark-data`), avoiding read-only `Program Files` or `/Applications`.
+fn resolve_storage_bootstrap() -> (PathBuf, PathBuf, String) {
+    // 1. Check Portable USB stick marker next to executable
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+        && !is_protected_system_install_dir(exe_dir)
+    {
+        let has_marker =
+            exe_dir.join("ark-portable").exists() || exe_dir.join("ark-portable.txt").exists();
+        if has_marker {
+            return (
+                exe_dir.join("ark-data"),
+                exe_dir.join("ark-workspace-pointer.json"),
+                "portable_usb".to_owned(),
+            );
+        }
+    }
+
+    // 2. In debug builds inside the repository, keep `<repo_root>/ark-data` convenience
+    if cfg!(debug_assertions) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let repo_candidate = if cwd.ends_with("apps/ark-shell/src-tauri")
+            || cwd.ends_with("apps\\ark-shell\\src-tauri")
+        {
+            cwd.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .unwrap_or(&cwd)
+                .to_path_buf()
+        } else if cwd.ends_with("src-tauri") {
+            cwd.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .unwrap_or(&cwd)
+                .to_path_buf()
+        } else {
+            cwd
+        };
+        if repo_candidate.join("Cargo.toml").exists() {
+            let pointer = resolve_pointer_file_path(&repo_candidate);
+            return (
+                repo_candidate.join("ark-data"),
+                pointer,
+                "dev_workspace".to_owned(),
+            );
+        }
+    }
+
+    // 3. Installed production OS user application directory
+    let fallback_tmp = std::env::temp_dir().join("ark-data");
+    let os_data_dir = resolve_os_user_data_root().unwrap_or_else(|| fallback_tmp.clone());
+    let pointer = resolve_pointer_file_path(&os_data_dir);
+    (os_data_dir, pointer, "installed_os_user".to_owned())
 }
 
 fn copy_dir_recursive_skip_existing(src: &Path, dst: &Path) -> std::io::Result<usize> {
@@ -143,6 +277,7 @@ impl Default for AppState {
             active_downloads: Mutex::new(HashMap::new()),
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
+            storage_mode: "in_memory_test".to_owned(),
         }
     }
 }
@@ -173,9 +308,61 @@ fn get_seed_catalog(
 #[tauri::command]
 fn import_catalog_feed_json(raw_json: String, state: State<'_, AppState>) -> Result<usize, String> {
     let guard = state.lock_engine();
-    guard
+    let count = guard
         .import_catalog_feed_json(&raw_json)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(root) = guard.data_root() {
+        let cat_dir = root.join("catalogs");
+        let _ = std::fs::create_dir_all(&cat_dir);
+        let _ = std::fs::write(cat_dir.join("remote-mirrors.json"), &raw_json);
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn refresh_remote_mirror_catalog(
+    url: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_json = fetch_remote_catalog_feed_json(url.as_deref(), env!("CARGO_PKG_VERSION"))
+            .map_err(|e| e.to_string())?;
+        let state = app.state::<AppState>();
+        let guard = state.lock_engine();
+        let count = guard
+            .import_catalog_feed_json(&raw_json)
+            .map_err(|e| e.to_string())?;
+        if let Some(root) = guard.data_root() {
+            let cat_dir = root.join("catalogs");
+            let _ = std::fs::create_dir_all(&cat_dir);
+            let _ = std::fs::write(cat_dir.join("remote-mirrors.json"), &raw_json);
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("catalog update worker failed: {e}"))?
+}
+
+#[tauri::command]
+fn import_mirror_catalog_from_file(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let raw_json = std::fs::read_to_string(file_path.trim())
+        .map_err(|e| format!("Cannot read catalog JSON file: {e}"))?;
+    import_catalog_feed_json(raw_json, state)
+}
+
+#[tauri::command]
+async fn check_app_release_update(
+    repo_slug: Option<String>,
+) -> Result<ReleaseUpdateCheckReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_github_major_release(env!("CARGO_PKG_VERSION"), repo_slug.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("release check task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -943,10 +1130,17 @@ fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceSto
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.default_data_dir.clone());
     let hw = HardwareTelemetry::detect(Some(&current));
+    let is_custom = current != state.default_data_dir;
+    let mode_label = if is_custom {
+        "custom_external".to_owned()
+    } else {
+        state.storage_mode.clone()
+    };
     Ok(WorkspaceStorageInfo {
         current_data_dir: current.to_string_lossy().into_owned(),
         default_data_dir: state.default_data_dir.to_string_lossy().into_owned(),
-        is_custom: current != state.default_data_dir,
+        is_custom,
+        storage_mode: mode_label,
         pointer_file_path: state.pointer_file_path.to_string_lossy().into_owned(),
         free_disk_bytes: hw.free_disk_bytes,
     })
@@ -1666,22 +1860,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let base_dir = if cwd.ends_with("apps/ark-shell/src-tauri")
-        || cwd.ends_with("apps\\ark-shell\\src-tauri")
-    {
-        cwd.parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .unwrap_or(&cwd)
-            .to_path_buf()
-    } else if cwd.ends_with("src-tauri") {
-        cwd.parent().unwrap_or(&cwd).to_path_buf()
-    } else {
-        cwd
-    };
-    let default_data_dir = base_dir.join("ark-data");
-    let pointer_file_path = resolve_pointer_file_path(&base_dir);
+    let (default_data_dir, pointer_file_path, storage_mode) = resolve_storage_bootstrap();
     let data_dir = std::fs::read_to_string(&pointer_file_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<WorkspacePointer>(&raw).ok())
@@ -1753,6 +1932,7 @@ pub fn run() {
             active_downloads: Mutex::new(HashMap::new()),
             default_data_dir,
             pointer_file_path,
+            storage_mode,
         })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -1763,6 +1943,9 @@ pub fn run() {
             get_hardware_telemetry,
             get_seed_catalog,
             import_catalog_feed_json,
+            refresh_remote_mirror_catalog,
+            import_mirror_catalog_from_file,
+            check_app_release_update,
             add_custom_package_mirror,
             preview_resource_plan,
             set_custom_budget_limits,

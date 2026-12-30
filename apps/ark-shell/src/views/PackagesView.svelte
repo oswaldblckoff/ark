@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { pickOpenFile } from "../lib/dialogs";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     DownloadProgressEvent,
@@ -60,6 +61,7 @@
 
   let customMirrorPkg = $state("ark:pkg:kiwix.alpinelinux.en");
   let customMirrorUrl = $state("");
+  let refreshingMirrors = $state(false);
   let status = $state<string | null>(null);
   let isError = $state(false);
   let justVerified = $state(false);
@@ -289,6 +291,50 @@
     }
   }
 
+  async function refreshRemoteCatalog() {
+    refreshingMirrors = true;
+    isError = false;
+    status = "Checking GitHub for updated mirror catalog feed…";
+    try {
+      const count = await invoke<number>("refresh_remote_mirror_catalog", { url: null });
+      await loadCatalogAndPlan();
+      await onRefreshEngine();
+      status = `Mirror catalog updated (${count} verified packages available).`;
+    } catch (err) {
+      const msg = String(err);
+      if (msg.toLowerCase().includes("rollback") || msg.toLowerCase().includes("generation")) {
+        isError = false;
+        status = "Your mirror catalog is already on the latest generation ✓";
+      } else {
+        isError = true;
+        status = `Mirror update failed: ${msg}`;
+      }
+    } finally {
+      refreshingMirrors = false;
+    }
+  }
+
+  async function importOfflineCatalogFile() {
+    const picked = await pickOpenFile(
+      "Import Offline Mirror Catalog Feed (.json)",
+      "Catalog JSON",
+      ["json"],
+    );
+    if (!picked) return;
+    try {
+      const count = await invoke<number>("import_mirror_catalog_from_file", {
+        filePath: picked,
+      });
+      await loadCatalogAndPlan();
+      await onRefreshEngine();
+      isError = false;
+      status = `Imported offline mirror feed (${count} packages).`;
+    } catch (err) {
+      isError = true;
+      status = String(err);
+    }
+  }
+
   $effect(() => {
     void loadCatalogAndPlan();
     let unlisten: UnlistenFn | null = null;
@@ -313,12 +359,33 @@
       <h2>Knowledge Catalog &amp; Downloads</h2>
       <p>Pick ready-made offline encyclopaedias, developer manuals, and vector maps. Every download is resumable (HTTP 206), SHA-256 verified, and stored inside your workspace folder.</p>
     </div>
-    {#if hardware}
-      <div class="disk-pill ark-mono">
-        <ArkIcon name="res-disk" size={14} {motionTier} />
-        Free Disk: <b>{fmt(hardware.free_disk_bytes)}</b>
-      </div>
-    {/if}
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button
+        type="button"
+        class="ark-btn"
+        disabled={refreshingMirrors}
+        title="Fetch latest mirror catalog feed from GitHub without reinstalling ARK"
+        onclick={refreshRemoteCatalog}
+      >
+        <ArkIcon name="ui-refresh" size={14} {motionTier} />
+        {refreshingMirrors ? "Updating…" : "Update Mirrors"}
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        title="Import a mirror catalog .json file offline from USB"
+        onclick={importOfflineCatalogFile}
+      >
+        <ArkIcon name="act-import" size={14} {motionTier} />
+        Import Feed…
+      </button>
+      {#if hardware}
+        <div class="disk-pill ark-mono">
+          <ArkIcon name="res-disk" size={14} {motionTier} />
+          Free Disk: <b>{fmt(hardware.free_disk_bytes)}</b>
+        </div>
+      {/if}
+    </div>
   </header>
 
   {#if installingId && progressByPkg[installingId]}

@@ -1,0 +1,98 @@
+name: Release Multi-OS Installers
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-lockstep:
+    name: Verify Lockstep SemVer & Rust Suite
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & WebKitGTK headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check lockstep version alignment & frontend types
+        run: |
+          node scripts/version.mjs check
+          npm --prefix apps/ark-shell ci || npm --prefix apps/ark-shell install
+          npm --prefix apps/ark-shell run check
+          npm --prefix apps/ark-shell run build
+
+      - name: Run strict Clippy & workspace unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+  build-installers:
+    name: Build (${{ matrix.label }})
+    needs: verify-lockstep
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 (.exe / .msi)
+            os: windows-latest
+            args: ""
+          - label: Linux x64 (.AppImage / .deb)
+            os: ubuntu-22.04
+            args: ""
+          - label: macOS Apple Silicon (.dmg)
+            os: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - label: macOS Intel (.dmg)
+            os: macos-latest
+            args: "--target x86_64-apple-darwin"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system packages
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/ark-shell ci || npm --prefix apps/ark-shell install
+
+      - name: Build Tauri Release Bundles & Publish on Tag
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/ark-shell
+          tagName: v__VERSION__
+          releaseName: "ARK v__VERSION__"
+          releaseBody: "See CHANGELOG.md for full release details. Your external ARK workspace folder and downloaded offline archives upgrade seamlessly."
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

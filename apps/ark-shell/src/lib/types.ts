@@ -66,8 +66,28 @@ export interface WorkspaceStorageInfo {
   current_data_dir: string;
   default_data_dir: string;
   is_custom: boolean;
+  storage_mode?: string;
   pointer_file_path: string;
   free_disk_bytes: number;
+}
+
+export interface ReleaseInstallerAsset {
+  name: string;
+  size_bytes: number;
+  download_url: string;
+  platform: string;
+}
+
+export interface ReleaseUpdateCheckReport {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_title: string;
+  release_notes: string;
+  published_at: string | null;
+  assets: ReleaseInstallerAsset[];
+  status_message: string;
 }
 
 export interface DownloadProgressEvent {
