@@ -8,6 +8,7 @@
     EngineSnapshot,
     MotionTier,
     ReaderFontFamily,
+    ReleaseUpdateCheckReport,
     ResourceMode,
     WorkspaceStorageInfo,
   } from "../lib/types";
@@ -42,6 +43,29 @@
 
   let dotfileText = $state("");
   let feedback = $state<string | null>(null);
+  let checkingRelease = $state(false);
+  let releaseReport = $state<ReleaseUpdateCheckReport | null>(null);
+
+  function storageModeLabel(info: WorkspaceStorageInfo): string {
+    if (info.is_custom || info.storage_mode === "custom_external") return "Custom External Folder";
+    if (info.storage_mode === "portable_usb") return "Portable USB Drive Mode (ark-portable)";
+    if (info.storage_mode === "dev_workspace") return "Developer Workspace Folder";
+    return "Standard OS User Data Folder";
+  }
+
+  async function checkForMajorUpdates() {
+    checkingRelease = true;
+    feedback = null;
+    try {
+      releaseReport = await invoke<ReleaseUpdateCheckReport>("check_app_release_update", {
+        repoSlug: null,
+      });
+    } catch (err) {
+      feedback = `Update check failed: ${String(err)}`;
+    } finally {
+      checkingRelease = false;
+    }
+  }
 
   const SECTIONS: { id: SettingsSection; label: string; desc: string; icon: string }[] = [
     {
@@ -206,7 +230,7 @@
 
         {#if storageInfo}
           <div class="stat-pill">
-            <span>Currently Active ({storageInfo.is_custom ? "Custom External Folder" : "Default Folder"})</span>
+            <span>Currently Active ({storageModeLabel(storageInfo)})</span>
             <strong class="ark-mono" style="word-break:break-all;font-size:12.5px">
               {storageInfo.current_data_dir}
             </strong>
@@ -658,6 +682,69 @@
             <span style="font-size:11px;color:var(--ark-ok)">Forward/backward guard active ✓</span>
           </div>
         </div>
+      </section>
+
+      <section class="group-card">
+        <div class="dotfile-head">
+          <div class="group-title">
+            <strong>Major Release Updates (Privacy-First · Manual Only)</strong>
+            <span>ARK never connects to the internet in the background. Check GitHub Releases only when you want a major upgrade — your workspace data folder stays untouched.</span>
+          </div>
+          <button
+            type="button"
+            class="ark-btn-primary"
+            disabled={checkingRelease}
+            onclick={checkForMajorUpdates}
+          >
+            <ArkIcon name="ui-refresh" size={14} {motionTier} />
+            {checkingRelease ? "Checking GitHub…" : "Check for Major Updates"}
+          </button>
+        </div>
+
+        {#if releaseReport}
+          <div class="stat-pill">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="color: {releaseReport.update_available ? 'var(--ark-ok)' : 'var(--ark-ink)'}">
+                {releaseReport.status_message}
+              </strong>
+              <button
+                type="button"
+                class="ark-btn"
+                style="font-size:11.5px;padding:3px 9px"
+                onclick={() => {
+                  void navigator.clipboard.writeText(releaseReport!.release_url);
+                  feedback = `Copied release page URL: ${releaseReport!.release_url}`;
+                }}
+              >
+                Copy Release URL
+              </button>
+            </div>
+
+            {#if releaseReport.update_available}
+              {#if releaseReport.release_notes}
+                <pre class="ark-mono" style="margin:6px 0 0;white-space:pre-wrap;font-size:11.5px;color:var(--ark-ink-muted);max-height:150px;overflow-y:auto">{releaseReport.release_notes}</pre>
+              {/if}
+              {#if releaseReport.assets.length > 0}
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+                  {#each releaseReport.assets as asset}
+                    <button
+                      type="button"
+                      class="ark-btn"
+                      style="font-size:11.5px;padding:4px 9px"
+                      title="Click to copy direct installer download link"
+                      onclick={() => {
+                        void navigator.clipboard.writeText(asset.download_url);
+                        feedback = `Copied installer link for ${asset.name}`;
+                      }}
+                    >
+                      [{asset.platform.toUpperCase()}] {asset.name} ({fmtDisk(asset.size_bytes)})
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
       </section>
 
       <section class="group-card">
