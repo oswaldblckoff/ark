@@ -391,6 +391,26 @@ impl ZimPackageReader {
         Ok(None)
     }
 
+    /// Finds the first directory index `>= (target_ns, prefix_url)` in `O(log N)` pointer reads.
+    fn lower_bound_ns_url(&self, target_ns: u8, prefix_url: &str) -> Result<u32, ArkError> {
+        let mut low = 0u32;
+        let mut high = self.header.entry_count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let entry = self.read_entry_by_index(mid)?;
+            let cmp = entry
+                .namespace
+                .cmp(&target_ns)
+                .then_with(|| entry.url.as_bytes().cmp(prefix_url.as_bytes()));
+            if cmp == Ordering::Less {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(low)
+    }
+
     fn resolve_redirects(
         &self,
         mut entry: ZimDirEntry,
@@ -666,6 +686,7 @@ impl PackageReader for ZimPackageReader {
             safe_html: sanitized.safe_html,
             outline: sanitized.outline,
             links: sanitized.links,
+            tags: Vec::new(),
             provenance: SourceProvenance {
                 package_id: self.metadata.package_id.clone(),
                 format: PackageFormat::Zim,
@@ -727,6 +748,105 @@ impl PackageReader for ZimPackageReader {
             });
         }
         Ok(items)
+    }
+
+    fn search_titles_fast(&self, query: &str, limit: usize) -> Result<Vec<EntrySummary>, ArkError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let needle_lower = trimmed.to_lowercase();
+        let raw_under = trimmed.replace(' ', "_");
+        let lower_under = needle_lower.replace(' ', "_");
+        let cap_under = {
+            let mut chars = raw_under.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => raw_under.clone(),
+            }
+        };
+
+        let mut base_probes = Vec::new();
+        for p in [raw_under, cap_under, lower_under] {
+            if !p.is_empty() && !base_probes.contains(&p) {
+                base_probes.push(p);
+            }
+        }
+        let mut all_probes = base_probes.clone();
+        for p in &base_probes {
+            let a_pref = format!("A/{p}");
+            if !all_probes.contains(&a_pref) {
+                all_probes.push(a_pref);
+            }
+        }
+
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut collected = Vec::new();
+
+        for ns in [b'C', b'A'] {
+            for probe in &all_probes {
+                let start_idx = self.lower_bound_ns_url(ns, probe)?;
+                let scan_end = start_idx.saturating_add(40).min(self.header.entry_count);
+                for idx in start_idx..scan_end {
+                    let entry = self.read_entry_by_index(idx)?;
+                    if entry.namespace != ns {
+                        break;
+                    }
+                    let url_clean = entry.url.strip_prefix("A/").unwrap_or(&entry.url);
+                    let url_fold = url_clean.replace('_', " ").to_lowercase();
+                    let title_fold = entry.title.to_lowercase();
+                    if !url_fold.starts_with(&needle_lower)
+                        && !title_fold.starts_with(&needle_lower)
+                    {
+                        // Once binary-sorted URL passes our case-folded prefix window, stop early
+                        if !entry.url.starts_with(probe) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let Ok(resolved) = self.resolve_redirects(entry, &url_fold) else {
+                        continue;
+                    };
+                    if resolved.namespace == b'M'
+                        || !matches!(resolved.payload, ZimEntryPayload::Content { .. })
+                    {
+                        continue;
+                    }
+                    let mime = self.mime_for_id(resolved.mime_id);
+                    let m_low = mime.to_ascii_lowercase();
+                    if !(m_low.starts_with("text/html")
+                        || m_low.starts_with("application/xhtml")
+                        || m_low.starts_with("text/plain"))
+                    {
+                        continue;
+                    }
+                    let canonical = Self::format_entry_path(resolved.namespace, &resolved.url);
+                    if seen_paths.insert(canonical.clone()) {
+                        collected.push(EntrySummary {
+                            entry_path: canonical,
+                            title: resolved.title,
+                            mime_type: mime,
+                            is_redirect: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        collected.sort_by_key(|item| {
+            let tf = item.title.to_lowercase();
+            let rank = if tf == needle_lower {
+                0u8
+            } else if tf.starts_with(&needle_lower) {
+                1
+            } else {
+                2
+            };
+            (rank, item.title.len())
+        });
+        collected.truncate(limit);
+        Ok(collected)
     }
 }
 
@@ -873,5 +993,19 @@ mod tests {
             .list_entries(0, 10)
             .expect("lists non-metadata entries");
         assert_eq!(entries.len(), 3);
+
+        // Zero-index O(log N) title search must resolve both direct lowercase "wat" and redirect "h2o" -> "Water"!
+        let fast_direct = reader
+            .search_titles_fast("wat", 5)
+            .expect("fast b-tree prefix lookup");
+        assert_eq!(fast_direct.len(), 1);
+        assert_eq!(fast_direct[0].title, "Water");
+        assert_eq!(fast_direct[0].entry_path, "Water");
+
+        let fast_redirect = reader
+            .search_titles_fast("h2o", 5)
+            .expect("fast b-tree redirect lookup");
+        assert_eq!(fast_redirect.len(), 1);
+        assert_eq!(fast_redirect[0].entry_path, "Water");
     }
 }

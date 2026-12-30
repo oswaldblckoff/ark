@@ -6,7 +6,7 @@ pub mod sanitize;
 pub mod zim;
 
 pub use epub::EpubPackageReader;
-pub use markdown::MarkdownPackageReader;
+pub use markdown::{MarkdownPackageReader, extract_markdown_tags};
 pub use model::{
     EntrySummary, ExtractedLink, LinkKind, NormalizedDocument, OutlineHeading, PackageFormat,
     PackageMetadata, PackageReader, RawAsset, SourceProvenance, derive_document_id,

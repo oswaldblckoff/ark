@@ -2,22 +2,32 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { EngineSnapshot, HardwareTelemetry, MotionTier, ResourceMode } from "../lib/types";
+  import type {
+    EngineSnapshot,
+    HardwareTelemetry,
+    IndexProgress,
+    MotionTier,
+    ResourceMode,
+  } from "../lib/types";
   import ArkIcon from "./ArkIcon.svelte";
 
   interface Props {
     snapshot: EngineSnapshot | null;
     hardware: HardwareTelemetry | null;
+    bgIndexProgress?: IndexProgress | null;
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
+    onOpenQuickCapture?: () => void;
     onChangeResourceMode: (mode: ResourceMode) => void;
   }
 
   let {
     snapshot,
     hardware,
+    bgIndexProgress = null,
     motionTier,
     onOpenOmnibar,
+    onOpenQuickCapture,
     onChangeResourceMode,
   }: Props = $props();
 
@@ -132,6 +142,17 @@
     </div>
 
     <div class="m-right">
+      {#if onOpenQuickCapture}
+        <button
+          type="button"
+          class="m-icon-btn"
+          title="Quick Capture ({themeStore.config.shortcuts.quickCapture})"
+          onclick={onOpenQuickCapture}
+        >
+          <ArkIcon name="ui-plus" size={16} {motionTier} />
+        </button>
+      {/if}
+
       <button
         type="button"
         class="m-icon-btn"
@@ -242,6 +263,17 @@
         </span>
       {/if}
 
+      {#if onOpenQuickCapture}
+        <button
+          type="button"
+          class="icon-pill"
+          title="Quick Capture Thought ({themeStore.config.shortcuts.quickCapture})"
+          onclick={onOpenQuickCapture}
+        >
+          <ArkIcon name="ui-plus" size={15} {motionTier} />
+        </button>
+      {/if}
+
       {#if themeStore.config.topBar.splitControls}
         <button
           type="button"
@@ -286,6 +318,8 @@
             <span class="status-text">
               {#if snapshot?.porter_lan_active}
                 Porter Wi-Fi
+              {:else if bgIndexProgress}
+                Indexing {Math.min(99, Math.round((bgIndexProgress.next_resume_offset / Math.max(1, bgIndexProgress.total_entries)) * 100))}%
               {:else}
                 {snapshot?.resource_mode ?? "balanced"}
               {/if}

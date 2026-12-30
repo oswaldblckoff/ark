@@ -9,10 +9,11 @@
   interface Props {
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
+    onOpenQuickCapture?: () => void;
     onRefreshEngine: () => Promise<void>;
   }
 
-  let { motionTier, onOpenOmnibar, onRefreshEngine }: Props = $props();
+  let { motionTier, onOpenOmnibar, onOpenQuickCapture, onRefreshEngine }: Props = $props();
 
   interface MenuActionItem {
     id: string;
@@ -609,6 +610,16 @@
       separatorBefore: actions.length > 0,
       run: () => onOpenOmnibar(),
     });
+
+    if (onOpenQuickCapture) {
+      actions.push({
+        id: "ws-quick-capture",
+        label: "Quick Capture Thought",
+        icon: "ui-plus",
+        shortcut: isMobile ? undefined : sc.quickCapture,
+        run: () => onOpenQuickCapture(),
+      });
+    }
 
     actions.push({
       id: "ws-new-note",

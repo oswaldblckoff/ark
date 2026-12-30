@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use ark_types::{ArkError, PackageId, VAULT_SQLITE_SCHEMA_VERSION};
 use rusqlite::Connection;
 
-pub use annotations::{AnnotationKind, AnnotationRecord};
+pub use annotations::{AnnotationKind, AnnotationRecord, ReadingProgressRecord};
 pub use clipper::ClippedArticle;
 pub use notes::{BacklinkRecord, SavedNoteSummary, TrashedNoteSummary};
 
@@ -138,6 +138,24 @@ impl PersonalVault {
                      kind TEXT NOT NULL,
                      source_url TEXT,
                      trashed_unix INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS vault_tags (
+                     entry_path TEXT NOT NULL REFERENCES vault_notes(entry_path) ON DELETE CASCADE,
+                     tag TEXT NOT NULL,
+                     PRIMARY KEY (entry_path, tag)
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_vault_tags_tag ON vault_tags(tag);
+
+                 CREATE TABLE IF NOT EXISTS reading_progress (
+                     package_id TEXT NOT NULL,
+                     entry_path TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     scroll_ratio REAL NOT NULL,
+                     heading_anchor TEXT,
+                     updated_unix INTEGER NOT NULL,
+                     PRIMARY KEY (package_id, entry_path)
                  );",
             )
             .map_err(|e| ArkError::CatalogFailure(format!("vault schema init failed: {e}")))?;

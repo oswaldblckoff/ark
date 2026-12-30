@@ -163,6 +163,94 @@ struct FrontmatterMeta {
     license: Option<String>,
     author: Option<String>,
     language: Option<String>,
+    tags: Vec<String>,
+}
+
+fn normalize_tag_token(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('#')
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '[' | ']' | ',' | ';'));
+    if cleaned.len() < 2 || cleaned.len() > 40 {
+        return None;
+    }
+    let mut chars = cleaned.chars();
+    let first = chars.next()?;
+    if !first.is_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')) {
+        return None;
+    }
+    // Reject 3- or 6-character pure hex color codes like #efebd8 or #fff
+    if matches!(cleaned.len(), 3 | 6) && cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(cleaned.to_lowercase())
+}
+
+/// Extracts normalized `#tags` from both YAML frontmatter (`tags: [a, b]`) and inline `#hashtags`,
+/// safely ignoring Markdown headings (`# Heading`), fenced code blocks, and inline code spans.
+pub fn extract_markdown_tags(raw_markdown: &str) -> Vec<String> {
+    let (fm, body) = split_frontmatter(raw_markdown);
+    let mut seen = Vec::<String>::new();
+    let mut push_unique = |t: String| {
+        if !seen.contains(&t) {
+            seen.push(t);
+        }
+    };
+
+    for t in fm.tags {
+        push_unique(t);
+    }
+
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed_line = line.trim_start();
+        if trimmed_line.starts_with("```") || trimmed_line.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let mut in_inline_code = false;
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '`' {
+                in_inline_code = !in_inline_code;
+                i += 1;
+                continue;
+            }
+            if !in_inline_code && ch == '#' {
+                let prev_ok = i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], '(' | '[' | '{' | ',' | ';');
+                let next_alpha = i + 1 < chars.len() && chars[i + 1].is_alphabetic();
+                if prev_ok && next_alpha {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < chars.len()
+                        && (chars[end].is_alphanumeric() || matches!(chars[end], '_' | '-' | '/'))
+                    {
+                        end += 1;
+                    }
+                    let candidate: String = chars[start..end].iter().collect();
+                    if let Some(norm) = normalize_tag_token(&candidate) {
+                        push_unique(norm);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    seen
 }
 
 fn split_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
@@ -197,6 +285,15 @@ fn split_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
                 "license" => meta.license = Some(val),
                 "author" | "creator" => meta.author = Some(val),
                 "lang" | "language" => meta.language = Some(val),
+                "tags" | "tag" => {
+                    for part in val.trim_matches(|c| c == '[' || c == ']').split([',', ' ']) {
+                        if let Some(t) = normalize_tag_token(part)
+                            && !meta.tags.contains(&t)
+                        {
+                            meta.tags.push(t);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -270,6 +367,7 @@ impl PackageReader for MarkdownPackageReader {
         }
 
         let raw_md = fs::read_to_string(&file_path)?;
+        let tags = extract_markdown_tags(&raw_md);
         let (fm, body) = split_frontmatter(&raw_md);
         let expanded = expand_wikilinks(body);
 
@@ -301,6 +399,7 @@ impl PackageReader for MarkdownPackageReader {
             safe_html: sanitized.safe_html,
             outline: sanitized.outline,
             links: sanitized.links,
+            tags,
             provenance: SourceProvenance {
                 package_id: self.metadata.package_id.clone(),
                 format: PackageFormat::Markdown,
@@ -348,6 +447,35 @@ impl PackageReader for MarkdownPackageReader {
             .collect();
         Ok(summaries)
     }
+
+    fn search_titles_fast(&self, query: &str, limit: usize) -> Result<Vec<EntrySummary>, ArkError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut hits: Vec<EntrySummary> = self
+            .entries
+            .keys()
+            .filter(|k| {
+                k.to_lowercase().replace('_', " ").contains(&needle)
+                    || k.to_lowercase().contains(&needle)
+            })
+            .take(limit * 2)
+            .map(|k| EntrySummary {
+                entry_path: k.clone(),
+                title: k
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(k)
+                    .trim_end_matches(".md")
+                    .replace(['-', '_'], " "),
+                mime_type: "text/markdown".to_owned(),
+                is_redirect: false,
+            })
+            .collect();
+        hits.truncate(limit);
+        Ok(hits)
+    }
 }
 
 #[cfg(test)]
@@ -361,9 +489,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("notes/assets")).expect("create test dir");
 
-        let note = "---\ntitle: Solar Power Basics\nlicense: CC-BY-4.0\nlang: en\n---\n\
+        let note = "---\ntitle: Solar Power Basics\nlicense: CC-BY-4.0\nlang: en\ntags: [energy, off-grid]\n---\n\
                     # Photovoltaics\n\n\
-                    Connects to [[Electrical Resistance|Resistance]] and [Guide](setup.md).\n\n\
+                    Connects to [[Electrical Resistance|Resistance]] and [Guide](setup.md) #solar #hardware `#ignored_code`.\n\n\
                     ![Cell](assets/cell.png)\n\
                     <script>malicious()</script>\n";
         fs::write(tmp_dir.join("notes/solar.md"), note).expect("write md");
@@ -377,6 +505,7 @@ mod tests {
             .expect("read solar note");
         assert_eq!(doc.title, "Solar Power Basics");
         assert_eq!(doc.provenance.license.as_deref(), Some("CC-BY-4.0"));
+        assert_eq!(doc.tags, vec!["energy", "off-grid", "solar", "hardware"]);
         assert!(!doc.safe_html.contains("<script"));
         assert!(
             doc.safe_html

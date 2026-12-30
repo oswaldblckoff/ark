@@ -37,6 +37,19 @@
   let expandedFolders = $state<Set<string>>(new Set(["welcome"]));
   let activeFolder = $state<string>("");
   let noteSearch = $state("");
+  let activeTagFilter = $state<string>("");
+
+  const allVaultTags = $derived.by<{ tag: string; count: number }[]>(() => {
+    const counts = new Map<string, number>();
+    for (const n of notes) {
+      for (const t of n.tags ?? []) {
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  });
 
   let showNewFolderBox = $state(false);
   let newFolderName = $state("");
@@ -232,13 +245,17 @@
   // Build recursive folder tree merging explicit empty folders & every note's directory path
   const treeData = $derived.by<{ branches: TreeBranch[]; rootNotes: SavedNoteSummary[] }>(() => {
     const needle = noteSearch.trim().toLowerCase();
-    const visibleNotes = needle
+    const bySearch = needle
       ? notes.filter(
           (n) =>
             n.title.toLowerCase().includes(needle) ||
-            n.entry_path.toLowerCase().includes(needle),
+            n.entry_path.toLowerCase().includes(needle) ||
+            (n.tags ?? []).some((t) => t.includes(needle.replace(/^#/, ""))),
         )
       : notes;
+    const visibleNotes = activeTagFilter
+      ? bySearch.filter((n) => (n.tags ?? []).includes(activeTagFilter))
+      : bySearch;
 
     const branchMap = new Map<string, TreeBranch>();
     const ensureBranch = (path: string): TreeBranch => {
@@ -776,9 +793,25 @@
 
       <input
         bind:value={noteSearch}
-        placeholder="Filter notes & folders…"
+        placeholder="Filter notes, folders, or #tags…"
         style="font-size:12px"
       />
+
+      {#if allVaultTags.length > 0}
+        <div class="vault-tag-bar">
+          {#each allVaultTags.slice(0, 14) as tg (tg.tag)}
+            <button
+              type="button"
+              class={["v-tag-chip ark-mono", activeTagFilter === tg.tag && "active"]}
+              title="Filter notes by #{tg.tag} (click again to clear)"
+              onclick={() => (activeTagFilter = activeTagFilter === tg.tag ? "" : tg.tag)}
+            >
+              #{tg.tag}
+              <span>{tg.count}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       <div class="tree-scroll">
         <button
@@ -1541,6 +1574,32 @@
     font-size: 11.5px;
     border: 1px solid var(--ark-line);
     background: var(--ark-bg-elev);
+  }
+  .vault-tag-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    max-height: 56px;
+    overflow-y: auto;
+  }
+  .v-tag-chip {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    color: var(--ark-ink-muted);
+    gap: 4px;
+  }
+  .v-tag-chip span {
+    opacity: 0.65;
+    font-size: 9.5px;
+  }
+  .v-tag-chip.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    border-color: var(--ark-accent);
+    font-weight: 600;
   }
   @media (max-width: 820px) {
     .vault-layout:not(.is-mobile) {

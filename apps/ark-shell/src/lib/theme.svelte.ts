@@ -16,6 +16,7 @@ export const MOBILE_BREAKPOINT_PX = 760;
 
 export const DEFAULT_SHORTCUTS: ShortcutBindings = {
   omnibar: "Ctrl+K",
+  quickCapture: "Alt+Q",
   newNote: "Ctrl+N",
   settings: "Ctrl+,",
   toggleTheme: "Alt+T",
@@ -35,6 +36,11 @@ export const SHORTCUT_DESCRIPTIONS: {
     id: "omnibar",
     label: "Search & Command Palette",
     desc: "Open global document search, calculator & :commands",
+  },
+  {
+    id: "quickCapture",
+    label: "Quick Capture Thought",
+    desc: "Instant popup to append to today's Daily Note or Inbox",
   },
   {
     id: "newNote",

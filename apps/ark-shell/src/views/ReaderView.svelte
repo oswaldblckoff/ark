@@ -12,6 +12,7 @@
     MotionTier,
     NormalizedDocument,
     ReaderFontFamily,
+    ReadingProgressRecord,
     SavedNoteSummary,
     TileTab,
   } from "../lib/types";
@@ -122,15 +123,102 @@
   let findIndex = $state(0);
   let findInputEl = $state<HTMLInputElement | null>(null);
   let rawHtmlBase = "";
+  let scrollProgressPct = $state(0);
+  let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let restoringScroll = false;
+
+  /** Marks every saved Highlight quote directly inside the rendered article DOM like a real book highlighter! */
+  function applyInlineSavedHighlights() {
+    if (!articleEl || !doc || findQuery.trim()) return;
+    const htmlHost = articleEl.querySelector(".doc-html");
+    if (!htmlHost) return;
+    htmlHost.innerHTML = rawHtmlBase || doc.safe_html;
+
+    const quotes = annotations
+      .filter((a) => a.kind === "highlight" && a.selected_quote && a.selected_quote.trim().length >= 3)
+      .map((a) => a.selected_quote!.trim());
+    if (quotes.length === 0) return;
+
+    const walker = document.createTreeWalker(htmlHost, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let cur: Node | null = walker.nextNode();
+    while (cur) {
+      if (cur.nodeType === Node.TEXT_NODE && cur.nodeValue && cur.nodeValue.trim().length >= 3) {
+        textNodes.push(cur as Text);
+      }
+      cur = walker.nextNode();
+    }
+
+    for (const quote of quotes) {
+      const snippet = quote.length > 140 ? quote.slice(0, 140) : quote;
+      const lowerNeedle = snippet.toLowerCase();
+      for (let i = 0; i < textNodes.length; i += 1) {
+        const tn = textNodes[i];
+        if (!tn.isConnected) continue;
+        const val = tn.nodeValue ?? "";
+        const idx = val.toLowerCase().indexOf(lowerNeedle);
+        if (idx === -1) continue;
+
+        const frag = document.createDocumentFragment();
+        if (idx > 0) frag.appendChild(document.createTextNode(val.slice(0, idx)));
+        const mark = document.createElement("mark");
+        mark.className = "ark-saved-highlight";
+        mark.textContent = val.slice(idx, idx + snippet.length);
+        frag.appendChild(mark);
+        if (idx + snippet.length < val.length) {
+          frag.appendChild(document.createTextNode(val.slice(idx + snippet.length)));
+        }
+        tn.parentNode?.replaceChild(frag, tn);
+        break;
+      }
+    }
+  }
+
+  function handleArticleScroll() {
+    if (!articleEl || !doc || restoringScroll) return;
+    const maxScroll = Math.max(1, articleEl.scrollHeight - articleEl.clientHeight);
+    const ratio = Math.min(1, Math.max(0, articleEl.scrollTop / maxScroll));
+    scrollProgressPct = Math.round(ratio * 100);
+
+    if (progressSaveTimer) clearTimeout(progressSaveTimer);
+    if (ratio < 0.015 && scrollProgressPct === 0) return;
+
+    const pkgId = doc.package_id;
+    const entryPath = doc.entry_path;
+    const title = doc.title;
+    progressSaveTimer = setTimeout(() => {
+      void invoke("save_reading_progress_cmd", {
+        packageId: pkgId,
+        entryPath,
+        title,
+        scrollRatio: Number(ratio.toFixed(4)),
+        headingAnchor: null,
+      }).catch(() => {});
+    }, 450);
+  }
+
+  async function saveLookupHitAsFlashcard(term: string, hit: FusedSearchResult) {
+    const cleanDef = hit.snippet.replace(/<\/?b>/gi, "").trim();
+    try {
+      await invoke("create_flashcard", {
+        deckName: "Vocabulary & Lookup",
+        frontPrompt: term,
+        backAnswer: `${cleanDef} (${hit.title})`,
+        sourcePackageId: hit.package_id,
+        sourceEntryPath: hit.entry_path,
+        sourceQuote: cleanDef.slice(0, 260),
+      });
+      await onRefreshEngine();
+      notify(`Saved "${term}" to Vocabulary & Lookup deck`);
+    } catch (err) {
+      notify(String(err));
+    }
+  }
 
   function clearFindHighlights() {
-    if (!articleEl) return;
-    const htmlHost = articleEl.querySelector(".doc-html");
-    if (htmlHost && rawHtmlBase) {
-      htmlHost.innerHTML = rawHtmlBase;
-    }
     findCount = 0;
     findIndex = 0;
+    applyInlineSavedHighlights();
   }
 
   function applyFindHighlights(queryStr: string, jumpIdx = 0) {
@@ -267,12 +355,37 @@
       findIndex = 0;
       workspaceStore.updateTabTitle(tab.id, loaded.title);
 
-      annotations = await invoke<AnnotationRecord[]>("list_document_annotations", {
-        packageId: loaded.package_id,
-        entryPath: loaded.entry_path,
-      });
-      backlinks = await invoke<BacklinkRecord[]>("get_vault_backlinks", {
-        targetRef: loaded.title,
+      const [annList, blList, savedProg] = await Promise.all([
+        invoke<AnnotationRecord[]>("list_document_annotations", {
+          packageId: loaded.package_id,
+          entryPath: loaded.entry_path,
+        }),
+        invoke<BacklinkRecord[]>("get_vault_backlinks", {
+          targetRef: loaded.title,
+        }),
+        invoke<ReadingProgressRecord | null>("get_reading_progress_cmd", {
+          packageId: loaded.package_id,
+          entryPath: loaded.entry_path,
+        }).catch(() => null),
+      ]);
+      annotations = annList;
+      backlinks = blList;
+
+      queueMicrotask(() => {
+        applyInlineSavedHighlights();
+        if (!articleEl) return;
+        if (savedProg && savedProg.scroll_ratio > 0.03) {
+          restoringScroll = true;
+          const maxScroll = Math.max(0, articleEl.scrollHeight - articleEl.clientHeight);
+          articleEl.scrollTop = Math.round(maxScroll * savedProg.scroll_ratio);
+          scrollProgressPct = Math.round(savedProg.scroll_ratio * 100);
+          setTimeout(() => {
+            restoringScroll = false;
+          }, 120);
+        } else {
+          articleEl.scrollTop = 0;
+          scrollProgressPct = 0;
+        }
       });
     } catch (err) {
       loadError = String(err);
@@ -324,6 +437,7 @@
         packageId: doc.package_id,
         entryPath: doc.entry_path,
       });
+      queueMicrotask(() => applyInlineSavedHighlights());
     } catch (err) {
       notify(String(err));
     }
@@ -343,6 +457,7 @@
         packageId: doc.package_id,
         entryPath: doc.entry_path,
       });
+      queueMicrotask(() => applyInlineSavedHighlights());
       menuPos = null;
       window.getSelection()?.removeAllRanges();
       notify(kind === "bookmark" ? "Bookmarked article" : "Saved highlight");
@@ -769,12 +884,19 @@
     <div class="toast">{toast}</div>
   {/if}
 
+  {#if scrollProgressPct > 0}
+    <div class="reading-progress-track" title="{scrollProgressPct}% read">
+      <div class="reading-progress-fill" style="width: {scrollProgressPct}%"></div>
+    </div>
+  {/if}
+
   <div class="reader-body">
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <article
       bind:this={articleEl}
       class="prose-stage"
+      onscroll={handleArticleScroll}
       onmouseup={checkTextSelection}
       onclick={handleBodyClick}
     >
@@ -846,15 +968,31 @@
                     </div>
                     <div class="lookup-snip">{@html hit.snippet}</div>
                   </div>
-                  <button
-                    type="button"
-                    class="ark-btn"
-                    style="font-size:11.5px;padding:4px 9px"
-                    onclick={() =>
-                      workspaceStore.openDocument(hit.package_id, hit.entry_path, hit.title, "split")}
-                  >
-                    Open Split
-                  </button>
+                  <div style="display:flex;gap:5px;flex-shrink:0">
+                    <button
+                      type="button"
+                      class="ark-btn"
+                      style="font-size:11.5px;padding:4px 8px"
+                      title="Save definition to Vocabulary & Lookup FSRS deck"
+                      onclick={() => void saveLookupHitAsFlashcard(lookupTerm, hit)}
+                    >
+                      + Card
+                    </button>
+                    <button
+                      type="button"
+                      class="ark-btn"
+                      style="font-size:11.5px;padding:4px 9px"
+                      onclick={() =>
+                        workspaceStore.openDocument(
+                          hit.package_id,
+                          hit.entry_path,
+                          hit.title,
+                          themeStore.isMobile ? "current" : "split",
+                        )}
+                    >
+                      Open
+                    </button>
+                  </div>
                 </div>
               {/each}
             </div>
@@ -1303,6 +1441,24 @@
     padding: 2px 6px;
     font-size: 12px;
     border-radius: 4px;
+  }
+  .reading-progress-track {
+    height: 2px;
+    width: 100%;
+    background: transparent;
+    flex-shrink: 0;
+  }
+  .reading-progress-fill {
+    height: 100%;
+    background: var(--ark-accent);
+    transition: width 0.12s ease;
+  }
+  .doc-html :global(mark.ark-saved-highlight) {
+    background: color-mix(in srgb, var(--ark-warn) 30%, transparent);
+    color: inherit;
+    padding: 1px 2px;
+    border-radius: 3px;
+    border-bottom: 1.5px solid var(--ark-warn);
   }
   .doc-html :global(mark.ark-find-hit) {
     background: color-mix(in srgb, var(--ark-warn) 42%, transparent);

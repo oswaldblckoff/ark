@@ -42,6 +42,16 @@ pub struct AnnotationRecord {
     pub created_unix: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadingProgressRecord {
+    pub package_id: PackageId,
+    pub entry_path: String,
+    pub title: String,
+    pub scroll_ratio: f64,
+    pub heading_anchor: Option<String>,
+    pub updated_unix: u64,
+}
+
 impl PersonalVault {
     /// Attaches a resilient bookmark, highlight, or margin note to any document in any package
     /// (ZIM encyclopaedia, EPUB chapter, PDF page, or personal note).
@@ -226,6 +236,152 @@ impl PersonalVault {
                     selected_quote: item.4,
                     note_body: item.5,
                     created_unix: u64::try_from(item.6).unwrap_or(0),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn save_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+        title: &str,
+        scroll_ratio: f64,
+        heading_anchor: Option<&str>,
+    ) -> Result<ReadingProgressRecord, ArkError> {
+        let clamped_ratio = scroll_ratio.clamp(0.0, 1.0);
+        let updated_unix = now_unix_secs();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+
+        guard
+            .execute(
+                "INSERT INTO reading_progress (package_id, entry_path, title, scroll_ratio, heading_anchor, updated_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(package_id, entry_path) DO UPDATE SET
+                    title = excluded.title,
+                    scroll_ratio = excluded.scroll_ratio,
+                    heading_anchor = excluded.heading_anchor,
+                    updated_unix = excluded.updated_unix",
+                params![
+                    package_id.as_str(),
+                    entry_path,
+                    title.trim(),
+                    clamped_ratio,
+                    heading_anchor,
+                    i64::try_from(updated_unix).unwrap_or(0),
+                ],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("save_reading_progress failed: {e}")))?;
+
+        Ok(ReadingProgressRecord {
+            package_id: package_id.clone(),
+            entry_path: entry_path.to_owned(),
+            title: title.trim().to_owned(),
+            scroll_ratio: clamped_ratio,
+            heading_anchor: heading_anchor.map(str::to_owned),
+            updated_unix,
+        })
+    }
+
+    pub fn get_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<Option<ReadingProgressRecord>, ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT package_id, entry_path, title, scroll_ratio, heading_anchor, updated_unix
+                 FROM reading_progress
+                 WHERE package_id = ?1 AND entry_path = ?2
+                 LIMIT 1",
+            )
+            .map_err(|e| {
+                ArkError::CatalogFailure(format!("get_reading_progress prepare failed: {e}"))
+            })?;
+
+        let mut rows = stmt
+            .query_map(params![package_id.as_str(), entry_path], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| {
+                ArkError::CatalogFailure(format!("get_reading_progress query failed: {e}"))
+            })?;
+
+        if let Some(Ok(item)) = rows.next()
+            && let Ok(pkg) = PackageId::parse(item.0)
+        {
+            return Ok(Some(ReadingProgressRecord {
+                package_id: pkg,
+                entry_path: item.1,
+                title: item.2,
+                scroll_ratio: item.3,
+                heading_anchor: item.4,
+                updated_unix: u64::try_from(item.5).unwrap_or(0),
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn list_recent_reading_progress(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ReadingProgressRecord>, ArkError> {
+        let lim = i64::try_from(limit.clamp(1, 50)).unwrap_or(10);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("vault sqlite mutex poisoned".into()))?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT package_id, entry_path, title, scroll_ratio, heading_anchor, updated_unix
+                 FROM reading_progress
+                 ORDER BY updated_unix DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| {
+                ArkError::CatalogFailure(format!("list_reading_progress prepare failed: {e}"))
+            })?;
+
+        let rows = stmt
+            .query_map(params![lim], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| {
+                ArkError::CatalogFailure(format!("list_reading_progress query failed: {e}"))
+            })?;
+
+        let mut list = Vec::new();
+        for item in rows.flatten() {
+            if let Ok(pkg) = PackageId::parse(item.0) {
+                list.push(ReadingProgressRecord {
+                    package_id: pkg,
+                    entry_path: item.1,
+                    title: item.2,
+                    scroll_ratio: item.3,
+                    heading_anchor: item.4,
+                    updated_unix: u64::try_from(item.5).unwrap_or(0),
                 });
             }
         }

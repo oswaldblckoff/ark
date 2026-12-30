@@ -29,6 +29,7 @@
     notes: SavedNoteSummary[];
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
+    onOpenQuickCapture?: () => void;
     onSetResourceMode: (mode: ResourceMode) => void;
     onRefreshEngine: () => Promise<void>;
   }
@@ -42,6 +43,7 @@
     notes,
     motionTier,
     onOpenOmnibar,
+    onOpenQuickCapture,
     onSetResourceMode,
     onRefreshEngine,
   }: Props = $props();
@@ -255,6 +257,7 @@
         {notes}
         {motionTier}
         {onOpenOmnibar}
+        {onOpenQuickCapture}
         {onSetResourceMode}
         {onRefreshEngine}
       />
@@ -276,6 +279,7 @@
         {notes}
         {motionTier}
         {onOpenOmnibar}
+        {onOpenQuickCapture}
         {onSetResourceMode}
         {onRefreshEngine}
       />
@@ -447,6 +451,7 @@
             {notes}
             {motionTier}
             {onOpenOmnibar}
+            {onOpenQuickCapture}
             {onSetResourceMode}
             {onRefreshEngine}
           />

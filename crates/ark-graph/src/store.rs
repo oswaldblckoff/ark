@@ -383,6 +383,40 @@ impl PersistentKnowledgeGraph {
             }
         }
 
+        // 4. Shared `#tag` topic hubs connecting tagged notes & documents
+        for raw_tag in doc.tags.iter().take(24) {
+            let tag_norm = normalize_concept_key(raw_tag);
+            if tag_norm.is_empty() {
+                continue;
+            }
+            let tag_node_id = concept_node_id(&format!("tag_{tag_norm}"));
+            let tag_label = format!("#{}", raw_tag.trim_start_matches('#'));
+            Self::upsert_node_tx(
+                &tx,
+                &tag_node_id,
+                NodeKind::Concept,
+                &tag_label,
+                &format!("tag {tag_norm}"),
+                None,
+                None,
+            )?;
+            let origin = if is_vault {
+                EdgeOrigin::UserCreated
+            } else {
+                EdgeOrigin::MetadataMatched
+            };
+            let tag_edge = GraphEdge::new(
+                &doc_node_id,
+                &tag_node_id,
+                RelationKind::PartOf,
+                origin,
+                EdgeStatus::Accepted,
+                Some(1.0),
+                format!("Tagged with '{tag_label}' in '{}'", doc.title),
+            )?;
+            created_edges += Self::upsert_edge_tx(&tx, &tag_edge)?;
+        }
+
         tx.commit()
             .map_err(|e| ArkError::CatalogFailure(format!("graph commit tx failed: {e}")))?;
         Ok(created_edges)
@@ -1065,6 +1099,7 @@ mod tests {
                 anchor: "h1".into(),
             }],
             links: Vec::new(),
+            tags: vec!["desalination".into()],
             provenance: SourceProvenance {
                 package_id: pkg_wiki,
                 format: PackageFormat::Zim,
@@ -1089,6 +1124,7 @@ mod tests {
                 label: "Solar Desalination".into(),
                 kind: LinkKind::WikiConcept,
             }],
+            tags: vec!["desalination".into(), "water".into()],
             provenance: SourceProvenance {
                 package_id: pkg_vault.clone(),
                 format: PackageFormat::Markdown,
@@ -1137,6 +1173,7 @@ mod tests {
                 label: "Solar Desalination".into(),
                 kind: LinkKind::WikiConcept,
             }],
+            tags: Vec::new(),
             provenance: SourceProvenance {
                 package_id: pkg_vault,
                 format: PackageFormat::Markdown,

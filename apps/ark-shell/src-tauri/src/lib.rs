@@ -13,7 +13,7 @@ use ark_learn::{
     CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest,
     QuizGradeReport, ReviewRating,
 };
-use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
+use ark_maps::{DecodedMapViewport, GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, DownloadProgressEvent, InstallationPlan, MirrorEndpoint, OptionalModuleId,
     OverlayPackageManifest, ReleaseUpdateCheckReport, check_github_major_release,
@@ -32,8 +32,8 @@ use ark_toolbox::{
 };
 use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
-    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
-    TrashedNoteSummary,
+    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, ReadingProgressRecord,
+    SavedNoteSummary, TrashedNoteSummary,
 };
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
@@ -335,6 +335,8 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "Open ARK").build(app)?;
     let hide_item = MenuItemBuilder::with_id("hide", "Hide to System Tray").build(app)?;
     let omnibar_item = MenuItemBuilder::with_id("omnibar", "Quick Search & Commands").build(app)?;
+    let capture_item =
+        MenuItemBuilder::with_id("quick_capture", "Quick Capture Thought").build(app)?;
     let note_item = MenuItemBuilder::with_id("new_note", "New Vault Note").build(app)?;
     let library_item =
         MenuItemBuilder::with_id("library", "Library & Knowledge Graph").build(app)?;
@@ -348,6 +350,7 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .item(&hide_item)
         .separator()
         .item(&omnibar_item)
+        .item(&capture_item)
         .item(&note_item)
         .item(&library_item)
         .separator()
@@ -374,6 +377,10 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             "omnibar" => {
                 show_and_focus_main_window(app);
                 let _ = app.emit("ark://tray-action", "omnibar");
+            }
+            "quick_capture" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "quick_capture");
             }
             "new_note" => {
                 show_and_focus_main_window(app);
@@ -741,6 +748,88 @@ fn mount_pmtiles_map(
 fn list_mounted_maps(state: State<'_, AppState>) -> Result<Vec<PmTilesHeaderInfo>, String> {
     let guard = state.lock_engine();
     Ok(guard.list_mounted_maps())
+}
+
+#[tauri::command]
+fn query_vector_map_viewport(
+    center_lat: f64,
+    center_lon: f64,
+    lat_span_deg: f64,
+    lon_span_deg: f64,
+    state: State<'_, AppState>,
+) -> Result<DecodedMapViewport, String> {
+    let guard = state.lock_engine();
+    Ok(guard.decode_vector_map_viewport(center_lat, center_lon, lat_span_deg, lon_span_deg))
+}
+
+#[tauri::command]
+async fn step_background_indexing(
+    state: State<'_, AppState>,
+) -> Result<Option<IndexProgress>, String> {
+    let res = {
+        let mut guard = state.lock_engine();
+        guard.step_background_indexing()
+    };
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn quick_capture_vault_note(
+    destination: String,
+    markdown_text: String,
+    custom_title: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .quick_capture_note(&destination, &markdown_text, custom_title.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_reading_progress_cmd(
+    package_id: String,
+    entry_path: String,
+    title: String,
+    scroll_ratio: f64,
+    heading_anchor: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ReadingProgressRecord, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state.lock_engine();
+    guard
+        .save_reading_progress(
+            &id,
+            &entry_path,
+            &title,
+            scroll_ratio,
+            heading_anchor.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_reading_progress_cmd(
+    package_id: String,
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<Option<ReadingProgressRecord>, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state.lock_engine();
+    guard
+        .get_reading_progress(&id, &entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_recent_reading_progress_cmd(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<ReadingProgressRecord>, String> {
+    let guard = state.lock_engine();
+    guard
+        .list_recent_reading_progress(limit.unwrap_or(8))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2141,6 +2230,12 @@ pub fn run() {
             cancel_overlay_download,
             mount_pmtiles_map,
             list_mounted_maps,
+            query_vector_map_viewport,
+            step_background_indexing,
+            quick_capture_vault_note,
+            save_reading_progress_cmd,
+            get_reading_progress_cmd,
+            list_recent_reading_progress_cmd,
             explore_knowledge_graph,
             suggest_graph_nodes,
             explain_knowledge_path,

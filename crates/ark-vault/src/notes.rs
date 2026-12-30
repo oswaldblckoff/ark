@@ -1,6 +1,7 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ark_formats::extract_markdown_tags;
 use ark_types::ArkError;
 use ark_vfs::VirtualPath;
 use rusqlite::params;
@@ -16,6 +17,8 @@ pub struct SavedNoteSummary {
     pub source_url: Option<String>,
     pub updated_unix: u64,
     pub outgoing_link_count: usize,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +43,25 @@ pub(crate) fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn utc_civil_datetime(unix_secs: u64) -> (i32, u32, u32, u32, u32) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let minute = ((rem % 3600) / 60) as u32;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d, hour, minute)
 }
 
 /// Extracts `[[Target]]` / `[[Target|Label]]` and standard `[Label](target)` links from Markdown.
@@ -108,6 +130,7 @@ impl PersonalVault {
         fs::rename(&tmp_path, &full_path)?;
 
         let extracted = extract_markdown_links(markdown_body);
+        let tags = extract_markdown_tags(markdown_body);
         let updated_unix = now_unix_secs();
 
         self.record_vault_entry(
@@ -117,6 +140,7 @@ impl PersonalVault {
             None,
             updated_unix,
             &extracted,
+            &tags,
         )?;
 
         Ok(SavedNoteSummary {
@@ -126,9 +150,62 @@ impl PersonalVault {
             source_url: None,
             updated_unix,
             outgoing_link_count: extracted.len(),
+            tags,
         })
     }
 
+    /// Fast 1-click Quick Capture appending a timestamped thought to today's Daily Note
+    /// (`notes/daily/YYYY-MM-DD.md`) or saving a standalone Inbox note (`notes/inbox/...`).
+    pub fn quick_capture(
+        &self,
+        destination: &str,
+        markdown_text: &str,
+        custom_title: Option<&str>,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let trimmed_body = markdown_text.trim();
+        if trimmed_body.is_empty() {
+            return Err(ArkError::InvalidManifest(
+                "Quick capture note body cannot be empty".into(),
+            ));
+        }
+
+        let ts = now_unix_secs();
+        let (year, month, day, hour, minute) = utc_civil_datetime(ts);
+        let date_slug = format!("{year:04}-{month:02}-{day:02}");
+        let time_stamp = format!("{hour:02}:{minute:02} UTC");
+
+        if destination.eq_ignore_ascii_case("daily") {
+            let entry_path = format!("notes/daily/{date_slug}.md");
+            let title = format!("Daily Log — {date_slug}");
+            let combined_body = match self.read_note_markdown(&entry_path) {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    format!("{existing}\n\n### {time_stamp}\n{trimmed_body}")
+                }
+                _ => format!("# {title}\n\n#daily\n\n### {time_stamp}\n{trimmed_body}"),
+            };
+            self.save_note(&format!("daily/{date_slug}"), &title, &combined_body)
+        } else {
+            let fallback_title = trimmed_body
+                .lines()
+                .next()
+                .unwrap_or("Quick Capture")
+                .trim_start_matches('#')
+                .trim();
+            let chosen_title = custom_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if fallback_title.is_empty() {
+                    "Quick Capture"
+                } else {
+                    fallback_title
+                });
+            let short_title: String = chosen_title.chars().take(64).collect();
+            let rel = format!("inbox/capture-{ts}");
+            self.save_note(&rel, &short_title, trimmed_body)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_vault_entry(
         &self,
         entry_path: &str,
@@ -137,6 +214,7 @@ impl PersonalVault {
         source_url: Option<&str>,
         updated_unix: u64,
         links: &[(String, String)],
+        tags: &[String],
     ) -> Result<(), ArkError> {
         let mut guard = self
             .conn
@@ -181,6 +259,20 @@ impl PersonalVault {
             .map_err(|e| ArkError::CatalogFailure(format!("insert vault_link failed: {e}")))?;
         }
 
+        tx.execute(
+            "DELETE FROM vault_tags WHERE entry_path = ?1",
+            params![entry_path],
+        )
+        .map_err(|e| ArkError::CatalogFailure(format!("clear vault_tags failed: {e}")))?;
+
+        for tag in tags {
+            tx.execute(
+                "INSERT OR IGNORE INTO vault_tags (entry_path, tag) VALUES (?1, ?2)",
+                params![entry_path, tag],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("insert vault_tag failed: {e}")))?;
+        }
+
         tx.commit()
             .map_err(|e| ArkError::CatalogFailure(format!("vault tx commit failed: {e}")))?;
         Ok(())
@@ -209,11 +301,28 @@ impl PersonalVault {
                     source_url: row.get(3)?,
                     updated_unix: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
                     outgoing_link_count: usize::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    tags: Vec::new(),
                 })
             })
             .map_err(|e| ArkError::CatalogFailure(format!("list_notes query failed: {e}")))?;
 
-        Ok(rows.filter_map(Result::ok).collect())
+        let mut list: Vec<SavedNoteSummary> = rows.filter_map(Result::ok).collect();
+        if let Ok(mut tag_stmt) =
+            guard.prepare("SELECT entry_path, tag FROM vault_tags ORDER BY tag ASC")
+            && let Ok(tag_rows) =
+                tag_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            let mut tag_map = std::collections::HashMap::<String, Vec<String>>::new();
+            for (ep, tg) in tag_rows.flatten() {
+                tag_map.entry(ep).or_default().push(tg);
+            }
+            for item in &mut list {
+                if let Some(tgs) = tag_map.remove(&item.entry_path) {
+                    item.tags = tgs;
+                }
+            }
+        }
+        Ok(list)
     }
 
     /// Finds every personal note or clipped web article linking to `target_ref`
@@ -413,6 +522,7 @@ impl PersonalVault {
 
         let raw = fs::read_to_string(&dst).unwrap_or_default();
         let links = extract_markdown_links(&raw);
+        let tags = extract_markdown_tags(&raw);
         let updated_unix = now_unix_secs();
         self.record_vault_entry(
             vpath.as_str(),
@@ -421,6 +531,7 @@ impl PersonalVault {
             item.source_url.as_deref(),
             updated_unix,
             &links,
+            &tags,
         )?;
 
         let guard = self
@@ -439,6 +550,7 @@ impl PersonalVault {
             source_url: item.source_url,
             updated_unix,
             outgoing_link_count: links.len(),
+            tags,
         })
     }
 
@@ -621,6 +733,7 @@ impl PersonalVault {
                 source_url,
                 updated_unix: u64::try_from(updated_unix).unwrap_or(0),
                 outgoing_link_count: 0,
+                tags: Vec::new(),
             });
         }
 
@@ -651,6 +764,7 @@ impl PersonalVault {
 
         let raw = fs::read_to_string(&dst_full).unwrap_or_default();
         let links = extract_markdown_links(&raw);
+        let tags = extract_markdown_tags(&raw);
         let updated_unix = now_unix_secs();
         self.record_vault_entry(
             dst_vpath.as_str(),
@@ -659,6 +773,7 @@ impl PersonalVault {
             source_url.as_deref(),
             updated_unix,
             &links,
+            &tags,
         )?;
 
         Ok(SavedNoteSummary {
@@ -668,6 +783,7 @@ impl PersonalVault {
             source_url,
             updated_unix,
             outgoing_link_count: links.len(),
+            tags,
         })
     }
 

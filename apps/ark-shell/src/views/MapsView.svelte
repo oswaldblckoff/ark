@@ -4,7 +4,12 @@
   import { pickOpenFile } from "../lib/dialogs";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { DownloadProgressEvent, MotionTier, PmTilesHeaderInfo } from "../lib/types";
+  import type {
+    DecodedMapViewport,
+    DownloadProgressEvent,
+    MotionTier,
+    PmTilesHeaderInfo,
+  } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
   import SidebarResizer from "../components/SidebarResizer.svelte";
 
@@ -16,6 +21,9 @@
   let { motionTier, onRefreshEngine }: Props = $props();
 
   let mountedMaps = $state<PmTilesHeaderInfo[]>([]);
+  let vectorViewport = $state<DecodedMapViewport | null>(null);
+  let vectorTimer: ReturnType<typeof setTimeout> | null = null;
+  let vectorSeq = 0;
   let downloadingStarter = $state(false);
   let dlProgress = $state<DownloadProgressEvent | null>(null);
 
@@ -206,8 +214,37 @@
   }
 
   function degreesPerPixel(): number {
-    const baseSpanDeg = Math.max(0.05, (Number(radiusKm) / 111.0) * 2.4);
+    const baseSpanDeg = Math.max(0.004, (Number(radiusKm) / 111.0) * 2.4);
     return baseSpanDeg / (Math.min(viewW, viewH) * Math.max(zoom, 0.25));
+  }
+
+  function scheduleVectorViewportFetch(immediate = false) {
+    if (vectorTimer) clearTimeout(vectorTimer);
+    if (mountedMaps.length === 0) {
+      vectorViewport = null;
+      return;
+    }
+    const run = async () => {
+      const seq = ++vectorSeq;
+      const dpp = degreesPerPixel();
+      try {
+        const decoded = await invoke<DecodedMapViewport>("query_vector_map_viewport", {
+          centerLat: Number(lat),
+          centerLon: Number(lon),
+          latSpanDeg: viewH * dpp,
+          lonSpanDeg: viewW * dpp,
+        });
+        if (seq === vectorSeq) {
+          vectorViewport = decoded;
+          drawMapCanvas();
+        }
+      } catch {}
+    };
+    if (immediate) {
+      void run();
+    } else {
+      vectorTimer = setTimeout(() => void run(), 90);
+    }
   }
 
   function lonToX(targetLon: number, dpp: number): number {
@@ -276,8 +313,9 @@
 
   function handleWheel(e: WheelEvent) {
     e.preventDefault();
-    const next = zoom * (e.deltaY < 0 ? 1.18 : 0.84);
-    zoom = Math.min(16, Math.max(0.25, Number(next.toFixed(2))));
+    const next = zoom * (e.deltaY < 0 ? 1.24 : 0.8);
+    zoom = Math.min(220, Math.max(0.25, Number(next.toFixed(2))));
+    scheduleVectorViewportFetch(false);
   }
 
   function drawMapCanvas() {
@@ -344,7 +382,109 @@
       ctx.fillText(`${gLat.toFixed(degStep < 1 ? 2 : 0)}°`, 6, y - 4);
     }
 
-    // 3. Highlighted PMTiles v3 archive coverage bounding boxes!
+    // 3. Real decoded MVT vector polygons, streets, rivers & city labels from mounted .pmtiles!
+    if (vectorViewport && vectorViewport.tiles_decoded > 0) {
+      for (const poly of vectorViewport.polygons) {
+        ctx.beginPath();
+        for (const ring of poly.rings) {
+          ring.forEach(([pLon, pLat], idx) => {
+            const x = lonToX(pLon, dpp);
+            const y = latToY(pLat, dpp);
+            if (idx === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.closePath();
+        }
+        if (poly.kind === "water") {
+          ctx.fillStyle = pal.isDark ? "rgba(64, 132, 178, 0.34)" : "rgba(74, 148, 196, 0.28)";
+          ctx.fill();
+        } else if (poly.kind === "park") {
+          ctx.fillStyle = pal.ok;
+          ctx.globalAlpha = 0.16;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        } else if (poly.kind === "building") {
+          ctx.fillStyle = pal.lineStrong;
+          ctx.globalAlpha = 0.34;
+          ctx.fill();
+          ctx.strokeStyle = pal.lineStrong;
+          ctx.lineWidth = 0.65;
+          ctx.globalAlpha = 0.55;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      for (const line of vectorViewport.lines) {
+        if (line.points.length < 2) continue;
+        ctx.beginPath();
+        line.points.forEach(([pLon, pLat], idx) => {
+          const x = lonToX(pLon, dpp);
+          const y = latToY(pLat, dpp);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        if (line.kind === "highway") {
+          ctx.strokeStyle = pal.warn;
+          ctx.lineWidth = 2.2;
+          ctx.globalAlpha = 0.9;
+        } else if (line.kind === "major_road") {
+          ctx.strokeStyle = pal.inkMuted;
+          ctx.lineWidth = 1.55;
+          ctx.globalAlpha = 0.82;
+        } else if (line.kind === "waterway") {
+          ctx.strokeStyle = pal.isDark ? "rgba(76, 152, 204, 0.7)" : "rgba(56, 128, 180, 0.65)";
+          ctx.lineWidth = 1.4;
+          ctx.globalAlpha = 1;
+        } else if (line.kind === "boundary" || line.kind === "rail") {
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = pal.lineStrong;
+          ctx.lineWidth = 1.1;
+          ctx.globalAlpha = 0.75;
+        } else {
+          ctx.strokeStyle = pal.lineStrong;
+          ctx.lineWidth = 0.95;
+          ctx.globalAlpha = 0.75;
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
+
+      const labelBoxes: { x1: number; y1: number; x2: number; y2: number }[] = [];
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const lbl of vectorViewport.labels) {
+        const lx = lonToX(lbl.lon, dpp);
+        const ly = latToY(lbl.lat, dpp);
+        if (lx < 24 || lx > viewW - 24 || ly < 18 || ly > viewH - 18) continue;
+        const isMajor = lbl.kind === "city";
+        ctx.font = isMajor
+          ? '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
+          : '600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        const tw = ctx.measureText(lbl.name).width + 8;
+        const th = 15;
+        const box = { x1: lx - tw / 2, y1: ly - th / 2, x2: lx + tw / 2, y2: ly + th / 2 };
+        if (
+          labelBoxes.some(
+            (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2),
+          )
+        ) {
+          continue;
+        }
+        labelBoxes.push(box);
+        ctx.fillStyle = pal.bgCard;
+        ctx.globalAlpha = 0.82;
+        ctx.fillRect(box.x1, box.y1, tw, th);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = isMajor ? pal.ink : pal.inkMuted;
+        ctx.fillText(lbl.name, lx, ly);
+      }
+      ctx.textAlign = "start";
+      ctx.textBaseline = "alphabetic";
+    }
+
+    // 3b. Highlighted PMTiles v3 archive coverage bounding boxes!
     for (const m of mountedMaps) {
       const b = m.bounds;
       if (!b) continue;
@@ -448,6 +588,15 @@
   });
 
   $effect(() => {
+    lat;
+    lon;
+    zoom;
+    radiusKm;
+    mountedMaps.length;
+    scheduleVectorViewportFetch(false);
+  });
+
+  $effect(() => {
     viewW;
     viewH;
     lat;
@@ -456,6 +605,7 @@
     radiusKm;
     nearby;
     mountedMaps;
+    vectorViewport;
     themeStore.activePalette;
     drawMapCanvas();
   });
@@ -683,9 +833,11 @@
     </div>
 
     <div class="zoom-hud">
-      <button type="button" onclick={() => (zoom = Math.min(16, zoom * 1.25))}>+</button>
-      <span class="ark-mono">{zoom.toFixed(1)}×</span>
-      <button type="button" onclick={() => (zoom = Math.max(0.25, zoom * 0.8))}>−</button>
+      <button type="button" onclick={() => (zoom = Math.min(220, Number((zoom * 1.35).toFixed(2))))}>+</button>
+      <span class="ark-mono">
+        {vectorViewport && vectorViewport.tiles_decoded > 0 ? `z${vectorViewport.tile_zoom}` : `${zoom.toFixed(1)}×`}
+      </span>
+      <button type="button" onclick={() => (zoom = Math.max(0.25, Number((zoom * 0.74).toFixed(2))))}>−</button>
       <button type="button" onclick={() => (zoom = 1)}>Reset</button>
     </div>
   </main>

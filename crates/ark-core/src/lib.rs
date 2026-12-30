@@ -8,13 +8,17 @@ use std::sync::Arc;
 use ark_formats::{
     EntrySummary, EpubPackageReader, MarkdownPackageReader, NormalizedDocument, PackageFormat,
     PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
+    derive_document_id,
 };
 use ark_graph::{GraphNode, GraphSubgraph, PathStep, PersistentKnowledgeGraph};
 use ark_learn::{
     CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore,
     OfflineCourseManifest, QuizGradeReport, ReviewRating,
 };
-use ark_maps::{GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader};
+use ark_maps::{
+    DecodedMapViewport, GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader,
+    decode_viewport_from_readers,
+};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
     OverlayPackageManifest, PackageInstaller, PendingTransaction, plan_installation_budget,
@@ -28,7 +32,8 @@ use ark_porter::{
     preview_esp32_wifi_portal, pull_bundle_over_lan, read_bundle_manifest,
 };
 use ark_search::{
-    CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
+    CatalogDocumentRecord, FusedSearchResult, IndexBuildState, IndexProgress, SearchCoordinator,
+    SearchQuery, strip_html_to_plain_text,
 };
 use ark_toolbox::{
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
@@ -40,7 +45,7 @@ use ark_types::{
 };
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, PersonalVault,
-    SavedNoteSummary, TrashedNoteSummary,
+    ReadingProgressRecord, SavedNoteSummary, TrashedNoteSummary,
 };
 pub use hardware::HardwareTelemetry;
 pub use mobile::{
@@ -584,8 +589,9 @@ impl ArkEngine {
             manifest.format,
             &activated.archive_path,
         ) {
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+            let _ = self.search.index_package_single_batch(reader.as_ref(), 160);
             self.readers.insert(manifest.package_id.clone(), reader);
-            let _ = self.index_package(&manifest.package_id, 500, false);
         }
     }
 
@@ -691,6 +697,18 @@ impl ArkEngine {
 
     pub fn list_mounted_maps(&self) -> Vec<PmTilesHeaderInfo> {
         self.maps.values().map(|m| m.info().clone()).collect()
+    }
+
+    /// Decodes street, water, building, boundary, and place-label vector geometries across mounted `.pmtiles` archives.
+    pub fn decode_vector_map_viewport(
+        &self,
+        center_lat: f64,
+        center_lon: f64,
+        lat_span_deg: f64,
+        lon_span_deg: f64,
+    ) -> DecodedMapViewport {
+        let readers: Vec<Arc<PmTilesReader>> = self.maps.values().cloned().collect();
+        decode_viewport_from_readers(&readers, center_lat, center_lon, lat_span_deg, lon_span_deg)
     }
 
     /// Auto-detects and mounts `.zim`, `.epub`, `.pdf`, or local Markdown folders/files without unpacking.
@@ -1068,6 +1086,22 @@ impl ArkEngine {
         Ok(summary)
     }
 
+    pub fn quick_capture_note(
+        &mut self,
+        destination: &str,
+        markdown_text: &str,
+        custom_title: Option<&str>,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let summary = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.quick_capture(destination, markdown_text, custom_title)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(summary)
+    }
+
     pub fn clip_web_url(&mut self, url: &str) -> Result<ClippedArticle, ArkError> {
         let clipped = {
             let vault = self.vault.as_ref().ok_or_else(|| {
@@ -1152,6 +1186,41 @@ impl ArkEngine {
         }
     }
 
+    pub fn save_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+        title: &str,
+        scroll_ratio: f64,
+        heading_anchor: Option<&str>,
+    ) -> Result<ReadingProgressRecord, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Reading progress requires persistent data_root".into())
+        })?;
+        vault.save_reading_progress(package_id, entry_path, title, scroll_ratio, heading_anchor)
+    }
+
+    pub fn get_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<Option<ReadingProgressRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.get_reading_progress(package_id, entry_path),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_recent_reading_progress(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ReadingProgressRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_recent_reading_progress(limit),
+            None => Ok(Vec::new()),
+        }
+    }
+
     // --- Document & Search Operations ---
 
     pub fn reader_handle(&self, id: &PackageId) -> Result<Arc<dyn PackageReader>, ArkError> {
@@ -1227,8 +1296,122 @@ impl ArkEngine {
             .attach_prebuilt_arkidx(reader.as_ref(), arkidx_dir)
     }
 
+    /// Advances full-text Tantivy indexing by one gentle background batch for the next mounted
+    /// archive that is not yet `Ready`. Automatically yields (`Ok(None)`) in `Eco` mode or when
+    /// battery/governor policy disallows background jobs.
+    pub fn step_background_indexing(&mut self) -> Result<Option<IndexProgress>, ArkError> {
+        if !self.background_jobs_allowed() || self.budget.mode == ResourceMode::Eco {
+            return Ok(None);
+        }
+        let batch_size = match self.budget.mode {
+            ResourceMode::Performance => 120u32,
+            _ => 50u32,
+        };
+
+        let next_target = self.readers.iter().find_map(|(pkg_id, reader)| {
+            if pkg_id.as_str() == "ark:pkg:user.vault" {
+                return None;
+            }
+            let total = reader.metadata().entry_count;
+            if total == 0 {
+                return None;
+            }
+            match self.search.package_progress(pkg_id) {
+                Some(p) if p.state == IndexBuildState::Ready && p.next_resume_offset >= total => {
+                    None
+                }
+                _ => Some((pkg_id.clone(), Arc::clone(reader))),
+            }
+        });
+
+        let Some((_pkg_id, reader)) = next_target else {
+            return Ok(None);
+        };
+        let progress = self
+            .search
+            .index_package_single_batch(reader.as_ref(), batch_size)?;
+        Ok(Some(progress))
+    }
+
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<FusedSearchResult>, ArkError> {
-        self.search.search(query)
+        let mut results = self.search.search(query)?;
+        let trimmed = query.text.trim();
+        if trimmed.is_empty() || query.limit == 0 {
+            return Ok(results);
+        }
+
+        // Fuse zero-index O(log N) archive title matches (e.g. unindexed multi-million-entry ZIMs!)
+        let mut seen_docs: HashSet<String> = results
+            .iter()
+            .map(|r| format!("{}|{}", r.package_id.as_str(), r.entry_path))
+            .collect();
+        let needle_lower = trimmed.to_lowercase();
+        let mut snippet_budget = 3usize;
+
+        for (pkg_id, reader) in &self.readers {
+            if !query.package_filter.is_empty() && !query.package_filter.contains(pkg_id) {
+                continue;
+            }
+            let Ok(fast_hits) = reader.search_titles_fast(trimmed, 8) else {
+                continue;
+            };
+            let lang = reader
+                .metadata()
+                .language
+                .clone()
+                .unwrap_or_else(|| "en".to_owned());
+
+            for (rank_idx, entry) in fast_hits.into_iter().enumerate() {
+                let key = format!("{}|{}", pkg_id.as_str(), entry.entry_path);
+                if !seen_docs.insert(key) {
+                    continue;
+                }
+                let Ok(doc_id) = derive_document_id(pkg_id, &entry.entry_path) else {
+                    continue;
+                };
+                let is_exact = entry.title.to_lowercase() == needle_lower;
+                let snippet = if snippet_budget > 0
+                    && let Ok(doc) = reader.read_document(&entry.entry_path)
+                {
+                    snippet_budget -= 1;
+                    let plain = strip_html_to_plain_text(&doc.safe_html);
+                    let preview: String = plain.chars().take(210).collect();
+                    if plain.chars().count() > 210 {
+                        format!("{preview}…")
+                    } else {
+                        preview
+                    }
+                } else {
+                    format!("Instant archive lookup in {}", reader.metadata().title)
+                };
+
+                let rrf_score = if is_exact {
+                    0.042
+                } else {
+                    1.0 / (48.0 + (rank_idx + 1) as f32)
+                };
+
+                results.push(FusedSearchResult {
+                    document_id: doc_id,
+                    package_id: pkg_id.clone(),
+                    entry_path: entry.entry_path,
+                    title: entry.title,
+                    snippet,
+                    language: lang.clone(),
+                    rrf_score,
+                    contributing_indexes: 1,
+                    match_signals: vec!["instant_title".to_owned()],
+                });
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.rrf_score
+                .total_cmp(&a.rrf_score)
+                .then_with(|| a.document_id.cmp(&b.document_id))
+        });
+        results.truncate(query.limit);
+        Ok(results)
     }
 
     pub fn suggest_titles(
