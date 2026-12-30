@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use ark_core::{
     AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
-    InstalledPackageRecord, StorageRootProbe, ThermalState, WorkspaceMode,
+    InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphNode, GraphSubgraph, PathStep};
@@ -1896,6 +1896,23 @@ fn suggest_document_titles(
 }
 
 #[tauri::command]
+fn pick_random_article_cmd(
+    package_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RandomArticleHit, String> {
+    let pkg_filter = match package_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(PackageId::parse(raw).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let guard = state.lock_engine();
+    guard
+        .pick_random_article(pkg_filter.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_installed_packages(
     state: State<'_, AppState>,
 ) -> Result<Vec<InstalledPackageRecord>, String> {
@@ -2302,6 +2319,7 @@ pub fn run() {
             index_mounted_package,
             search_knowledge,
             suggest_document_titles,
+            pick_random_article_cmd,
             list_installed_packages,
             list_package_entries,
             open_package_document,

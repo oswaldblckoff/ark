@@ -124,8 +124,25 @@
   let findInputEl = $state<HTMLInputElement | null>(null);
   let rawHtmlBase = "";
   let scrollProgressPct = $state(0);
+  let activeHeadingText = $state("");
   let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let restoringScroll = false;
+
+  const readingTimeMins = $derived.by(() => {
+    if (!doc) return 0;
+    const plain = doc.safe_html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!plain) return 1;
+    const words = plain.split(" ").length;
+    return Math.max(1, Math.round(words / 210));
+  });
+
+  function scrollToTop() {
+    articleEl?.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function printDocument() {
+    window.print();
+  }
 
   /** Marks every saved Highlight quote directly inside the rendered article DOM like a real book highlighter! */
   function applyInlineSavedHighlights() {
@@ -179,6 +196,24 @@
     const maxScroll = Math.max(1, articleEl.scrollHeight - articleEl.clientHeight);
     const ratio = Math.min(1, Math.max(0, articleEl.scrollTop / maxScroll));
     scrollProgressPct = Math.round(ratio * 100);
+
+    if (articleEl.scrollTop > 120) {
+      const headings = articleEl.querySelectorAll<HTMLElement>(
+        ".doc-html h1[id], .doc-html h2[id], .doc-html h3[id]",
+      );
+      let currentTitle = "";
+      const threshold = articleEl.scrollTop + 90;
+      for (const h of headings) {
+        if (h.offsetTop <= threshold) {
+          currentTitle = (h.textContent ?? "").trim();
+        } else {
+          break;
+        }
+      }
+      activeHeadingText = currentTitle;
+    } else {
+      activeHeadingText = "";
+    }
 
     if (progressSaveTimer) clearTimeout(progressSaveTimer);
     if (ratio < 0.015 && scrollProgressPct === 0) return;
@@ -742,6 +777,12 @@
         {#if doc.provenance.license}
           <span class="lic-badge ark-mono">{doc.provenance.license}</span>
         {/if}
+        {#if readingTimeMins > 0 && !themeStore.isMobile}
+          <span class="read-time-pill ark-mono">~{readingTimeMins} min</span>
+        {/if}
+        {#if activeHeadingText && !themeStore.isMobile}
+          <span class="active-sec-crumb" title={activeHeadingText}>· {activeHeadingText}</span>
+        {/if}
       {/if}
     </div>
 
@@ -842,6 +883,14 @@
           </div>
         {/if}
       </div>
+
+      <button
+        type="button"
+        title="Print or Save as Clean PDF"
+        onclick={printDocument}
+      >
+        <ArkIcon name="act-export" size={15} {motionTier} />
+      </button>
 
       <button
         type="button"
@@ -1029,6 +1078,17 @@
       {/if}
     </article>
 
+    {#if scrollProgressPct > 18}
+      <button
+        type="button"
+        class="scroll-top-btn"
+        title="Back to top"
+        onclick={scrollToTop}
+      >
+        ↑ Top
+      </button>
+    {/if}
+
     {#if showConnections && doc}
       {#if themeStore.isMobile}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1160,6 +1220,41 @@
     padding: 1px 6px;
     border-radius: 4px;
     border: 1px solid var(--ark-line);
+  }
+  .read-time-pill {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    color: var(--ark-ink-muted);
+    white-space: nowrap;
+  }
+  .active-sec-crumb {
+    font-size: 11.5px;
+    color: var(--ark-ink);
+    font-weight: 550;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .scroll-top-btn {
+    position: absolute;
+    right: 22px;
+    bottom: 20px;
+    z-index: 36;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 650;
+    background: var(--ark-bg-card);
+    color: var(--ark-ink);
+    border: 1px solid var(--ark-line-strong);
+    border-radius: 99px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.2);
+  }
+  .scroll-top-btn:hover {
+    border-color: var(--ark-accent);
   }
   .active-btn {
     background: color-mix(in srgb, var(--ark-ink) 10%, transparent);

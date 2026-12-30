@@ -82,6 +82,14 @@ impl InstalledPackageRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RandomArticleHit {
+    pub package_id: PackageId,
+    pub entry_path: String,
+    pub title: String,
+    pub source_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub engine_version: String,
     pub git_commit: String,
@@ -1422,6 +1430,109 @@ impl ArkEngine {
         self.search.catalog().lookup_title_prefix(prefix, limit)
     }
 
+    /// Picks a random readable article across all mounted archives (or a single package)
+    /// using bounded pointer sampling (`O(1)` regardless of archive size).
+    pub fn pick_random_article(
+        &self,
+        package_filter: Option<&PackageId>,
+    ) -> Result<RandomArticleHit, ArkError> {
+        let candidates: Vec<(PackageId, Arc<dyn PackageReader>)> = self
+            .readers
+            .iter()
+            .filter(|(pkg_id, reader)| {
+                reader.metadata().entry_count > 0
+                    && package_filter.is_none_or(|wanted| wanted == *pkg_id)
+            })
+            .map(|(pkg_id, reader)| (pkg_id.clone(), Arc::clone(reader)))
+            .collect();
+
+        if candidates.is_empty() {
+            return Err(ArkError::EntryNotFound {
+                package: package_filter
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| "all".to_owned()),
+                path: "<random>".to_owned(),
+            });
+        }
+
+        let mut rng = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x517c_c1b7_2722_0a95)
+            ^ 0x9E37_79B9_7F4A_7C15;
+        if rng == 0 {
+            rng = 0x2545_F491_4F6C_DD1D;
+        }
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let is_readable = |mime: &str| {
+            let lower = mime.to_ascii_lowercase();
+            lower.starts_with("text/html")
+                || lower.starts_with("text/markdown")
+                || lower.starts_with("text/plain")
+                || lower.starts_with("application/xhtml")
+        };
+
+        for _ in 0..16 {
+            let r_idx = (next_u64() as usize) % candidates.len();
+            let (pkg_id, reader) = &candidates[r_idx];
+            let total = reader.metadata().entry_count;
+            let offset = (next_u64() as u32) % total;
+            let Ok(batch) = reader.list_entries(offset, 24) else {
+                continue;
+            };
+            let readable: Vec<_> = batch
+                .into_iter()
+                .filter(|e| !e.is_redirect && is_readable(&e.mime_type))
+                .collect();
+            if !readable.is_empty() {
+                let pick = &readable[(next_u64() as usize) % readable.len()];
+                let title = if pick.title.trim().is_empty() {
+                    pick.entry_path.clone()
+                } else {
+                    pick.title.clone()
+                };
+                return Ok(RandomArticleHit {
+                    package_id: pkg_id.clone(),
+                    entry_path: pick.entry_path.clone(),
+                    title,
+                    source_title: reader.metadata().title.clone(),
+                });
+            }
+        }
+
+        // Deterministic fallback from offset 0
+        for (pkg_id, reader) in &candidates {
+            if let Ok(batch) = reader.list_entries(0, 50)
+                && let Some(pick) = batch
+                    .into_iter()
+                    .find(|e| !e.is_redirect && is_readable(&e.mime_type))
+            {
+                let title = if pick.title.trim().is_empty() {
+                    pick.entry_path.clone()
+                } else {
+                    pick.title
+                };
+                return Ok(RandomArticleHit {
+                    package_id: pkg_id.clone(),
+                    entry_path: pick.entry_path,
+                    title,
+                    source_title: reader.metadata().title.clone(),
+                });
+            }
+        }
+
+        Err(ArkError::EntryNotFound {
+            package: "all".to_owned(),
+            path: "<random>".to_owned(),
+        })
+    }
+
     pub fn remove_package(&mut self, id: &PackageId) -> Result<InstalledPackageRecord, ArkError> {
         self.readers.remove(id);
         self.maps.remove(id);
@@ -2229,6 +2340,39 @@ mod tests {
             reopened_perf.resource_budget().mode,
             ResourceMode::Performance
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn picks_random_article_from_mounted_reader() {
+        let tmp = std::env::temp_dir().join("ark_core_random_article_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create random test dir");
+        fs::write(tmp.join("alpha.md"), "# Alpha\n\nContent").expect("write alpha");
+        fs::write(tmp.join("beta.md"), "# Beta\n\nContent").expect("write beta");
+
+        let mut engine = ArkEngine::new(ResourceBudget::preset(
+            ResourceMode::Balanced,
+            64 * 1024 * 1024,
+        ));
+        assert!(engine.pick_random_article(None).is_err());
+
+        let pkg = PackageId::parse("demo.random").expect("valid pkg");
+        engine
+            .mount_local_path(pkg.clone(), &tmp)
+            .expect("mount local markdown dir");
+
+        let hit = engine
+            .pick_random_article(None)
+            .expect("returns random article");
+        assert_eq!(hit.package_id, pkg);
+        assert!(!hit.entry_path.is_empty());
+
+        let filtered = engine
+            .pick_random_article(Some(&pkg))
+            .expect("returns filtered random article");
+        assert_eq!(filtered.package_id, pkg);
 
         let _ = fs::remove_dir_all(&tmp);
     }

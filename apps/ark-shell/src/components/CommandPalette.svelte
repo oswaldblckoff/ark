@@ -2,8 +2,27 @@
   import { invoke } from "@tauri-apps/api/core";
   import { BUILTIN_THEMES, themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
-  import type { FusedSearchResult, MotionTier, ResourceMode } from "../lib/types";
+  import type {
+    FusedSearchResult,
+    MotionTier,
+    RandomArticleHit,
+    ResourceMode,
+  } from "../lib/types";
   import ArkIcon from "./ArkIcon.svelte";
+
+  const RECENT_QUERIES_KEY = "ark.palette.recentQueries.v1";
+
+  function loadRecentQueries(): string[] {
+    try {
+      const raw = localStorage.getItem(RECENT_QUERIES_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 6);
+    } catch {
+      return [];
+    }
+  }
 
   interface Props {
     open: boolean;
@@ -34,11 +53,36 @@
   let query = $state("");
   let selectedIdx = $state(0);
   let searchHits = $state<FusedSearchResult[]>([]);
+  let recentQueries = $state<string[]>(loadRecentQueries());
   let instantAnswer = $state<{ label: string; value: string; detail?: string } | null>(null);
   let isSearching = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
   let evalTimer: ReturnType<typeof setTimeout> | null = null;
   let evalSeq = 0;
+
+  function saveRecentQuery(raw: string) {
+    const clean = raw.trim();
+    if (!clean || clean.startsWith(":") || clean.startsWith(">")) return;
+    const next = [clean, ...recentQueries.filter((q) => q.toLowerCase() !== clean.toLowerCase())].slice(0, 6);
+    recentQueries = next;
+    try {
+      localStorage.setItem(RECENT_QUERIES_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
+  async function openRandomArticle(split = false) {
+    try {
+      const hit = await invoke<RandomArticleHit>("pick_random_article_cmd", {
+        packageId: null,
+      });
+      workspaceStore.openDocument(
+        hit.package_id,
+        hit.entry_path,
+        hit.title,
+        split ? "split" : "current",
+      );
+    } catch {}
+  }
 
   const COMMANDS: CommandAction[] = [
     {
@@ -51,6 +95,15 @@
           subTab: "documents",
           ...(split ? { inSplit: "row" } : {}),
         }),
+    },
+    {
+      id: ":random",
+      label: "Open Random Article (Discovery)",
+      hint: "Surprise offline read",
+      icon: "src-wiki",
+      run: (split) => {
+        void openRandomArticle(Boolean(split));
+      },
     },
     {
       id: ":graph",
@@ -244,6 +297,12 @@
     query.trimStart().startsWith(":") || query.trimStart().startsWith(">"),
   );
 
+  const isEmptyIdle = $derived(!isCommandMode && query.trim().length === 0);
+
+  const emptyRecentDocs = $derived(workspaceStore.recentDocs.slice(0, 5));
+  const emptyRecentQueries = $derived(recentQueries.slice(0, 5));
+  const emptyQuickCommands = $derived(COMMANDS.slice(0, 6));
+
   const filteredCommands = $derived.by(() => {
     const clean = query.trim().replace(/^[:>]\s*/, "").toLowerCase();
     if (!clean) return COMMANDS.slice(0, 8);
@@ -356,6 +415,35 @@
       return;
     }
 
+    if (isEmptyIdle) {
+      const docsLen = emptyRecentDocs.length;
+      const queriesLen = emptyRecentQueries.length;
+      if (selectedIdx < docsLen) {
+        const d = emptyRecentDocs[selectedIdx];
+        workspaceStore.openDocument(
+          d.packageId,
+          d.entryPath,
+          d.title,
+          inSplit ? "split" : "current",
+        );
+        onClose();
+        return;
+      }
+      if (selectedIdx < docsLen + queriesLen) {
+        const rq = emptyRecentQueries[selectedIdx - docsLen];
+        query = rq;
+        selectedIdx = 0;
+        void evaluateLiveInput(rq);
+        return;
+      }
+      const cmd = emptyQuickCommands[selectedIdx - docsLen - queriesLen];
+      if (cmd) {
+        cmd.run(inSplit);
+        onClose();
+      }
+      return;
+    }
+
     if (isCommandMode || (!searchHits.length && !instantAnswer)) {
       const cmd = filteredCommands[selectedIdx];
       if (cmd) {
@@ -374,6 +462,7 @@
     const offset = instantAnswer ? 1 : 0;
     const hit = searchHits[selectedIdx - offset];
     if (hit) {
+      saveRecentQuery(trimmed);
       workspaceStore.openDocument(
         hit.package_id,
         hit.entry_path,
@@ -388,9 +477,11 @@
   }
 
   function handleKey(e: KeyboardEvent) {
-    const total = isCommandMode
-      ? filteredCommands.length
-      : (instantAnswer ? 1 : 0) + (searchHits.length || filteredCommands.length);
+    const total = isEmptyIdle
+      ? emptyRecentDocs.length + emptyRecentQueries.length + emptyQuickCommands.length
+      : isCommandMode
+        ? filteredCommands.length
+        : (instantAnswer ? 1 : 0) + (searchHits.length || filteredCommands.length);
 
     if (e.key === "Escape") {
       e.preventDefault();
@@ -477,6 +568,77 @@
               ? "Searching mounted archives & notes…"
               : `No documents or commands matched "${query.trim()}". Press ':' to browse commands.`}
           </div>
+        {:else if isEmptyIdle}
+          {#if emptyRecentDocs.length > 0}
+            <div class="group-title">Recent Documents (Enter: Open · Shift+Enter: Split)</div>
+            {#each emptyRecentDocs as doc, i}
+              <button
+                type="button"
+                class={["item", selectedIdx === i && "selected"]}
+                onclick={(e) => {
+                  selectedIdx = i;
+                  void executeSelection(e.shiftKey);
+                }}
+              >
+                <ArkIcon
+                  name={doc.packageId.includes("vault") ? "src-note" : "src-book"}
+                  size={16}
+                  {motionTier}
+                />
+                <div class="item-body">
+                  <div class="item-top">
+                    <span class="item-title">{doc.title}</span>
+                    <span class="item-hint ark-mono">{doc.packageId.replace("ark:pkg:", "")}</span>
+                  </div>
+                </div>
+              </button>
+            {/each}
+          {/if}
+
+          {#if emptyRecentQueries.length > 0}
+            <div class="group-title">Recent Searches</div>
+            {#each emptyRecentQueries as rq, i}
+              <button
+                type="button"
+                class={["item", selectedIdx === emptyRecentDocs.length + i && "selected"]}
+                onclick={() => {
+                  selectedIdx = emptyRecentDocs.length + i;
+                  void executeSelection(false);
+                }}
+              >
+                <ArkIcon name="act-search" size={15} {motionTier} />
+                <div class="item-body">
+                  <div class="item-top">
+                    <span class="item-title">{rq}</span>
+                    <span class="item-hint">Search again</span>
+                  </div>
+                </div>
+              </button>
+            {/each}
+          {/if}
+
+          <div class="group-title">Quick Commands (Prefix with ':' for full list)</div>
+          {#each emptyQuickCommands as cmd, i}
+            <button
+              type="button"
+              class={[
+                "item",
+                selectedIdx === emptyRecentDocs.length + emptyRecentQueries.length + i && "selected",
+              ]}
+              onclick={(e) => {
+                selectedIdx = emptyRecentDocs.length + emptyRecentQueries.length + i;
+                void executeSelection(e.shiftKey);
+              }}
+            >
+              <ArkIcon name={cmd.icon} size={17} {motionTier} />
+              <div class="item-body">
+                <div class="item-top">
+                  <span class="item-title">{cmd.label}</span>
+                  <span class="item-hint ark-mono">{cmd.id} · {cmd.hint}</span>
+                </div>
+              </div>
+            </button>
+          {/each}
         {:else}
           {#if !isCommandMode && query.trim().length > 0 && !instantAnswer}
             <div class="empty-palette" style="padding:6px 10px 2px">

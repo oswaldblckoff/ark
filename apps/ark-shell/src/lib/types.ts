@@ -201,6 +201,13 @@ export interface FusedSearchResult {
   match_signals: string[];
 }
 
+export interface RandomArticleHit {
+  package_id: string;
+  entry_path: string;
+  title: string;
+  source_title: string;
+}
+
 export interface SavedNoteSummary {
   entry_path: string;
   title: string;
