@@ -892,7 +892,12 @@
     </article>
 
     {#if showConnections && doc}
-      <aside class="conn-drawer">
+      {#if themeStore.isMobile}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="conn-backdrop" onclick={() => (showConnections = false)}></div>
+      {/if}
+      <aside class={["conn-drawer", themeStore.isMobile && "mobile-conn"]}>
         {#if doc.outline && doc.outline.length > 0}
           <div class="drawer-sec">
             <span class="sec-title">Outline</span>
@@ -902,7 +907,10 @@
                   type="button"
                   class="toc-item"
                   style="padding-left: {Math.max(6, (h.level - 1) * 11)}px"
-                  onclick={() => scrollToAnchor(h.anchor)}
+                  onclick={() => {
+                    scrollToAnchor(h.anchor);
+                    if (themeStore.isMobile) showConnections = false;
+                  }}
                 >
                   {h.text}
                 </button>
@@ -1089,6 +1097,22 @@
     flex: 1;
     display: flex;
     overflow: hidden;
+    position: relative;
+  }
+  .conn-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.34);
+    z-index: 37;
+  }
+  .conn-drawer.mobile-conn {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 38;
+    width: min(275px, 84vw);
+    box-shadow: -14px 0 36px rgba(0, 0, 0, 0.28);
   }
   .prose-stage {
     flex: 1;
@@ -1308,8 +1332,27 @@
     padding: 16px;
   }
   @media (max-width: 780px) {
-    .conn-drawer {
-      display: none;
+    .conn-drawer:not(.mobile-conn) {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 38;
+      width: min(275px, 84vw);
+      box-shadow: -14px 0 36px rgba(0, 0, 0, 0.28);
+    }
+    .find-bar {
+      left: 10px;
+      right: 10px;
+    }
+    .find-bar input {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+    .selection-menu {
+      max-width: calc(100% - 16px);
+      flex-wrap: wrap;
     }
   }
 </style>

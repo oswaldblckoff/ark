@@ -106,6 +106,9 @@
       <div
         class={["note-item-row", activeNotePath === item.entry_path && "active"]}
         style="padding-left: {22 + depth * 13}px"
+        data-ark-ctx-kind="note"
+        data-ark-entry={item.entry_path}
+        data-ark-title={item.title}
       >
         <button type="button" class="note-pick" onclick={() => onSelectNote(item)}>
           <ArkIcon

@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import GraphCanvas, { type GraphNode, type GraphSubgraph } from "../GraphCanvas.svelte";
   import { pickDirectory, pickOpenFile } from "../lib/dialogs";
+  import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     AnnotationRecord,
@@ -45,7 +46,8 @@
   let dirFilter = $state("");
   let searchMode = $state<SearchMode>("hybrid");
   let sourceScope = $state<"all" | "notes" | "archives">("all");
-  let searchAllSources = $state<boolean>(true);
+  let searchAllSources = $state<boolean>(themeStore.config.defaultSearchScope !== "selected");
+  let mobileSourcesOpen = $state(false);
   let results = $state<FusedSearchResult[]>([]);
   let selectedPkgId = $state<string>("");
   let entries = $state<EntrySummary[]>([]);
@@ -400,7 +402,7 @@
         onclick={() => (subTab = "documents")}
       >
         <ArkIcon name="nav-library" size={14} {motionTier} />
-        Documents &amp; Search
+        {themeStore.isMobile ? "Search" : "Documents & Search"}
       </button>
       <button
         type="button"
@@ -411,7 +413,7 @@
         }}
       >
         <ArkIcon name="act-bookmark" size={14} {motionTier} />
-        Bookmarks &amp; Highlights
+        {themeStore.isMobile ? "Saved" : "Bookmarks & Highlights"}
       </button>
       <button
         type="button"
@@ -419,35 +421,56 @@
         onclick={() => (subTab = "graph")}
       >
         <ArkIcon name="nav-atlas" size={14} {motionTier} />
-        Knowledge Graph
+        {themeStore.isMobile ? "Graph" : "Knowledge Graph"}
       </button>
     </div>
-    <span class="mode-hint">
-      {subTab === "documents"
-        ? "Search titles, headings & full text inside all mounted archives"
-        : subTab === "saved"
-          ? "Every article bookmark and highlighted passage saved across your libraries"
-          : "Interactive spring-physics map of connected notes & articles"}
-    </span>
+    {#if !themeStore.isMobile}
+      <span class="mode-hint">
+        {subTab === "documents"
+          ? "Search titles, headings & full text inside all mounted archives"
+          : subTab === "saved"
+            ? "Every article bookmark and highlighted passage saved across your libraries"
+            : "Interactive spring-physics map of connected notes & articles"}
+      </span>
+    {/if}
   </div>
 
   {#if subTab === "documents"}
-    <div class="lib-layout" style="--sidebar-w: {sidebarWidth}px;">
-      <aside class="pkg-col">
+    <div class={["lib-layout", themeStore.isMobile && "is-mobile"]} style="--sidebar-w: {sidebarWidth}px;">
+      {#if themeStore.isMobile && mobileSourcesOpen}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="drawer-backdrop" onclick={() => (mobileSourcesOpen = false)}></div>
+      {/if}
+
+      <aside class={["pkg-col", themeStore.isMobile && "mobile-drawer", mobileSourcesOpen && "open"]}>
         <div class="col-head">
           <div>
             <strong>Sources ({packages.length})</strong>
             <div class="col-sub">Notes, books &amp; wikis</div>
           </div>
-          <button
-            type="button"
-            class="ark-btn"
-            style="padding:4px 8px;font-size:11.5px"
-            onclick={() => (showMountBar = !showMountBar)}
-          >
-            <ArkIcon name="ui-plus" size={13} {motionTier} />
-            Add File
-          </button>
+          <div style="display:flex;gap:4px;align-items:center">
+            <button
+              type="button"
+              class="ark-btn"
+              style="padding:4px 8px;font-size:11.5px"
+              onclick={() => (showMountBar = !showMountBar)}
+            >
+              <ArkIcon name="ui-plus" size={13} {motionTier} />
+              Add File
+            </button>
+            {#if themeStore.isMobile}
+              <button
+                type="button"
+                class="ark-btn"
+                style="padding:4px 6px"
+                aria-label="Close sources drawer"
+                onclick={() => (mobileSourcesOpen = false)}
+              >
+                <ArkIcon name="ui-close" size={13} motionTier="off" />
+              </button>
+            {/if}
+          </div>
         </div>
 
         <div class="scope-pills">
@@ -492,7 +515,13 @@
             <button
               type="button"
               class={["pkg-item", selectedPkgId === pkg.id && "active"]}
-              onclick={() => selectSource(pkg.id)}
+              data-ark-ctx-kind="source"
+              data-ark-pkg={pkg.id}
+              data-ark-title={pkg.display_name}
+              onclick={() => {
+                selectSource(pkg.id);
+                mobileSourcesOpen = false;
+              }}
             >
               <ArkIcon name={iconForFormat(pkg.format)} size={17} {motionTier} />
               <div class="pkg-meta">
@@ -515,18 +544,31 @@
         </button>
       </aside>
 
-      <SidebarResizer
-        width={sidebarWidth}
-        minWidth={210}
-        maxWidth={520}
-        defaultWidth={270}
-        storageKey="ark.sidebar.library"
-        label="Resize sources sidebar"
-        onResize={(w) => (sidebarWidth = w)}
-      />
+      {#if !themeStore.isMobile}
+        <SidebarResizer
+          width={sidebarWidth}
+          minWidth={210}
+          maxWidth={520}
+          defaultWidth={270}
+          storageKey="ark.sidebar.library"
+          label="Resize sources sidebar"
+          onResize={(w) => (sidebarWidth = w)}
+        />
+      {/if}
 
       <section class="content-col">
         <div class="search-row">
+          {#if themeStore.isMobile}
+            <button
+              type="button"
+              class="ark-btn"
+              style="padding:5px 9px;font-size:12px"
+              onclick={() => (mobileSourcesOpen = !mobileSourcesOpen)}
+            >
+              <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+              Sources ({packages.length})
+            </button>
+          {/if}
           <div class="search-box">
             <ArkIcon name="act-search" size={16} {motionTier} />
             <input
@@ -594,7 +636,13 @@
           </div>
           <div class="hit-list">
             {#each results as hit}
-              <div class="hit-card">
+              <div
+                class="hit-card"
+                data-ark-ctx-kind="doc"
+                data-ark-pkg={hit.package_id}
+                data-ark-entry={hit.entry_path}
+                data-ark-title={hit.title}
+              >
                 <div class="hit-top">
                   <button
                     type="button"
@@ -604,7 +652,7 @@
                         hit.package_id,
                         hit.entry_path,
                         hit.title,
-                        e.shiftKey ? "split" : "current",
+                        !themeStore.isMobile && e.shiftKey ? "split" : "current",
                       )}
                   >
                     <ArkIcon
@@ -615,27 +663,31 @@
                     {hit.title}
                   </button>
                   <div class="hit-actions">
-                    {#each hit.match_signals.slice(0, 2) as sig}
-                      <span class="sig-badge ark-mono">{sig}</span>
-                    {/each}
+                    {#if !themeStore.isMobile}
+                      {#each hit.match_signals.slice(0, 2) as sig}
+                        <span class="sig-badge ark-mono">{sig}</span>
+                      {/each}
+                    {/if}
                     <span class="src-badge ark-mono">
                       {hit.package_id === "ark:pkg:user.vault"
                         ? "My Note"
                         : hit.package_id.replace("ark:pkg:", "")}
                     </span>
-                    <button
-                      type="button"
-                      title="Open side-by-side in split tile"
-                      onclick={() =>
-                        workspaceStore.openDocument(
-                          hit.package_id,
-                          hit.entry_path,
-                          hit.title,
-                          "split",
-                        )}
-                    >
-                      <ArkIcon name="ui-sidebar" size={14} {motionTier} />
-                    </button>
+                    {#if !themeStore.isMobile}
+                      <button
+                        type="button"
+                        title="Open side-by-side in split tile"
+                        onclick={() =>
+                          workspaceStore.openDocument(
+                            hit.package_id,
+                            hit.entry_path,
+                            hit.title,
+                            "split",
+                          )}
+                      >
+                        <ArkIcon name="ui-sidebar" size={14} {motionTier} />
+                      </button>
+                    {/if}
                   </div>
                 </div>
                 <p class="snippet">{@html hit.snippet}</p>
@@ -666,7 +718,13 @@
 
           <div class="entry-grid">
             {#each filteredEntries as ent}
-              <div class="entry-row-wrap">
+              <div
+                class="entry-row-wrap"
+                data-ark-ctx-kind="doc"
+                data-ark-pkg={selectedPkgId}
+                data-ark-entry={ent.entry_path}
+                data-ark-title={ent.title || ent.entry_path}
+              >
                 <button
                   type="button"
                   class="entry-row"
@@ -675,7 +733,7 @@
                       selectedPkgId,
                       ent.entry_path,
                       ent.title,
-                      e.shiftKey ? "split" : "current",
+                      !themeStore.isMobile && e.shiftKey ? "split" : "current",
                     )}
                 >
                   <ArkIcon
@@ -684,17 +742,21 @@
                     {motionTier}
                   />
                   <span class="entry-title">{ent.title || ent.entry_path}</span>
-                  <span class="entry-path ark-mono">{ent.entry_path}</span>
+                  {#if !themeStore.isMobile}
+                    <span class="entry-path ark-mono">{ent.entry_path}</span>
+                  {/if}
                 </button>
-                <button
-                  type="button"
-                  class="split-open-btn"
-                  title="Open in side-by-side split pane"
-                  onclick={() =>
-                    workspaceStore.openDocument(selectedPkgId, ent.entry_path, ent.title, "split")}
-                >
-                  <ArkIcon name="ui-sidebar" size={13} {motionTier} />
-                </button>
+                {#if !themeStore.isMobile}
+                  <button
+                    type="button"
+                    class="split-open-btn"
+                    title="Open in side-by-side split pane"
+                    onclick={() =>
+                      workspaceStore.openDocument(selectedPkgId, ent.entry_path, ent.title, "split")}
+                  >
+                    <ArkIcon name="ui-sidebar" size={13} {motionTier} />
+                  </button>
+                {/if}
               </div>
             {:else}
               <div class="empty-box">No articles found in this source.</div>
@@ -934,6 +996,29 @@
     min-height: 0;
     display: flex;
     overflow: hidden;
+    position: relative;
+  }
+  .drawer-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.36);
+    z-index: 24;
+  }
+  .pkg-col.mobile-drawer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(295px, 86vw);
+    max-height: none;
+    z-index: 25;
+    border-right: 1px solid var(--ark-line-strong);
+    box-shadow: 16px 0 38px rgba(0, 0, 0, 0.28);
+    transform: translateX(-104%);
+    transition: transform 0.18s ease;
+  }
+  .pkg-col.mobile-drawer.open {
+    transform: translateX(0);
   }
   .pkg-col {
     width: var(--sidebar-w, 270px);
@@ -1282,10 +1367,10 @@
     font-size: 12.5px;
   }
   @media (max-width: 720px) {
-    .lib-layout {
+    .lib-layout:not(.is-mobile) {
       flex-direction: column;
     }
-    .pkg-col {
+    .lib-layout:not(.is-mobile) .pkg-col {
       width: 100%;
       max-height: 190px;
       border-bottom: 1px solid var(--ark-line);

@@ -173,6 +173,45 @@
       icon: "mode-performance",
       run: () => onSetResourceMode("performance"),
     },
+    {
+      id: ":layout mobile",
+      label: "Switch Form Factor → Mobile Compact UX",
+      hint: "Bottom bar & drawers",
+      icon: "dev-mobile",
+      run: () => themeStore.setLayoutMode("mobile"),
+    },
+    {
+      id: ":layout desktop",
+      label: "Switch Form Factor → Desktop Tiling",
+      hint: "Split panes & Waybar",
+      icon: "dev-desktop",
+      run: () => themeStore.setLayoutMode("desktop"),
+    },
+    {
+      id: ":layout auto",
+      label: "Switch Form Factor → Auto Responsive (< 760px)",
+      hint: "Default",
+      icon: "dev-mobile",
+      run: () => themeStore.setLayoutMode("auto"),
+    },
+    {
+      id: ":tray",
+      label: "Hide ARK Window to System Tray",
+      hint: "Background ready",
+      icon: "ui-minus",
+      run: () => {
+        void invoke("hide_to_system_tray").catch(() => {});
+      },
+    },
+    {
+      id: ":quit",
+      label: "Quit ARK Completely",
+      hint: "Exit application",
+      icon: "ui-close",
+      run: () => {
+        void invoke("quit_ark_app").catch(() => {});
+      },
+    },
     ...BUILTIN_THEMES.map((t) => ({
       id: `:theme ${t.id}`,
       label: `Theme → ${t.name}`,
@@ -580,5 +619,13 @@
     background: color-mix(in srgb, var(--ark-accent) 18%, transparent);
     padding: 0 2px;
     border-radius: 3px;
+  }
+  @media (max-width: 760px) {
+    .overlay {
+      padding-top: 10px;
+    }
+    .palette {
+      width: calc(100% - 14px);
+    }
   }
 </style>

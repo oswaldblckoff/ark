@@ -1,15 +1,24 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { pickDirectory } from "../lib/dialogs";
-  import { BUILTIN_THEMES, themeStore } from "../lib/theme.svelte";
+  import {
+    BUILTIN_THEMES,
+    DEFAULT_SHORTCUTS,
+    SHORTCUT_DESCRIPTIONS,
+    formatShortcutFromEvent,
+    themeStore,
+  } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     DockPosition,
     EngineSnapshot,
+    LayoutFormMode,
     MotionTier,
     ReaderFontFamily,
     ReleaseUpdateCheckReport,
     ResourceMode,
+    ShortcutActionId,
     WorkspaceStorageInfo,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
@@ -25,8 +34,9 @@
   let { snapshot, motionTier, onSetResourceMode, onRefreshEngine }: Props = $props();
 
   type SettingsSection =
-    | "storage"
     | "appearance"
+    | "shortcuts"
+    | "storage"
     | "reading"
     | "performance"
     | "advanced"
@@ -38,13 +48,58 @@
   let migrateExisting = $state(true);
   let switchingFolder = $state(false);
   let sidebarWidth = $state(
-    Math.min(360, Math.max(195, Number(typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.settings") : 0) || 235)),
+    Math.min(
+      360,
+      Math.max(
+        195,
+        Number(
+          typeof localStorage !== "undefined" ? localStorage.getItem("ark.sidebar.settings") : 0,
+        ) || 240,
+      ),
+    ),
   );
 
   let dotfileText = $state("");
   let feedback = $state<string | null>(null);
   let checkingRelease = $state(false);
   let releaseReport = $state<ReleaseUpdateCheckReport | null>(null);
+  let recordingAction = $state<ShortcutActionId | null>(null);
+
+  function handleRecordKeyDown(e: KeyboardEvent) {
+    if (!recordingAction) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      recordingAction = null;
+      return;
+    }
+    const combo = formatShortcutFromEvent(e);
+    if (!combo) return;
+
+    const targetId = recordingAction;
+    const conflict = SHORTCUT_DESCRIPTIONS.find(
+      (s) =>
+        s.id !== targetId &&
+        themeStore.config.shortcuts[s.id].toLowerCase() === combo.toLowerCase(),
+    );
+    themeStore.setShortcut(targetId, combo);
+    recordingAction = null;
+    if (conflict) {
+      feedback = `Bound "${combo}" (note: also used by "${conflict.label}").`;
+    } else {
+      feedback = `Updated shortcut to "${combo}".`;
+    }
+  }
+
+  $effect(() => {
+    if (!recordingAction) return;
+    window.addEventListener("keydown", handleRecordKeyDown, true);
+    return () => window.removeEventListener("keydown", handleRecordKeyDown, true);
+  });
+
+  onDestroy(() => {
+    window.removeEventListener("keydown", handleRecordKeyDown, true);
+  });
 
   function storageModeLabel(info: WorkspaceStorageInfo): string {
     if (info.is_custom || info.storage_mode === "custom_external") return "Custom External Folder";
@@ -67,41 +122,60 @@
     }
   }
 
-  const SECTIONS: { id: SettingsSection; label: string; desc: string; icon: string }[] = [
+  const SECTIONS: {
+    id: SettingsSection;
+    label: string;
+    shortLabel: string;
+    desc: string;
+    icon: string;
+  }[] = [
+    {
+      id: "appearance",
+      label: "Appearance & Mobile",
+      shortLabel: "Appearance",
+      desc: "Themes, mobile adaptive UX & dock",
+      icon: "ui-theme-light",
+    },
+    {
+      id: "shortcuts",
+      label: "Shortcuts, Input & Tray",
+      shortLabel: "Shortcuts & Tray",
+      desc: "Hotkeys, right-click menu & system tray",
+      icon: "dev-desktop",
+    },
     {
       id: "storage",
       label: "Storage & Folder",
+      shortLabel: "Storage",
       desc: "Keep ALL data in any custom folder",
       icon: "res-disk",
     },
     {
-      id: "appearance",
-      label: "Appearance",
-      desc: "Color theme, layout style & sidebar",
-      icon: "ui-theme-light",
-    },
-    {
       id: "reading",
       label: "Reading Comfort",
+      shortLabel: "Reading",
       desc: "Book font, text size & page width",
       icon: "src-book",
     },
     {
       id: "performance",
       label: "Speed & Battery",
+      shortLabel: "Speed",
       desc: "Power saving, animations & startup",
       icon: "mode-balanced",
     },
     {
       id: "advanced",
       label: "Advanced & Tiling",
+      shortLabel: "Advanced",
       desc: "Window borders, Waybar & JSON themes",
-      icon: "dev-desktop",
+      icon: "ui-sidebar",
     },
     {
       id: "about",
       label: "About ARK",
-      desc: "Version & legal notice",
+      shortLabel: "About",
+      desc: "Version, updates & legal notice",
       icon: "nav-library",
     },
   ];
@@ -173,122 +247,117 @@
   }
 </script>
 
-<div class="settings-shell" style="--sidebar-w: {sidebarWidth}px;">
-  <aside class="settings-nav">
-    <div class="nav-heading">Settings</div>
+<div class={["settings-shell", themeStore.isMobile && "is-mobile"]} style="--sidebar-w: {sidebarWidth}px;">
+  <aside class={["settings-nav", themeStore.isMobile && "mobile-strip"]}>
+    {#if !themeStore.isMobile}
+      <div class="nav-heading">Settings</div>
+    {/if}
+
     {#each SECTIONS as item}
       <button
         type="button"
         class={["nav-tab", section === item.id && "active"]}
         onclick={() => (section = item.id)}
       >
-        <ArkIcon name={item.icon} size={17} {motionTier} />
-        <div class="nav-txt">
-          <strong>{item.label}</strong>
-          <span>{item.desc}</span>
-        </div>
+        <ArkIcon name={item.icon} size={themeStore.isMobile ? 15 : 17} {motionTier} />
+        {#if themeStore.isMobile}
+          <span class="m-sec-lbl">{item.shortLabel}</span>
+        {:else}
+          <div class="nav-txt">
+            <strong>{item.label}</strong>
+            <span>{item.desc}</span>
+          </div>
+        {/if}
       </button>
     {/each}
 
-    <div class="nav-footer">
-      <button
-        type="button"
-        class="ark-btn"
-        style="width:100%;justify-content:center;font-size:12px"
-        onclick={() => {
-          themeStore.resetDefaults();
-          feedback = "Restored default appearance and reading settings.";
-        }}
-      >
-        Reset All to Default
-      </button>
-    </div>
+    {#if !themeStore.isMobile}
+      <div class="nav-footer">
+        <button
+          type="button"
+          class="ark-btn"
+          style="width:100%;justify-content:center;font-size:12px"
+          onclick={() => {
+            themeStore.resetDefaults();
+            feedback = "Restored default appearance, shortcuts, and reading settings.";
+          }}
+        >
+          Reset All to Default
+        </button>
+      </div>
+    {/if}
   </aside>
 
-  <SidebarResizer
-    width={sidebarWidth}
-    minWidth={195}
-    maxWidth={360}
-    defaultWidth={235}
-    storageKey="ark.sidebar.settings"
-    label="Resize settings navigation"
-    onResize={(w) => (sidebarWidth = w)}
-  />
+  {#if !themeStore.isMobile}
+    <SidebarResizer
+      width={sidebarWidth}
+      minWidth={195}
+      maxWidth={360}
+      defaultWidth={240}
+      storageKey="ark.sidebar.settings"
+      label="Resize settings navigation"
+      onResize={(w) => (sidebarWidth = w)}
+    />
+  {/if}
 
   <div class="settings-content">
-    {#if section === "storage"}
+    {#if section === "appearance"}
       <header class="sec-header">
-        <h2>Portable Workspace Folder</h2>
-        <p>Everything you create or download — notes, nested folders, Wikipedia archives, offline maps, flashcards, themes, and settings — lives inside ONE folder of your choice.</p>
+        <h2>Appearance &amp; Form Factor</h2>
+        <p>Customize themes, desktop vs. mobile responsive layout, and navigation bar placement.</p>
       </header>
 
       <section class="group-card">
         <div class="group-title">
-          <strong>Active Data Directory</strong>
-          <span>Move or copy this folder anywhere (external SSD, NAS, another PC) and point ARK to it.</span>
+          <strong>1. Responsive Device &amp; Mobile Layout</strong>
+          <span>ARK automatically adapts into a thumb-friendly mobile app when narrowed below 760px, or you can lock either mode.</span>
         </div>
 
-        {#if storageInfo}
-          <div class="stat-pill">
-            <span>Currently Active ({storageModeLabel(storageInfo)})</span>
-            <strong class="ark-mono" style="word-break:break-all;font-size:12.5px">
-              {storageInfo.current_data_dir}
-            </strong>
-            <span class="ark-mono">Free space on drive: {fmtDisk(storageInfo.free_disk_bytes)}</span>
-          </div>
-        {/if}
-
-        <div style="display:grid;gap:8px">
-          <label for="ark-workspace-dir-input" style="font-size:12.5px;font-weight:600">
-            New External Folder Path
-          </label>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input
-              id="ark-workspace-dir-input"
-              bind:value={targetFolderInput}
-              class="ark-mono"
-              placeholder="e.g. D:\MyARK or E:\Portable\ARK-Data"
-              style="flex:1;min-width:240px"
-            />
+        <div class="choice-grid three">
+          {#each [
+            {
+              id: "auto",
+              title: "Auto (Responsive)",
+              desc: "Switches smoothly between Desktop Tiling and Mobile Compact UX based on screen width.",
+              icon: "dev-mobile",
+              badge: "Default",
+            },
+            {
+              id: "desktop",
+              title: "Desktop Tiling",
+              desc: "Always keep multi-pane split tiling, sidebars, and desktop top bar.",
+              icon: "dev-desktop",
+              badge: "",
+            },
+            {
+              id: "mobile",
+              title: "Mobile Compact",
+              desc: "Thumb-friendly bottom bar, single full-screen pane, and slide-over drawers at any window size.",
+              icon: "dev-mobile",
+              badge: "Phone UX",
+            },
+          ] as fm}
             <button
               type="button"
-              class="ark-btn"
-              onclick={browseWorkspaceFolder}
+              class={["choice-card", themeStore.config.layoutMode === fm.id && "selected"]}
+              onclick={() => themeStore.setLayoutMode(fm.id as LayoutFormMode)}
             >
-              Browse…
+              <div class="choice-head">
+                <ArkIcon name={fm.icon} size={20} {motionTier} />
+                {#if fm.badge}
+                  <span class="rec-tag">{fm.badge}</span>
+                {/if}
+              </div>
+              <strong>{fm.title}</strong>
+              <p>{fm.desc}</p>
             </button>
-            <button
-              type="button"
-              class="ark-btn-primary"
-              disabled={switchingFolder}
-              onclick={applyNewWorkspaceFolder}
-            >
-              {switchingFolder ? "Switching…" : "Use This Folder"}
-            </button>
-          </div>
-        </div>
-
-        <label class="toggle-row">
-          <div>
-            <strong>Copy my existing notes, packages, lessons &amp; settings into the new folder</strong>
-            <span>Uncheck if you are pointing ARK to a folder that already contains an ARK workspace.</span>
-          </div>
-          <input type="checkbox" bind:checked={migrateExisting} />
-        </label>
-
-        <div style="font-size:11.5px;color:var(--ark-ink-muted);line-height:1.5">
-          Inside this folder ARK stores: <code>vault/</code> (notes &amp; nested folders), <code>packages/</code> (downloaded wikis &amp; maps), <code>indexes/</code> (search &amp; graph), <code>catalogs/</code> (mirror registry), and <code>config/</code> (themes &amp; tab layout).
+          {/each}
         </div>
       </section>
-    {:else if section === "appearance"}
-      <header class="sec-header">
-        <h2>Appearance &amp; Workspace Style</h2>
-        <p>Choose how ARK looks and how clean or detailed you want the interface to feel.</p>
-      </header>
 
       <section class="group-card">
         <div class="group-title">
-          <strong>1. Interface Style</strong>
+          <strong>2. Interface Personality</strong>
           <span>Switch anytime with one click — your notes and books stay untouched.</span>
         </div>
 
@@ -323,7 +392,7 @@
 
       <section class="group-card">
         <div class="group-title">
-          <strong>2. Color Theme</strong>
+          <strong>3. Color Theme</strong>
           <span>Warm paper for daytime reading or low-glare dark palettes for night work.</span>
         </div>
 
@@ -356,27 +425,261 @@
         </div>
       </section>
 
-      <section class="group-card">
-        <div class="group-title">
-          <strong>3. Main Navigation Bar Position</strong>
-          <span>Place your main app icons where they feel most natural.</span>
-        </div>
+      {#if !themeStore.isMobile}
+        <section class="group-card">
+          <div class="group-title">
+            <strong>4. Desktop Navigation Dock Position</strong>
+            <span>Place your primary module icons where they feel most natural (mobile mode automatically uses a bottom tab bar).</span>
+          </div>
 
-        <div class="pill-choices">
-          {#each [
-            { id: "left", label: "Left Sidebar" },
-            { id: "bottom", label: "Bottom Dock" },
-            { id: "top", label: "Top Bar" },
-            { id: "hidden", label: "Hidden (Ctrl+K Only)" },
-          ] as pos}
+          <div class="pill-choices">
+            {#each [
+              { id: "left", label: "Left Sidebar" },
+              { id: "bottom", label: "Bottom Dock" },
+              { id: "top", label: "Top Bar" },
+              { id: "hidden", label: "Hidden (Shortcut Only)" },
+            ] as pos}
+              <button
+                type="button"
+                class={["opt-pill", themeStore.config.dockPosition === pos.id && "selected"]}
+                onclick={() => themeStore.setDockPosition(pos.id as DockPosition)}
+              >
+                {pos.label}
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+    {:else if section === "shortcuts"}
+      <header class="sec-header">
+        <h2>Shortcuts, Context Menu &amp; System Tray</h2>
+        <p>Customize global hotkeys, right-click &amp; mobile long-press menus, and background tray behavior.</p>
+      </header>
+
+      <section class="group-card">
+        <div class="dotfile-head">
+          <div class="group-title">
+            <strong>System Tray &amp; Window Close Behavior</strong>
+            <span>Keep ARK ready in the OS tray for instant zero-latency knowledge lookup without reloading indexes.</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button
               type="button"
-              class={["opt-pill", themeStore.config.dockPosition === pos.id && "selected"]}
-              onclick={() => themeStore.setDockPosition(pos.id as DockPosition)}
+              class="ark-btn"
+              onclick={() => void invoke("hide_to_system_tray").catch(() => {})}
             >
-              {pos.label}
+              <ArkIcon name="ui-minus" size={13} {motionTier} />
+              Hide to Tray Now
             </button>
+            <button
+              type="button"
+              class="ark-btn"
+              style="color:var(--ark-danger)"
+              onclick={() => void invoke("quit_ark_app").catch(() => {})}
+            >
+              <ArkIcon name="ui-close" size={13} motionTier="off" />
+              Quit ARK Completely
+            </button>
+          </div>
+        </div>
+
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <div>
+              <strong>Minimize to System Tray when closing window (✕)</strong>
+              <span>Clicking Close hides ARK cleanly into the system tray icon instead of terminating the engine.</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.closeToTray}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Start quietly minimized in System Tray on launch</strong>
+              <span>Boot ARK in the background so you can summon it anytime from the tray icon.</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.startMinimizedToTray}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+        </div>
+      </section>
+
+      <section class="group-card">
+        <div class="group-title">
+          <strong>Context Menu, Search &amp; Safety Preferences</strong>
+        </div>
+
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <div>
+              <strong>Use ARK Custom Context Menu (Right-Click &amp; Mobile Long-Press)</strong>
+              <span>Tailored actions for text fields, article quotes, tabs, notes, and offline speech (Shift + Right-Click in dev builds opens native Inspect).</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.customContextMenu}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Ask confirmation before moving Vault notes to Trash</strong>
+              <span>Extra safety prompt before deleting a note (trashed notes remain recoverable in the Recycle Bin).</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.confirmBeforeTrash}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <div class="group-title">
+            <strong>Default Library Search Scope</strong>
+            <span>Choose whether opening Library searches across all mounted archives or only the highlighted source.</span>
+          </div>
+          <div class="pill-choices">
+            {#each [
+              { id: "all", label: "All Sources" },
+              { id: "selected", label: "Selected Source Only" },
+            ] as scOpt}
+              <button
+                type="button"
+                class={["opt-pill", themeStore.config.defaultSearchScope === scOpt.id && "selected"]}
+                onclick={() => {
+                  themeStore.config.defaultSearchScope = scOpt.id as "all" | "selected";
+                  themeStore.persistAndApply();
+                }}
+              >
+                {scOpt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      </section>
+
+      <section class="group-card">
+        <div class="dotfile-head">
+          <div class="group-title">
+            <strong>Global Keyboard Shortcuts</strong>
+            <span>Click any shortcut badge to record a new key combination (press Esc to cancel).</span>
+          </div>
+          <button
+            type="button"
+            class="ark-btn"
+            onclick={() => {
+              themeStore.resetShortcuts();
+              feedback = "Restored default keyboard shortcuts.";
+            }}
+          >
+            <ArkIcon name="ui-refresh" size={13} {motionTier} />
+            Reset Shortcuts
+          </button>
+        </div>
+
+        <div class="shortcuts-list">
+          {#each SHORTCUT_DESCRIPTIONS as scItem}
+            <div class={["shortcut-row", recordingAction === scItem.id && "recording"]}>
+              <div class="sc-info">
+                <strong>{scItem.label}</strong>
+                <span>{scItem.desc}</span>
+              </div>
+              <div class="sc-actions">
+                <button
+                  type="button"
+                  class={["sc-badge ark-mono", recordingAction === scItem.id && "active"]}
+                  onclick={() =>
+                    (recordingAction = recordingAction === scItem.id ? null : scItem.id)}
+                >
+                  {#if recordingAction === scItem.id}
+                    Press keys… (Esc)
+                  {:else}
+                    {themeStore.config.shortcuts[scItem.id]}
+                  {/if}
+                </button>
+                {#if themeStore.config.shortcuts[scItem.id] !== DEFAULT_SHORTCUTS[scItem.id]}
+                  <button
+                    type="button"
+                    class="ark-btn"
+                    style="padding:4px 7px;font-size:11px"
+                    title="Reset to {DEFAULT_SHORTCUTS[scItem.id]}"
+                    onclick={() =>
+                      themeStore.setShortcut(scItem.id, DEFAULT_SHORTCUTS[scItem.id])}
+                  >
+                    Reset
+                  </button>
+                {/if}
+              </div>
+            </div>
           {/each}
+        </div>
+      </section>
+    {:else if section === "storage"}
+      <header class="sec-header">
+        <h2>Portable Workspace Folder</h2>
+        <p>Everything you create or download — notes, nested folders, Wikipedia archives, offline maps, flashcards, themes, and settings — lives inside ONE folder of your choice.</p>
+      </header>
+
+      <section class="group-card">
+        <div class="group-title">
+          <strong>Active Data Directory</strong>
+          <span>Move or copy this folder anywhere (external SSD, NAS, another PC) and point ARK to it.</span>
+        </div>
+
+        {#if storageInfo}
+          <div class="stat-pill">
+            <span>Currently Active ({storageModeLabel(storageInfo)})</span>
+            <strong class="ark-mono" style="word-break:break-all;font-size:12.5px">
+              {storageInfo.current_data_dir}
+            </strong>
+            <span class="ark-mono">Free space on drive: {fmtDisk(storageInfo.free_disk_bytes)}</span>
+          </div>
+        {/if}
+
+        <div style="display:grid;gap:8px">
+          <label for="ark-workspace-dir-input" style="font-size:12.5px;font-weight:600">
+            New External Folder Path
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input
+              id="ark-workspace-dir-input"
+              bind:value={targetFolderInput}
+              class="ark-mono"
+              placeholder="e.g. D:\MyARK or E:\Portable\ARK-Data"
+              style="flex:1;min-width:200px"
+            />
+            <button type="button" class="ark-btn" onclick={browseWorkspaceFolder}>
+              Browse…
+            </button>
+            <button
+              type="button"
+              class="ark-btn-primary"
+              disabled={switchingFolder}
+              onclick={applyNewWorkspaceFolder}
+            >
+              {switchingFolder ? "Switching…" : "Use This Folder"}
+            </button>
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <div>
+            <strong>Copy my existing notes, packages, lessons &amp; settings into the new folder</strong>
+            <span>Uncheck if you are pointing ARK to a folder that already contains an ARK workspace.</span>
+          </div>
+          <input type="checkbox" bind:checked={migrateExisting} />
+        </label>
+
+        <div style="font-size:11.5px;color:var(--ark-ink-muted);line-height:1.5">
+          Inside this folder ARK stores: <code>vault/</code> (notes &amp; nested folders), <code>packages/</code> (downloaded wikis &amp; maps), <code>indexes/</code> (search &amp; graph), <code>catalogs/</code> (mirror registry), and <code>config/</code> (themes, hotkeys &amp; tab layout).
         </div>
       </section>
     {:else if section === "reading"}
@@ -509,17 +812,31 @@
           <strong>Startup Behavior</strong>
         </div>
 
-        <label class="toggle-row">
-          <div>
-            <strong>Automatically reopen my last tabs on startup</strong>
-            <span>When turned off, ARK starts cleanly on the Home Bridge and asks if you want to restore tabs.</span>
-          </div>
-          <input
-            type="checkbox"
-            bind:checked={themeStore.config.autoRestoreSession}
-            onchange={() => themeStore.persistAndApply()}
-          />
-        </label>
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <div>
+              <strong>Automatically reopen my last tabs on startup</strong>
+              <span>When turned off, ARK starts cleanly on the Home Bridge and asks if you want to restore tabs.</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.autoRestoreSession}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Show animated ARK splash emblem on launch</strong>
+              <span>Disable for instant 0ms window reveal on startup.</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.showSplashOnBoot}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+        </div>
       </section>
     {:else if section === "advanced"}
       <header class="sec-header">
@@ -603,6 +920,18 @@
 
           <label class="toggle-row">
             <div>
+              <strong>Show Split &amp; Zen Controls in Top Bar</strong>
+              <span>Quick buttons for splitting tiles and entering distraction-free Zen focus.</span>
+            </div>
+            <input
+              type="checkbox"
+              bind:checked={themeStore.config.topBar.splitControls}
+              onchange={() => themeStore.persistAndApply()}
+            />
+          </label>
+
+          <label class="toggle-row">
+            <div>
               <strong>Use Standard OS Window Titlebar</strong>
               <span>Enable the native Windows/macOS/Linux frame instead of ARK's custom frameless bar.</span>
             </div>
@@ -656,7 +985,7 @@
           <div class="stat-pill">
             <span>ARK Version</span>
             <strong class="ark-mono">
-              v{snapshot?.engine_version ?? "0.1.0"}
+              v{snapshot?.engine_version ?? "0.1.3"}
               {#if snapshot?.build_channel}
                 <span class="rec-tag" style="margin-left:6px;text-transform:uppercase">
                   {snapshot.build_channel}
@@ -777,6 +1106,20 @@
         <p class="legal-note">
           ARK is an independent open-format knowledge reader and organizer and is not affiliated with Wikimedia Foundation, OpenZIM, Kiwix, OpenStreetMap, or Protomaps. Imported knowledge archives retain their respective publisher licenses (such as CC BY-SA 4.0 or ODbL). All medical, survival, and engineering reference materials accessed through ARK are provided strictly <b>"AS IS"</b> for educational and informational purposes only and do not constitute professional medical or emergency advice.
         </p>
+
+        {#if themeStore.isMobile}
+          <button
+            type="button"
+            class="ark-btn"
+            style="justify-content:center;width:100%"
+            onclick={() => {
+              themeStore.resetDefaults();
+              feedback = "Restored default appearance, shortcuts, and reading settings.";
+            }}
+          >
+            Reset All Settings to Default
+          </button>
+        {/if}
       </section>
     {/if}
 
@@ -792,13 +1135,11 @@
     display: flex;
     overflow: hidden;
   }
-  @media (max-width: 720px) {
-    .settings-shell {
-      flex-direction: column;
-    }
+  .settings-shell.is-mobile {
+    flex-direction: column;
   }
   .settings-nav {
-    width: var(--sidebar-w, 235px);
+    width: var(--sidebar-w, 240px);
     min-width: 0;
     flex-shrink: 0;
     background: var(--ark-bg-elev);
@@ -807,6 +1148,31 @@
     flex-direction: column;
     gap: 5px;
     overflow-y: auto;
+  }
+  .settings-nav.mobile-strip {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 10px;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-bottom: 1px solid var(--ark-line);
+  }
+  .settings-nav.mobile-strip::-webkit-scrollbar {
+    height: 0;
+  }
+  .settings-nav.mobile-strip .nav-tab {
+    width: auto;
+    flex-shrink: 0;
+    align-items: center;
+    padding: 7px 11px;
+    gap: 6px;
+  }
+  .m-sec-lbl {
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
   }
   .nav-heading {
     font-size: 11px;
@@ -857,6 +1223,10 @@
     gap: 16px;
     align-content: start;
   }
+  .settings-shell.is-mobile .settings-content {
+    padding: 14px 14px 28px;
+    gap: 12px;
+  }
   .sec-header h2 {
     margin: 0;
     font-size: 19px;
@@ -875,6 +1245,9 @@
     display: grid;
     gap: 14px;
   }
+  .settings-shell.is-mobile .group-card {
+    padding: 13px 14px;
+  }
   .group-title {
     display: grid;
     gap: 2px;
@@ -888,11 +1261,11 @@
   }
   .choice-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 10px;
   }
   .choice-grid.three {
-    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   }
   .choice-card {
     display: flex;
@@ -932,7 +1305,7 @@
   }
   .themes-gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
     gap: 10px;
   }
   .theme-tile {
@@ -1055,29 +1428,41 @@
     margin: 0;
     max-width: var(--ark-reader-measure);
   }
-  .toggle-list {
+  .toggle-list,
+  .shortcuts-list {
     display: grid;
     gap: 8px;
   }
-  .toggle-row {
+  .toggle-row,
+  .shortcut-row {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 16px;
+    gap: 14px;
     padding: 11px 14px;
     background: var(--ark-bg-card);
     border: 1px solid var(--ark-line);
     border-radius: var(--ark-radius-sm);
+  }
+  .toggle-row {
     cursor: pointer;
   }
-  .toggle-row div {
+  .shortcut-row.recording {
+    border-color: var(--ark-accent);
+    background: color-mix(in srgb, var(--ark-accent) 9%, var(--ark-bg-card));
+  }
+  .toggle-row div,
+  .sc-info {
     display: grid;
     gap: 2px;
+    min-width: 0;
   }
-  .toggle-row strong {
+  .toggle-row strong,
+  .sc-info strong {
     font-size: 13px;
   }
-  .toggle-row span {
+  .toggle-row span,
+  .sc-info span {
     font-size: 11.5px;
     color: var(--ark-ink-muted);
   }
@@ -1085,6 +1470,25 @@
     width: 18px;
     height: 18px;
     flex-shrink: 0;
+  }
+  .sc-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .sc-badge {
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 650;
+    border: 1px solid var(--ark-line-strong);
+    background: var(--ark-bg-elev);
+    border-radius: var(--ark-radius-sm);
+  }
+  .sc-badge.active {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+    border-color: var(--ark-accent);
   }
   .dotfile-head {
     display: flex;
@@ -1095,7 +1499,7 @@
   }
   .about-stats {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 10px;
   }
   .stat-pill {
@@ -1122,5 +1526,13 @@
     border: 1px solid var(--ark-ok);
     border-radius: var(--ark-radius-sm);
     font-size: 12.5px;
+  }
+  @media (max-width: 720px) {
+    .settings-shell:not(.is-mobile) {
+      flex-direction: column;
+    }
+    .shortcut-row {
+      flex-wrap: wrap;
+    }
   }
 </style>
