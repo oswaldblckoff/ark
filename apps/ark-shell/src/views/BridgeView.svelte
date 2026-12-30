@@ -6,6 +6,7 @@
     AnnotationRecord,
     EngineSnapshot,
     MotionTier,
+    RandomArticleHit,
     ReadingProgressRecord,
     SavedNoteSummary,
     ViewKind,
@@ -24,6 +25,15 @@
 
   let bookmarks = $state<AnnotationRecord[]>([]);
   let recentReading = $state<ReadingProgressRecord[]>([]);
+
+  async function openRandomDiscovery() {
+    try {
+      const hit = await invoke<RandomArticleHit>("pick_random_article_cmd", {
+        packageId: null,
+      });
+      workspaceStore.openDocument(hit.package_id, hit.entry_path, hit.title, "current");
+    } catch {}
+  }
 
   $effect(() => {
     void invoke<AnnotationRecord[]>("list_all_annotations_cmd", {
@@ -179,6 +189,15 @@
       >
         <ArkIcon name="act-download" size={14} {motionTier} />
         Download Archives
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        title="Open a random article from your offline library"
+        onclick={() => void openRandomDiscovery()}
+      >
+        <ArkIcon name="src-wiki" size={14} {motionTier} />
+        Random Article
       </button>
       <button
         type="button"

@@ -42,6 +42,118 @@
     | "advanced"
     | "about";
   let section = $state<SettingsSection>("appearance");
+  let settingsQuery = $state("");
+
+  interface SettingsSearchItem {
+    section: SettingsSection;
+    title: string;
+    desc: string;
+    keywords: string;
+  }
+
+  const SETTINGS_SEARCH_INDEX: SettingsSearchItem[] = [
+    {
+      section: "appearance",
+      title: "Responsive Mobile / Desktop Layout",
+      desc: "Auto-switch below 760px, Desktop Tiling, or Mobile Compact",
+      keywords: "mobile phone compact tablet auto responsive layout мобильный телефон компакт адаптивный",
+    },
+    {
+      section: "appearance",
+      title: "Interface Personality & Style",
+      desc: "Simple & Calm vs. Pro Tiling (Linux Style)",
+      keywords: "profile personality style linux everyday operator профиль стиль интерфейс линукс",
+    },
+    {
+      section: "appearance",
+      title: "Color Theme Palette",
+      desc: "Parchment, Graphite, OLED, Nord, Gruvbox, Catppuccin",
+      keywords: "theme color dark light palette oled nord gruvbox тема цвет темная светлая",
+    },
+    {
+      section: "appearance",
+      title: "Navigation Dock Position",
+      desc: "Left sidebar, bottom dock, top bar, or hidden",
+      keywords: "dock sidebar navigation position left top bottom док меню панель слева снизу",
+    },
+    {
+      section: "shortcuts",
+      title: "System Tray & Close-to-Tray",
+      desc: "Minimize on close, start minimized, hide or quit ARK",
+      keywords: "tray minimize close background start icon трей сворачивать закрытие фон иконка",
+    },
+    {
+      section: "shortcuts",
+      title: "Context Menu (Right-Click / Long-Press)",
+      desc: "Custom ARK menu on mouse right-click and mobile long-press",
+      keywords: "context menu right click long press touch контекстное меню правый клик долгое нажатие",
+    },
+    {
+      section: "shortcuts",
+      title: "Global Keyboard Shortcuts",
+      desc: "Record custom hotkeys for search, capture, splits, Zen mode",
+      keywords: "hotkey shortcut keybind keyboard ctrl alt хоткеи горячие клавиши бинд",
+    },
+    {
+      section: "shortcuts",
+      title: "Default Search Scope & Trash Confirmation",
+      desc: "All sources vs. selected only, confirm before moving notes to trash",
+      keywords: "search scope trash delete confirm поиск область корзина удаление подтверждение",
+    },
+    {
+      section: "storage",
+      title: "Portable Workspace Folder",
+      desc: "Choose external folder for all notes, archives, indexes & settings",
+      keywords: "storage folder directory portable usb drive path папка хранилище диск переносимый путь",
+    },
+    {
+      section: "reading",
+      title: "Reader Font, Text Size & Column Width",
+      desc: "Sans / Serif / Mono font family, size slider, page measure",
+      keywords: "font serif sans mono text size width reading comfort шрифт размер текста ширина чтение",
+    },
+    {
+      section: "performance",
+      title: "Power & Animation Mode",
+      desc: "Battery Saver (Eco), Balanced, or Maximum Speed",
+      keywords: "power eco balanced performance battery ram animations lottie батарея режим скорость экономия анимации",
+    },
+    {
+      section: "performance",
+      title: "Startup & Session Restore",
+      desc: "Reopen last tabs on boot and toggle splash emblem",
+      keywords: "startup boot restore tabs session splash заставка старт запуск вкладки восстановление",
+    },
+    {
+      section: "advanced",
+      title: "Tiling Geometry & Window Frame",
+      desc: "Corner rounding, tile gaps, borders, Waybar indicators, native titlebar",
+      keywords: "tiling radius gap border waybar telemetry workspaces native titlebar тайлинг отступ рамка заголовок",
+    },
+    {
+      section: "advanced",
+      title: "Custom Theme JSON (Dotfile)",
+      desc: "Export or import palette & geometry JSON configuration",
+      keywords: "json dotfile export import custom theme конфиг экспорт импорт тема",
+    },
+    {
+      section: "about",
+      title: "Version, Updates & Schema Contracts",
+      desc: "Check for major GitHub releases, SemVer, legal disclaimer",
+      keywords: "version update github release schema legal license версия обновление релиз лицензия",
+    },
+  ];
+
+  const settingsMatches = $derived.by(() => {
+    const q = settingsQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_SEARCH_INDEX.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    ).slice(0, 6);
+  });
 
   let storageInfo = $state<WorkspaceStorageInfo | null>(null);
   let targetFolderInput = $state("");
@@ -253,6 +365,24 @@
       <div class="nav-heading">Settings</div>
     {/if}
 
+    <div class="settings-search-wrap">
+      <ArkIcon name="act-search" size={13} motionTier="off" />
+      <input
+        bind:value={settingsQuery}
+        placeholder={themeStore.isMobile ? "Find setting…" : "Find setting (tray, font, трей)…"}
+      />
+      {#if settingsQuery}
+        <button
+          type="button"
+          class="ss-clear"
+          aria-label="Clear settings search"
+          onclick={() => (settingsQuery = "")}
+        >
+          ✕
+        </button>
+      {/if}
+    </div>
+
     {#each SECTIONS as item}
       <button
         type="button"
@@ -301,6 +431,39 @@
   {/if}
 
   <div class="settings-content">
+    {#if settingsQuery.trim()}
+      <section class="group-card settings-matches-card">
+        <div class="group-title">
+          <strong>Search Results for “{settingsQuery.trim()}” ({settingsMatches.length})</strong>
+          <span>Click any match to jump straight to that section.</span>
+        </div>
+        {#if settingsMatches.length > 0}
+          <div class="ss-results">
+            {#each settingsMatches as hit (`${hit.section}|${hit.title}`)}
+              <button
+                type="button"
+                class="ss-result-row"
+                onclick={() => {
+                  section = hit.section;
+                  settingsQuery = "";
+                }}
+              >
+                <div class="ss-r-txt">
+                  <strong>{hit.title}</strong>
+                  <span>{hit.desc}</span>
+                </div>
+                <span class="rec-tag" style="text-transform:capitalize">{hit.section}</span>
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <span style="font-size:12px;color:var(--ark-ink-muted)">
+            No matching settings found. Try "theme", "tray", "font", "hotkeys", or "папка".
+          </span>
+        {/if}
+      </section>
+    {/if}
+
     {#if section === "appearance"}
       <header class="sec-header">
         <h2>Appearance &amp; Form Factor</h2>
@@ -985,7 +1148,7 @@
           <div class="stat-pill">
             <span>ARK Version</span>
             <strong class="ark-mono">
-              v{snapshot?.engine_version ?? "0.2.0"}
+              v{snapshot?.engine_version ?? "0.2.1"}
               {#if snapshot?.build_channel}
                 <span class="rec-tag" style="margin-left:6px;text-transform:uppercase">
                   {snapshot.build_channel}
@@ -1526,6 +1689,68 @@
     border: 1px solid var(--ark-ok);
     border-radius: var(--ark-radius-sm);
     font-size: 12.5px;
+  }
+  .settings-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    margin: 0 2px 4px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    flex-shrink: 0;
+  }
+  .settings-search-wrap input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    padding: 6px 0;
+    font-size: 12px;
+  }
+  .settings-nav.mobile-strip .settings-search-wrap {
+    min-width: 145px;
+    margin: 0;
+  }
+  .ss-clear {
+    padding: 2px 4px;
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+  }
+  .settings-matches-card {
+    border-color: var(--ark-accent);
+  }
+  .ss-results {
+    display: grid;
+    gap: 6px;
+  }
+  .ss-result-row {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    padding: 9px 12px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+  }
+  .ss-result-row:hover {
+    border-color: var(--ark-accent);
+  }
+  .ss-r-txt {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+  .ss-r-txt strong {
+    font-size: 13px;
+  }
+  .ss-r-txt span {
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
   }
   @media (max-width: 720px) {
     .settings-shell:not(.is-mobile) {
