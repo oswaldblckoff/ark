@@ -187,9 +187,19 @@ impl ArkEngine {
         let learn = LearnStore::open_file(root_buf.join("vault").join("learn.sqlite"))?;
         let search = SearchCoordinator::open_persistent(&root_buf)?;
 
+        let restored_budget =
+            std::fs::read_to_string(root_buf.join("config").join("resource-budget.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ResourceBudget>(&raw).ok())
+                .map(|saved| match saved.mode {
+                    ResourceMode::Custom => saved,
+                    mode => ResourceBudget::preset(mode, budget.storage_limit_bytes),
+                })
+                .unwrap_or(budget);
+
         let mut engine = Self {
             active_mode: WorkspaceMode::Library,
-            budget,
+            budget: restored_budget,
             power_state: DevicePowerState::default(),
             mobile_state: MobileRuntimeState::default(),
             data_root: Some(root_buf),
@@ -382,6 +392,14 @@ impl ArkEngine {
                     manifest.format,
                     &archive_path,
                 ) {
+                    if self
+                        .graph
+                        .package_node_count(&manifest.package_id)
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+                    }
                     self.readers.insert(manifest.package_id.clone(), reader);
                     mounted += 1;
                 }
@@ -439,6 +457,9 @@ impl ArkEngine {
 
     pub fn set_resource_budget(&mut self, budget: ResourceBudget) {
         self.budget = budget;
+        if let Ok(json) = serde_json::to_string_pretty(&self.budget) {
+            let _ = self.write_portable_config_json("resource-budget", &json);
+        }
     }
 
     pub fn pending_transactions(&self) -> Result<Vec<PendingTransaction>, ArkError> {
@@ -692,6 +713,9 @@ impl ArkEngine {
             _ => PackageFormat::Markdown,
         };
         let reader = Self::open_reader_for_format(package_id.clone(), format, path_ref)?;
+        if self.graph.package_node_count(&package_id).unwrap_or(0) == 0 {
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+        }
         self.package_paths
             .insert(package_id, path_ref.to_path_buf());
         self.mount_reader(reader)
@@ -1969,6 +1993,58 @@ mod tests {
         assert!(
             blocked.is_err(),
             "opening a future incompatible workspace schema must fail safely instead of corrupting data"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_resource_mode_across_engine_restarts() {
+        let tmp = std::env::temp_dir().join("ark_core_persist_resource_mode_test");
+        let _ = fs::remove_dir_all(&tmp);
+
+        {
+            let mut engine = ArkEngine::open_with_data_dir(
+                ResourceBudget::preset(ResourceMode::Balanced, 8 * 1024 * 1024 * 1024),
+                &tmp,
+            )
+            .expect("open persistent engine");
+            assert_eq!(engine.resource_budget().mode, ResourceMode::Balanced);
+
+            engine.set_resource_budget(ResourceBudget::preset(
+                ResourceMode::Eco,
+                8 * 1024 * 1024 * 1024,
+            ));
+            assert_eq!(engine.snapshot().resource_mode, ResourceMode::Eco);
+        }
+
+        {
+            // Reopen with default Balanced fallback — must restore saved Eco mode from config/resource-budget.json!
+            let mut reopened = ArkEngine::open_with_data_dir(
+                ResourceBudget::preset(ResourceMode::Balanced, 16 * 1024 * 1024 * 1024),
+                &tmp,
+            )
+            .expect("reopen persistent engine");
+            assert_eq!(reopened.resource_budget().mode, ResourceMode::Eco);
+            assert_eq!(
+                reopened.resource_budget().storage_limit_bytes,
+                16 * 1024 * 1024 * 1024
+            );
+
+            reopened.set_resource_budget(ResourceBudget::preset(
+                ResourceMode::Performance,
+                16 * 1024 * 1024 * 1024,
+            ));
+        }
+
+        let reopened_perf = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 16 * 1024 * 1024 * 1024),
+            &tmp,
+        )
+        .expect("reopen performance engine");
+        assert_eq!(
+            reopened_perf.resource_budget().mode,
+            ResourceMode::Performance
         );
 
         let _ = fs::remove_dir_all(&tmp);

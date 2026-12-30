@@ -329,6 +329,9 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+    const DEDICATED_TRAY_ICON: tauri::image::Image<'_> =
+        tauri::include_image!("../../../assets/logo/tray-icon.png");
+
     let show_item = MenuItemBuilder::with_id("show", "Open ARK").build(app)?;
     let hide_item = MenuItemBuilder::with_id("hide", "Hide to System Tray").build(app)?;
     let omnibar_item = MenuItemBuilder::with_id("omnibar", "Quick Search & Commands").build(app)?;
@@ -355,7 +358,9 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .item(&quit_item)
         .build()?;
 
-    let mut tray_builder = TrayIconBuilder::with_id("ark-main-tray")
+    let tray_builder = TrayIconBuilder::with_id("ark-main-tray")
+        .icon(DEDICATED_TRAY_ICON)
+        .icon_as_template(true)
         .menu(&menu)
         .tooltip("ARK — Offline Knowledge Ecosystem")
         .show_menu_on_left_click(false)
@@ -419,9 +424,6 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        tray_builder = tray_builder.icon(icon);
-    }
     let _ = tray_builder.build(app)?;
     Ok(())
 }
@@ -751,9 +753,9 @@ fn explore_knowledge_graph(
 ) -> Result<GraphSubgraph, String> {
     let guard = state.lock_engine();
     let default_max = if center_query.trim().is_empty() {
-        140
+        220
     } else {
-        60
+        80
     };
     guard
         .explore_graph(
