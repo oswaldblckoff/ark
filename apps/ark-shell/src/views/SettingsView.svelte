@@ -1148,7 +1148,7 @@
           <div class="stat-pill">
             <span>ARK Version</span>
             <strong class="ark-mono">
-              v{snapshot?.engine_version ?? "0.2.1"}
+              v{snapshot?.engine_version ?? "0.3.0"}
               {#if snapshot?.build_channel}
                 <span class="rec-tag" style="margin-left:6px;text-transform:uppercase">
                   {snapshot.build_channel}

@@ -7,7 +7,7 @@ use ark_types::{ArkError, DocumentId, PackageId};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{
-    BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser, TermQuery,
+    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser, TermQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
@@ -19,7 +19,7 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
 use crate::manifest::{ARK_ANALYZER_NAME, ArkIdxManifest};
-use crate::{SearchHit, SearchMode, SearchQuery};
+use crate::{SearchHit, SearchMode, SearchQuery, parse_search_operators};
 
 const WRITER_HEAP_BYTES: usize = 15_000_000;
 
@@ -206,8 +206,13 @@ impl PackageTextIndex {
             return Ok(Vec::new());
         }
 
+        let parsed = parse_search_operators(raw_q);
+        if parsed.positive_terms.is_empty() && parsed.phrases.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let searcher = self.reader.searcher();
-        let (query, mut base_signals) = self.compile_query(raw_q, request.mode);
+        let (query, mut base_signals) = self.compile_query(&parsed, request.mode);
 
         // Over-fetch slightly in case post-filtering by language trims results.
         let fetch_limit = (request.limit.saturating_mul(3)).clamp(10, 500);
@@ -215,20 +220,27 @@ impl PackageTextIndex {
             .search(&query, &TopDocs::with_limit(fetch_limit).order_by_score())
             .map_err(|e| ArkError::IndexFailure(format!("tantivy search failed: {e}")))?;
 
-        let mut snippet_gen = SnippetGenerator::create(&searcher, &query, self.fields.body)
-            .map_err(|e| ArkError::IndexFailure(format!("snippet generator failed: {e}")))?;
-        snippet_gen.set_max_num_chars(180);
+        let mut snippet_gen = SnippetGenerator::create(&searcher, &query, self.fields.body).ok();
+        if let Some(ref mut sg) = snippet_gen {
+            sg.set_max_num_chars(180);
+        }
 
         if base_signals.is_empty() {
             base_signals.push("bm25_lexical".to_owned());
         }
 
-        let lang_filters: Vec<String> = request
+        let mut lang_filters: Vec<String> = request
             .languages
             .iter()
             .map(|l| l.to_ascii_lowercase())
             .collect();
+        for l in &parsed.language_hints {
+            if !lang_filters.contains(l) {
+                lang_filters.push(l.clone());
+            }
+        }
 
+        let clean_lower = parsed.clean_text.to_lowercase();
         let mut hits = Vec::new();
         for (score, doc_addr) in top_docs {
             let retrieved: TantivyDocument = searcher
@@ -253,8 +265,10 @@ impl PackageTextIndex {
                 .unwrap_or(&entry_path)
                 .to_owned();
 
-            let snippet_obj = snippet_gen.snippet_from_doc(&retrieved);
-            let mut snippet = snippet_obj.to_html();
+            let mut snippet = snippet_gen
+                .as_ref()
+                .map(|sg| sg.snippet_from_doc(&retrieved).to_html())
+                .unwrap_or_default();
             if snippet.is_empty()
                 && let Some(body_str) = Self::field_str(&retrieved, self.fields.body)
             {
@@ -262,9 +276,7 @@ impl PackageTextIndex {
             }
 
             let mut signals = base_signals.clone();
-            if title.to_lowercase() == raw_q.to_lowercase()
-                && !signals.iter().any(|s| s == "exact_title")
-            {
+            if title.to_lowercase() == clean_lower && !signals.iter().any(|s| s == "exact_title") {
                 signals.insert(0, "exact_title".to_owned());
             }
 
@@ -291,84 +303,206 @@ impl PackageTextIndex {
         doc.get_first(field).and_then(|v| v.as_str())
     }
 
-    fn compile_query(&self, raw_q: &str, mode: SearchMode) -> (Box<dyn Query>, Vec<String>) {
-        let lower_q = raw_q.to_lowercase();
-        let exact_title_term = Term::from_field_text(self.fields.title_exact, &lower_q);
+    fn analyze_tokens(&self, text: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        if let Some(mut analyzer) = self.index.tokenizers().get(ARK_ANALYZER_NAME) {
+            let mut stream = analyzer.token_stream(text);
+            while stream.advance() {
+                tokens.push(stream.token().text.clone());
+            }
+        }
+        tokens
+    }
 
-        if mode == SearchMode::Exact {
-            let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
-                Occur::Should,
-                Box::new(TermQuery::new(exact_title_term, IndexRecordOption::Basic)),
-            )];
+    fn phrase_union_query(&self, phrase: &str) -> Option<Box<dyn Query>> {
+        let tokens = self.analyze_tokens(phrase);
+        if tokens.len() >= 2 {
+            let title_terms: Vec<Term> = tokens
+                .iter()
+                .map(|t| Term::from_field_text(self.fields.title, t))
+                .collect();
+            let body_terms: Vec<Term> = tokens
+                .iter()
+                .map(|t| Term::from_field_text(self.fields.body, t))
+                .collect();
+            Some(Box::new(BooleanQuery::new(vec![
+                (
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        Box::new(PhraseQuery::new(title_terms)),
+                        3.0,
+                    )),
+                ),
+                (Occur::Should, Box::new(PhraseQuery::new(body_terms))),
+            ])))
+        } else {
+            tokens.first().map(|single| {
+                Box::new(BooleanQuery::new(vec![
+                    (
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(self.fields.title, single),
+                                IndexRecordOption::WithFreqs,
+                            )),
+                            3.0,
+                        )),
+                    ),
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(self.fields.body, single),
+                            IndexRecordOption::WithFreqs,
+                        )),
+                    ),
+                ])) as Box<dyn Query>
+            })
+        }
+    }
 
-            let mut tokens = Vec::new();
-            if let Some(mut analyzer) = self.index.tokenizers().get(ARK_ANALYZER_NAME) {
-                let mut stream = analyzer.token_stream(raw_q);
-                while stream.advance() {
-                    tokens.push(stream.token().text.clone());
+    fn compile_query(
+        &self,
+        parsed: &crate::ParsedSearchQuery,
+        mode: SearchMode,
+    ) -> (Box<dyn Query>, Vec<String>) {
+        let mut root_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let mut signals = Vec::new();
+
+        // 1. Required exact phrases (`"..."`)
+        for phrase in &parsed.phrases {
+            if let Some(pq) = self.phrase_union_query(phrase) {
+                root_clauses.push((Occur::Must, pq));
+                if !signals.iter().any(|s| s == "exact_phrase") {
+                    signals.push("exact_phrase".to_owned());
                 }
             }
-            if tokens.len() >= 2 {
-                let title_terms: Vec<Term> = tokens
-                    .iter()
-                    .map(|t| Term::from_field_text(self.fields.title, t))
-                    .collect();
-                let body_terms: Vec<Term> = tokens
-                    .iter()
-                    .map(|t| Term::from_field_text(self.fields.body, t))
-                    .collect();
-                clauses.push((Occur::Should, Box::new(PhraseQuery::new(title_terms))));
-                clauses.push((Occur::Should, Box::new(PhraseQuery::new(body_terms))));
-            } else if let Some(single) = tokens.first() {
-                clauses.push((
+        }
+
+        // 2. Positive lexical/fuzzy terms
+        if !parsed.positive_terms.is_empty() {
+            let positive_joined = parsed.positive_terms.join(" ");
+            let lower_clean = parsed.clean_text.to_lowercase();
+            let exact_title_term = Term::from_field_text(self.fields.title_exact, &lower_clean);
+
+            if mode == SearchMode::Exact {
+                let mut exact_union: Vec<(Occur, Box<dyn Query>)> = vec![(
                     Occur::Should,
+                    Box::new(TermQuery::new(exact_title_term, IndexRecordOption::Basic)),
+                )];
+                if let Some(pq) = self.phrase_union_query(&positive_joined) {
+                    exact_union.push((Occur::Should, pq));
+                }
+                root_clauses.push((Occur::Must, Box::new(BooleanQuery::new(exact_union))));
+                signals.push("exact_lookup".to_owned());
+            } else {
+                let mut parser = QueryParser::for_index(
+                    &self.index,
+                    vec![self.fields.title, self.fields.headings, self.fields.body],
+                );
+                parser.set_field_boost(self.fields.title, 4.0);
+                parser.set_field_boost(self.fields.headings, 2.0);
+                parser.set_field_boost(self.fields.body, 1.0);
+
+                let (lexical_query, _) = parser.parse_query_lenient(&positive_joined);
+                let mut pos_union: Vec<(Occur, Box<dyn Query>)> = vec![
+                    (Occur::Should, lexical_query),
+                    (
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(exact_title_term, IndexRecordOption::Basic)),
+                            5.0,
+                        )),
+                    ),
+                ];
+                signals.push("bm25_lexical".to_owned());
+
+                // Upgraded Hybrid fuzzy typo tolerance: distance 2 for 7+ char words on titles,
+                // distance 1 on bodies and 4..=6 char words, matching both raw lowercase & stemmed tokens.
+                if mode == SearchMode::Hybrid {
+                    let mut added_fuzzy = false;
+                    for word in parsed.positive_terms.iter().take(4) {
+                        let clean: String = word
+                            .to_lowercase()
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect();
+                        let char_len = clean.chars().count();
+                        if char_len < 4 {
+                            continue;
+                        }
+                        let title_dist: u8 = if char_len >= 7 { 2 } else { 1 };
+                        let mut variants = vec![clean.clone()];
+                        for stemmed in self.analyze_tokens(&clean) {
+                            if stemmed.chars().count() >= 4 && !variants.contains(&stemmed) {
+                                variants.push(stemmed);
+                            }
+                        }
+                        for variant in variants {
+                            let t_title = Term::from_field_text(self.fields.title, &variant);
+                            pos_union.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(
+                                    Box::new(FuzzyTermQuery::new(t_title, title_dist, true)),
+                                    2.5,
+                                )),
+                            ));
+                            let t_body = Term::from_field_text(self.fields.body, &variant);
+                            pos_union.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(
+                                    Box::new(FuzzyTermQuery::new(t_body, 1, true)),
+                                    0.8,
+                                )),
+                            ));
+                            added_fuzzy = true;
+                        }
+                    }
+                    if added_fuzzy {
+                        signals.push("fuzzy_hybrid".to_owned());
+                    }
+                }
+                root_clauses.push((Occur::Must, Box::new(BooleanQuery::new(pos_union))));
+            }
+        }
+
+        // 3. Exclusions (`-term`, `-"excluded phrase"`)
+        for excl in &parsed.excluded_terms {
+            let tokens = self.analyze_tokens(excl);
+            let terms = if tokens.is_empty() {
+                vec![excl.clone()]
+            } else {
+                tokens
+            };
+            for tok in terms {
+                root_clauses.push((
+                    Occur::MustNot,
                     Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.title, single),
-                        IndexRecordOption::WithFreqs,
+                        Term::from_field_text(self.fields.title, &tok),
+                        IndexRecordOption::Basic,
+                    )),
+                ));
+                root_clauses.push((
+                    Occur::MustNot,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.fields.body, &tok),
+                        IndexRecordOption::Basic,
                     )),
                 ));
             }
-            return (
-                Box::new(BooleanQuery::new(clauses)),
-                vec!["exact_lookup".to_owned()],
-            );
+            if !signals.iter().any(|s| s == "excluded_filter") {
+                signals.push("excluded_filter".to_owned());
+            }
         }
-
-        let mut parser = QueryParser::for_index(
-            &self.index,
-            vec![self.fields.title, self.fields.headings, self.fields.body],
-        );
-        parser.set_field_boost(self.fields.title, 4.0);
-        parser.set_field_boost(self.fields.headings, 2.0);
-        parser.set_field_boost(self.fields.body, 1.0);
-
-        let (lexical_query, _) = parser.parse_query_lenient(raw_q);
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
-            (Occur::Should, lexical_query),
-            (
-                Occur::Should,
-                Box::new(TermQuery::new(exact_title_term, IndexRecordOption::Basic)),
-            ),
-        ];
-        let mut signals = vec!["bm25_lexical".to_owned()];
-
-        // In Hybrid mode, add bounded fuzzy typo tolerance (edit distance 1) across titles and body
-        // for words of length >= 4 so minor typos still retrieve relevant knowledge offline.
-        if mode == SearchMode::Hybrid {
-            for word in lower_q.split_whitespace().take(4) {
-                let clean: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
-                if clean.chars().count() >= 4 {
-                    let t_title = Term::from_field_text(self.fields.title, &clean);
-                    clauses.push((
-                        Occur::Should,
-                        Box::new(FuzzyTermQuery::new(t_title, 1, true)),
-                    ));
+        for excl_phrase in &parsed.excluded_phrases {
+            if let Some(pq) = self.phrase_union_query(excl_phrase) {
+                root_clauses.push((Occur::MustNot, pq));
+                if !signals.iter().any(|s| s == "excluded_filter") {
+                    signals.push("excluded_filter".to_owned());
                 }
             }
-            signals.push("fuzzy_hybrid".to_owned());
         }
 
-        (Box::new(BooleanQuery::new(clauses)), signals)
+        (Box::new(BooleanQuery::new(root_clauses)), signals)
     }
 }
 

@@ -81,6 +81,15 @@ impl InstalledPackageRecord {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BackgroundIndexJob {
+    pub package_id: PackageId,
+    pub metadata: PackageMetadata,
+    pub reader: Arc<dyn PackageReader>,
+    pub resume_offset: u32,
+    pub batch_size: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RandomArticleHit {
     pub package_id: PackageId,
@@ -405,6 +414,7 @@ impl ArkEngine {
                     manifest.format,
                     &archive_path,
                 ) {
+                    reader.set_cache_budget_bytes(Self::reader_cache_budget_bytes(&self.budget));
                     if self
                         .graph
                         .package_node_count(&manifest.package_id)
@@ -468,8 +478,23 @@ impl ArkEngine {
         &self.budget
     }
 
+    fn reader_cache_budget_bytes(budget: &ResourceBudget) -> usize {
+        let raw = match budget.mode {
+            ResourceMode::Eco => (budget.ram_ceiling_bytes / 8).min(16 * 1024 * 1024),
+            ResourceMode::Balanced | ResourceMode::Custom => {
+                (budget.ram_ceiling_bytes / 6).min(64 * 1024 * 1024)
+            }
+            ResourceMode::Performance => (budget.ram_ceiling_bytes / 4).min(256 * 1024 * 1024),
+        };
+        usize::try_from(raw).unwrap_or(64 * 1024 * 1024)
+    }
+
     pub fn set_resource_budget(&mut self, budget: ResourceBudget) {
         self.budget = budget;
+        let cache_bytes = Self::reader_cache_budget_bytes(&self.budget);
+        for reader in self.readers.values() {
+            reader.set_cache_budget_bytes(cache_bytes);
+        }
         if let Ok(json) = serde_json::to_string_pretty(&self.budget) {
             let _ = self.write_portable_config_json("resource-budget", &json);
         }
@@ -597,6 +622,7 @@ impl ArkEngine {
             manifest.format,
             &activated.archive_path,
         ) {
+            reader.set_cache_budget_bytes(Self::reader_cache_budget_bytes(&self.budget));
             self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
             let _ = self.search.index_package_single_batch(reader.as_ref(), 160);
             self.readers.insert(manifest.package_id.clone(), reader);
@@ -635,6 +661,7 @@ impl ArkEngine {
         &mut self,
         reader: Arc<dyn PackageReader>,
     ) -> Result<PackageMetadata, ArkError> {
+        reader.set_cache_budget_bytes(Self::reader_cache_budget_bytes(&self.budget));
         let meta = reader.metadata().clone();
         self.packages.insert(
             meta.package_id.clone(),
@@ -739,6 +766,7 @@ impl ArkEngine {
             _ => PackageFormat::Markdown,
         };
         let reader = Self::open_reader_for_format(package_id.clone(), format, path_ref)?;
+        reader.set_cache_budget_bytes(Self::reader_cache_budget_bytes(&self.budget));
         if self.graph.package_node_count(&package_id).unwrap_or(0) == 0 {
             self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
         }
@@ -1304,40 +1332,66 @@ impl ArkEngine {
             .attach_prebuilt_arkidx(reader.as_ref(), arkidx_dir)
     }
 
-    /// Advances full-text Tantivy indexing by one gentle background batch for the next mounted
-    /// archive that is not yet `Ready`. Automatically yields (`Ok(None)`) in `Eco` mode or when
-    /// battery/governor policy disallows background jobs.
-    pub fn step_background_indexing(&mut self) -> Result<Option<IndexProgress>, ArkError> {
+    /// Selects the next non-vault archive batch eligible for background full-text indexing.
+    /// Callers can execute `job.reader.read_searchable_batch(job.resume_offset, job.batch_size)`
+    /// completely outside any engine lock, then pass the result to `commit_background_index_batch`.
+    pub fn next_background_index_job(&self) -> Option<BackgroundIndexJob> {
         if !self.background_jobs_allowed() || self.budget.mode == ResourceMode::Eco {
-            return Ok(None);
+            return None;
         }
         let batch_size = match self.budget.mode {
             ResourceMode::Performance => 120u32,
             _ => 50u32,
         };
 
-        let next_target = self.readers.iter().find_map(|(pkg_id, reader)| {
+        self.readers.iter().find_map(|(pkg_id, reader)| {
             if pkg_id.as_str() == "ark:pkg:user.vault" {
                 return None;
             }
-            let total = reader.metadata().entry_count;
-            if total == 0 {
+            let meta = reader.metadata();
+            if meta.entry_count == 0 {
                 return None;
             }
             match self.search.package_progress(pkg_id) {
-                Some(p) if p.state == IndexBuildState::Ready && p.next_resume_offset >= total => {
+                Some(p)
+                    if p.state == IndexBuildState::Ready
+                        && p.next_resume_offset >= meta.entry_count =>
+                {
                     None
                 }
-                _ => Some((pkg_id.clone(), Arc::clone(reader))),
+                _ => Some(BackgroundIndexJob {
+                    package_id: pkg_id.clone(),
+                    metadata: meta.clone(),
+                    reader: Arc::clone(reader),
+                    resume_offset: self.search.next_resume_offset(pkg_id),
+                    batch_size,
+                }),
             }
-        });
+        })
+    }
 
-        let Some((_pkg_id, reader)) = next_target else {
+    /// Commits a pre-decoded background indexing batch into Tantivy and SQLite catalog.
+    pub fn commit_background_index_batch(
+        &mut self,
+        job: &BackgroundIndexJob,
+        docs: &[NormalizedDocument],
+        entries_scanned: u32,
+    ) -> Result<IndexProgress, ArkError> {
+        self.search
+            .commit_prepared_batch(&job.metadata, docs, entries_scanned)
+    }
+
+    /// Advances full-text Tantivy indexing by one gentle background batch for the next mounted
+    /// archive that is not yet `Ready`. Automatically yields (`Ok(None)`) in `Eco` mode or when
+    /// battery/governor policy disallows background jobs.
+    pub fn step_background_indexing(&mut self) -> Result<Option<IndexProgress>, ArkError> {
+        let Some(job) = self.next_background_index_job() else {
             return Ok(None);
         };
-        let progress = self
-            .search
-            .index_package_single_batch(reader.as_ref(), batch_size)?;
+        let (docs, scanned) = job
+            .reader
+            .read_searchable_batch(job.resume_offset, job.batch_size)?;
+        let progress = self.commit_background_index_batch(&job, &docs, scanned)?;
         Ok(Some(progress))
     }
 
@@ -1348,21 +1402,87 @@ impl ArkEngine {
             return Ok(results);
         }
 
+        let parsed = ark_search::parse_search_operators(trimmed);
+        if parsed.clean_text.is_empty() {
+            return Ok(results);
+        }
+
         // Fuse zero-index O(log N) archive title matches (e.g. unindexed multi-million-entry ZIMs!)
+        // respecting `pkg:`, `in:`, `lang:`, and `-exclude` operators in parallel.
+        let matching_readers: Vec<(&PackageId, &Arc<dyn PackageReader>)> = self
+            .readers
+            .iter()
+            .filter(|(pkg_id, reader)| {
+                if !query.package_filter.is_empty() && !query.package_filter.contains(pkg_id) {
+                    return false;
+                }
+                if !parsed.package_hints.is_empty() {
+                    let id_low = pkg_id.as_str().to_lowercase();
+                    if !parsed.package_hints.iter().any(|h| id_low.contains(h)) {
+                        return false;
+                    }
+                }
+                if !parsed.language_hints.is_empty() {
+                    let pkg_lang = reader
+                        .metadata()
+                        .language
+                        .as_deref()
+                        .unwrap_or("und")
+                        .to_ascii_lowercase();
+                    if !parsed.language_hints.iter().any(|l| l == &pkg_lang) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let fast_batches: Vec<(&PackageId, &Arc<dyn PackageReader>, Vec<EntrySummary>)> =
+            if matching_readers.len() <= 1 {
+                matching_readers
+                    .into_iter()
+                    .filter_map(|(pkg_id, reader)| {
+                        let hits = reader.search_titles_fast(&parsed.clean_text, 8).ok()?;
+                        (!hits.is_empty()).then_some((pkg_id, reader, hits))
+                    })
+                    .collect()
+            } else {
+                let needle = &parsed.clean_text;
+                let worker_count = matching_readers.len().min(4);
+                let chunk_size = matching_readers.len().div_ceil(worker_count);
+                let chunks = std::thread::scope(|s| {
+                    let handles: Vec<_> = matching_readers
+                        .chunks(chunk_size)
+                        .map(|slice| {
+                            s.spawn(move || {
+                                let mut local = Vec::new();
+                                for &(pkg_id, reader) in slice {
+                                    if let Ok(hits) = reader.search_titles_fast(needle, 8)
+                                        && !hits.is_empty()
+                                    {
+                                        local.push((pkg_id, reader, hits));
+                                    }
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect::<Vec<_>>()
+                });
+                chunks.into_iter().flatten().collect()
+            };
+
         let mut seen_docs: HashSet<String> = results
             .iter()
             .map(|r| format!("{}|{}", r.package_id.as_str(), r.entry_path))
             .collect();
-        let needle_lower = trimmed.to_lowercase();
+        let needle_lower = parsed.clean_text.to_lowercase();
         let mut snippet_budget = 3usize;
 
-        for (pkg_id, reader) in &self.readers {
-            if !query.package_filter.is_empty() && !query.package_filter.contains(pkg_id) {
-                continue;
-            }
-            let Ok(fast_hits) = reader.search_titles_fast(trimmed, 8) else {
-                continue;
-            };
+        for (pkg_id, reader, fast_hits) in fast_batches {
             let lang = reader
                 .metadata()
                 .language
@@ -1370,6 +1490,14 @@ impl ArkEngine {
                 .unwrap_or_else(|| "en".to_owned());
 
             for (rank_idx, entry) in fast_hits.into_iter().enumerate() {
+                let title_lower = entry.title.to_lowercase();
+                if parsed
+                    .excluded_terms
+                    .iter()
+                    .any(|ex| title_lower.contains(ex))
+                {
+                    continue;
+                }
                 let key = format!("{}|{}", pkg_id.as_str(), entry.entry_path);
                 if !seen_docs.insert(key) {
                     continue;
@@ -1377,7 +1505,7 @@ impl ArkEngine {
                 let Ok(doc_id) = derive_document_id(pkg_id, &entry.entry_path) else {
                     continue;
                 };
-                let is_exact = entry.title.to_lowercase() == needle_lower;
+                let is_exact = title_lower == needle_lower;
                 let snippet = if snippet_budget > 0
                     && let Ok(doc) = reader.read_document(&entry.entry_path)
                 {
@@ -2373,6 +2501,65 @@ mod tests {
             .pick_random_article(Some(&pkg))
             .expect("returns filtered random article");
         assert_eq!(filtered.package_id, pkg);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn split_background_indexing_decodes_outside_lock_and_completes() {
+        let tmp = std::env::temp_dir().join("ark_core_split_bg_index_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create test dir");
+        fs::write(
+            tmp.join("solar.md"),
+            "---\ntitle: Solar Concentrator\n---\nMirrors focus sunlight onto a thermal receiver.",
+        )
+        .expect("write solar");
+        fs::write(
+            tmp.join("wind.md"),
+            "---\ntitle: Wind Turbine\n---\nBlades convert aerodynamic lift into torque.",
+        )
+        .expect("write wind");
+
+        let mut engine = ArkEngine::new(ResourceBudget::preset(
+            ResourceMode::Balanced,
+            64 * 1024 * 1024,
+        ));
+        let pkg = PackageId::parse("demo.energy").expect("valid pkg");
+        engine
+            .mount_local_path(pkg.clone(), &tmp)
+            .expect("mount energy dir");
+
+        let job = engine
+            .next_background_index_job()
+            .expect("finds pending background job");
+        assert_eq!(job.package_id, pkg);
+
+        // Simulate lock-free batch decoding outside engine lock
+        let (docs, scanned) = job
+            .reader
+            .read_searchable_batch(job.resume_offset, job.batch_size)
+            .expect("decode batch");
+        assert_eq!(docs.len(), 2);
+
+        let progress = engine
+            .commit_background_index_batch(&job, &docs, scanned)
+            .expect("commit batch");
+        assert_eq!(progress.state, IndexBuildState::Ready);
+        assert_eq!(progress.indexed_doc_count, 2);
+        assert!(engine.next_background_index_job().is_none());
+
+        let hits = engine
+            .search(&SearchQuery {
+                text: "aerodynamic torque".into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 5,
+            })
+            .expect("search indexed doc");
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].title, "Wind Turbine");
 
         let _ = fs::remove_dir_all(&tmp);
     }

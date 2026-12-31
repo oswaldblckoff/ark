@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Lock-Free Positioned VFS I/O (`ark-vfs`)**: replaced `Mutex<File>` + `seek` with zero-`unsafe` OS-native positioned reads (`FileExt::seek_read` on Windows, `pread`/`FileExt::read_at` on Unix) so article assets, ZIM indexes, and map tiles stream concurrently without contention.
+- **RAM-Budgeted ZIM Cluster LRU Cache (`ark-formats`)**: added an in-memory decompressed LZMA2/Zstd cluster cache (`ClusterLruCache`) automatically scaled to the active power mode (`16 MiB` Eco / `64 MiB` Balanced / `256 MiB` Performance) with live budget eviction.
+- **Cluster-Sequential ZIM Batch Indexing (`ark-formats`, `ark-search`, `ark-core`)**: `read_searchable_batch` sorts entries by `(cluster_num, blob_num)` so each solid compressed cluster decompresses once per batch instead of per article, and split background indexing (`next_background_index_job` / `commit_background_index_batch`) decodes batches completely outside engine locks.
+- **Parallel Multi-Package Search & Query Operators (`ark-search`, `ark-core`)**: added scoped multi-threaded fan-out across mounted indexes and `O(log N)` ZIM title lookups, structured offline query operators (`"exact phrase"`, `-"excluded phrase"`, `-exclude`, `pkg:<slug>`, `in:<slug>`, `lang:<code>`, `#tag`), and upgraded Hybrid fuzzy typo tolerance (edit distance 2 on 7+ char titles, stemmed + lowercase matching, boosted ranking).
+- **Fine-Grained `Arc<RwLock<ArkEngine>>` & Off-Thread Async Hot Commands (`ark-shell`)**: upgraded the Tauri host shell from a single global `Mutex<ArkEngine>` to concurrent `RwLock` read access with `spawn_blocking` off-UI-thread execution for background indexing, global search, document opening, and vector map viewport decoding.
+
 ## [0.2.1] - 2026-12-30
 
 ### Added

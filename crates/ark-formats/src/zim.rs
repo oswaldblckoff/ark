@@ -1,8 +1,9 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ark_types::{ArkError, PackageId};
 use ark_vfs::{ArchiveSource, FileArchiveSource};
@@ -21,6 +22,106 @@ const DELETED_MIME_ID: u16 = 0xFFFD;
 const MAX_REDIRECT_HOPS: usize = 8;
 /// Hard per-cluster decompression ceiling (32 MiB) preventing decompression bombs.
 const MAX_DECOMPRESSED_CLUSTER_BYTES: usize = 32 * 1024 * 1024;
+/// Default byte ceiling for the in-memory ZIM decompressed cluster LRU cache (64 MiB).
+const DEFAULT_CLUSTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedCluster {
+    bytes: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
+struct ClusterCacheInner {
+    entries: HashMap<u32, CachedCluster>,
+    total_bytes: usize,
+    max_bytes: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+struct ClusterLruCache(Mutex<ClusterCacheInner>);
+
+impl ClusterLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self(Mutex::new(ClusterCacheInner {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }))
+    }
+
+    fn get(&self, cluster_num: u32) -> Option<Arc<Vec<u8>>> {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if let Some(entry) = inner.entries.get_mut(&cluster_num) {
+            entry.last_used = tick;
+            let bytes = Arc::clone(&entry.bytes);
+            inner.hits = inner.hits.saturating_add(1);
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    fn record_miss(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.misses = inner.misses.saturating_add(1);
+    }
+
+    fn evict_over_budget(inner: &mut ClusterCacheInner) {
+        if inner.max_bytes == 0 {
+            inner.entries.clear();
+            inner.total_bytes = 0;
+            return;
+        }
+        while inner.total_bytes > inner.max_bytes {
+            let Some((&lru_key, _)) = inner.entries.iter().min_by_key(|(_, v)| v.last_used) else {
+                inner.total_bytes = 0;
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&lru_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+    }
+
+    fn insert(&self, cluster_num: u32, bytes: Arc<Vec<u8>>) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let len = bytes.len();
+        if inner.max_bytes == 0 || len > inner.max_bytes {
+            return;
+        }
+        if let Some(old) = inner.entries.remove(&cluster_num) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes.len());
+        }
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        inner.total_bytes = inner.total_bytes.saturating_add(len);
+        inner.entries.insert(
+            cluster_num,
+            CachedCluster {
+                bytes,
+                last_used: tick,
+            },
+        );
+        Self::evict_over_budget(&mut inner);
+    }
+
+    fn set_max_bytes(&self, new_max: usize) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.max_bytes = new_max;
+        Self::evict_over_budget(&mut inner);
+    }
+
+    fn stats(&self) -> (u64, u64, usize) {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.hits, inner.misses, inner.total_bytes)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ZimHeader {
@@ -88,20 +189,26 @@ impl Read for ArchiveStreamReader<'_> {
     }
 }
 
-/// Zero-copy OpenZIM (v5 and v6) archive reader performing `O(log N)` offset lookups via `ark-vfs`.
+/// Zero-copy OpenZIM (v5 and v6) archive reader performing `O(log N)` offset lookups via `ark-vfs`
+/// with a RAM-budgeted LRU cache for decompressed LZMA2/Zstd clusters.
 pub struct ZimPackageReader {
     source: Arc<dyn ArchiveSource>,
     header: ZimHeader,
     mime_types: Vec<String>,
     metadata: PackageMetadata,
+    cluster_cache: ClusterLruCache,
 }
 
 impl fmt::Debug for ZimPackageReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (hits, misses, cached_bytes) = self.cluster_cache.stats();
         f.debug_struct("ZimPackageReader")
             .field("metadata", &self.metadata)
             .field("major_version", &self.header.major_version)
             .field("mime_count", &self.mime_types.len())
+            .field("cache_hits", &hits)
+            .field("cache_misses", &misses)
+            .field("cache_bytes", &cached_bytes)
             .finish()
     }
 }
@@ -208,6 +315,7 @@ impl ZimPackageReader {
             source,
             header,
             mime_types,
+            cluster_cache: ClusterLruCache::new(DEFAULT_CLUSTER_CACHE_BYTES),
             metadata: PackageMetadata {
                 package_id: package_id.clone(),
                 format: PackageFormat::Zim,
@@ -236,6 +344,11 @@ impl ZimPackageReader {
         }
 
         Ok(reader)
+    }
+
+    /// Returns `(hits, misses, cached_bytes)` for the decompressed cluster LRU cache.
+    pub fn cluster_cache_stats(&self) -> (u64, u64, usize) {
+        self.cluster_cache.stats()
     }
 
     fn read_mime_table(
@@ -502,11 +615,23 @@ impl ZimPackageReader {
         match compression {
             0 | 1 => self.read_uncompressed_blob(data_start, offset_width, blob_num),
             4 => {
-                let decompressed = self.decompress_xz_cluster(data_start)?;
+                if let Some(cached) = self.cluster_cache.get(cluster_num) {
+                    return Self::slice_blob_from_buffer(&cached, offset_width, blob_num);
+                }
+                self.cluster_cache.record_miss();
+                let decompressed = Arc::new(self.decompress_xz_cluster(data_start)?);
+                self.cluster_cache
+                    .insert(cluster_num, Arc::clone(&decompressed));
                 Self::slice_blob_from_buffer(&decompressed, offset_width, blob_num)
             }
             5 => {
-                let decompressed = self.decompress_zstd_cluster(data_start)?;
+                if let Some(cached) = self.cluster_cache.get(cluster_num) {
+                    return Self::slice_blob_from_buffer(&cached, offset_width, blob_num);
+                }
+                self.cluster_cache.record_miss();
+                let decompressed = Arc::new(self.decompress_zstd_cluster(data_start)?);
+                self.cluster_cache
+                    .insert(cluster_num, Arc::clone(&decompressed));
                 Self::slice_blob_from_buffer(&decompressed, offset_width, blob_num)
             }
             other => Err(ArkError::UnsupportedFormat {
@@ -653,6 +778,93 @@ impl ZimPackageReader {
 impl PackageReader for ZimPackageReader {
     fn metadata(&self) -> &PackageMetadata {
         &self.metadata
+    }
+
+    fn set_cache_budget_bytes(&self, max_bytes: usize) {
+        self.cluster_cache.set_max_bytes(max_bytes);
+    }
+
+    /// Cluster-sequential batch reader: scans directory entries `offset..offset+limit`,
+    /// groups readable documents by `(cluster_num, blob_num)`, and decodes each compressed
+    /// solid cluster once during indexing.
+    fn read_searchable_batch(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<NormalizedDocument>, u32), ArkError> {
+        let capped = limit.min(200);
+        let end = offset.saturating_add(capped).min(self.header.entry_count);
+        let scanned = end.saturating_sub(offset);
+        if scanned == 0 {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut pending: Vec<(u32, u32, ZimDirEntry, String)> = Vec::new();
+        for idx in offset..end {
+            let Ok(entry) = self.read_entry_by_index(idx) else {
+                continue;
+            };
+            if entry.namespace == b'M' {
+                continue;
+            }
+            let ZimEntryPayload::Content {
+                cluster_num,
+                blob_num,
+            } = entry.payload
+            else {
+                continue;
+            };
+            let mime = self.mime_for_id(entry.mime_id);
+            let m_low = mime.to_ascii_lowercase();
+            if !(m_low.starts_with("text/html")
+                || m_low.starts_with("application/xhtml")
+                || m_low.starts_with("text/markdown")
+                || m_low.starts_with("text/plain"))
+            {
+                continue;
+            }
+            pending.push((cluster_num, blob_num, entry, mime));
+        }
+
+        // Decode entries grouped by solid cluster so each cluster decompresses exactly once.
+        pending.sort_by_key(|(cluster_num, blob_num, _, _)| (*cluster_num, *blob_num));
+
+        let mut docs = Vec::with_capacity(pending.len());
+        for (cluster_num, blob_num, entry, mime_type) in pending {
+            let Ok(bytes) = self.read_cluster_blob(cluster_num, blob_num) else {
+                continue;
+            };
+            let canonical_path = Self::format_entry_path(entry.namespace, &entry.url);
+            let raw_text = String::from_utf8_lossy(&bytes);
+            let sanitized =
+                sanitize_and_rewrite_html(&raw_text, &self.metadata.package_id, &canonical_path);
+            let Ok(document_id) = derive_document_id(&self.metadata.package_id, &canonical_path)
+            else {
+                continue;
+            };
+            docs.push(NormalizedDocument {
+                document_id,
+                package_id: self.metadata.package_id.clone(),
+                title: entry.title,
+                entry_path: canonical_path.clone(),
+                mime_type,
+                safe_html: sanitized.safe_html,
+                outline: sanitized.outline,
+                links: sanitized.links,
+                tags: Vec::new(),
+                provenance: SourceProvenance {
+                    package_id: self.metadata.package_id.clone(),
+                    format: PackageFormat::Zim,
+                    entry_path: canonical_path,
+                    source_title: self.metadata.title.clone(),
+                    license: self.metadata.license.clone(),
+                    creator: self.metadata.creator.clone(),
+                    language: self.metadata.language.clone(),
+                },
+            });
+        }
+
+        Ok((docs, scanned))
     }
 
     fn read_document(&self, entry_path: &str) -> Result<NormalizedDocument, ArkError> {
@@ -1007,5 +1219,107 @@ mod tests {
             .expect("fast b-tree redirect lookup");
         assert_eq!(fast_redirect.len(), 1);
         assert_eq!(fast_redirect[0].entry_path, "Water");
+    }
+
+    /// Encodes a valid RFC 8878 single-segment raw-block Zstd frame (no compression crate needed).
+    fn wrap_raw_zstd_frame(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 256, "single-byte FCS helper");
+        let mut frame = Vec::with_capacity(payload.len() + 9);
+        frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+        frame.push(0x20); // Single_Segment=1, FCS_Field_Size=0 (1-byte content size)
+        frame.push(payload.len() as u8);
+        let bh = ((payload.len() as u32) << 3) | 1; // Last_Block=1, Block_Type=0 (Raw)
+        frame.push((bh & 0xFF) as u8);
+        frame.push(((bh >> 8) & 0xFF) as u8);
+        frame.push(((bh >> 16) & 0xFF) as u8);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn cluster_lru_cache_reuses_decoded_clusters_and_respects_budget_eviction() {
+        let mut buf = vec![0u8; ZIM_HEADER_LEN];
+        let mime_list_pos = buf.len() as u64;
+        buf.extend_from_slice(b"text/html\0\0");
+
+        let blobs: &[&[u8]] = &[
+            b"<h1>Alpha</h1><p>First article</p>",
+            b"<h1>Beta</h1><p>Second article</p>",
+        ];
+        let mut raw_cluster = Vec::new();
+        let table_bytes = (blobs.len() + 1) * 4;
+        let mut run = table_bytes as u32;
+        for b in blobs {
+            raw_cluster.extend_from_slice(&run.to_le_bytes());
+            run += b.len() as u32;
+        }
+        raw_cluster.extend_from_slice(&run.to_le_bytes());
+        for b in blobs {
+            raw_cluster.extend_from_slice(b);
+        }
+
+        let zstd_frame = wrap_raw_zstd_frame(&raw_cluster);
+        let cluster_0_offset = buf.len() as u64;
+        buf.push(0x05); // compression=5 (Zstd), extended=0 (u32 offsets)
+        buf.extend_from_slice(&zstd_frame);
+
+        let mut entry_offsets = Vec::new();
+        for (i, (url, title)) in [("Alpha", "Alpha"), ("Beta", "Beta")].iter().enumerate() {
+            entry_offsets.push(buf.len() as u64);
+            buf.extend_from_slice(&0u16.to_le_bytes()); // text/html
+            buf.push(0);
+            buf.push(b'C');
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // cluster 0
+            buf.extend_from_slice(&(i as u32).to_le_bytes());
+            buf.extend_from_slice(url.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(title.as_bytes());
+            buf.push(0);
+        }
+
+        let url_ptr_pos = buf.len() as u64;
+        for off in &entry_offsets {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        let cluster_ptr_pos = buf.len() as u64;
+        buf.extend_from_slice(&cluster_0_offset.to_le_bytes());
+        let checksum_pos = buf.len() as u64;
+        buf.extend_from_slice(&[0u8; 16]);
+
+        buf[0..4].copy_from_slice(&ZIM_MAGIC.to_le_bytes());
+        buf[4..6].copy_from_slice(&6u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&1u16.to_le_bytes());
+        buf[24..28].copy_from_slice(&(entry_offsets.len() as u32).to_le_bytes());
+        buf[28..32].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&url_ptr_pos.to_le_bytes());
+        buf[40..48].copy_from_slice(&url_ptr_pos.to_le_bytes());
+        buf[48..56].copy_from_slice(&cluster_ptr_pos.to_le_bytes());
+        buf[56..64].copy_from_slice(&mime_list_pos.to_le_bytes());
+        buf[64..68].copy_from_slice(&0u32.to_le_bytes());
+        buf[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+        buf[72..80].copy_from_slice(&checksum_pos.to_le_bytes());
+
+        let pkg_id = PackageId::parse("zim.cache.test").expect("valid pkg id");
+        let reader = ZimPackageReader::open_source(pkg_id, Arc::new(MemoryArchiveSource::new(buf)))
+            .expect("open zstd ZIM");
+
+        let (docs, scanned) = reader
+            .read_searchable_batch(0, 10)
+            .expect("batch read cluster");
+        assert_eq!(scanned, 2);
+        assert_eq!(docs.len(), 2);
+
+        let (hits, misses, cached_bytes) = reader.cluster_cache_stats();
+        assert_eq!(misses, 1, "solid cluster must decompress exactly once");
+        assert!(hits >= 1, "second blob must hit LRU cluster cache");
+        assert!(cached_bytes > 0);
+
+        reader.set_cache_budget_bytes(0);
+        let (_, _, evicted_bytes) = reader.cluster_cache_stats();
+        assert_eq!(
+            evicted_bytes, 0,
+            "zero budget must evict all cached clusters"
+        );
     }
 }
