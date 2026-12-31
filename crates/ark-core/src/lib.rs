@@ -35,7 +35,8 @@ use ark_search::{
     CatalogDocumentRecord, FusedSearchResult, IndexBuildState, IndexProgress, SearchCoordinator,
     SearchQuery, strip_html_to_plain_text,
 };
-use ark_toolbox::{
+pub use ark_toolbox::{
+    AudioFolderInfo, AudioLibraryManager, AudioLibrarySnapshot, AudioTrackHandle, AudioTrackInfo,
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
     convert_physical_unit, evaluate_scientific, execute_cyber_operation, search_quick_reference,
 };
@@ -159,6 +160,7 @@ pub struct ArkEngine {
     graph: PersistentKnowledgeGraph,
     geo: GeoKnowledgeStore,
     learn: LearnStore,
+    media: AudioLibraryManager,
     lan_server: Option<LocalTransferServer>,
 }
 
@@ -190,6 +192,7 @@ impl ArkEngine {
             graph,
             geo,
             learn,
+            media: AudioLibraryManager::new(),
             lan_server: None,
         }
     }
@@ -248,6 +251,7 @@ impl ArkEngine {
             graph,
             geo,
             learn,
+            media: AudioLibraryManager::new(),
             lan_server: None,
         };
         let _ = engine.scan_and_mount_installed_packages();
@@ -361,11 +365,13 @@ impl ArkEngine {
             .unwrap_or((0, 0));
         let vault_bytes = Self::walk_dir_bytes(&root.join("vault"));
         let catalogs_bytes = Self::walk_dir_bytes(&root.join("catalogs"));
+        let media_bytes = Self::walk_dir_bytes(&root.join("media"));
         let total_bytes = packages_bytes
             .saturating_add(indexes_bytes)
             .saturating_add(staging_bytes)
             .saturating_add(vault_bytes)
-            .saturating_add(catalogs_bytes);
+            .saturating_add(catalogs_bytes)
+            .saturating_add(media_bytes);
         let root_low = root.to_string_lossy().to_ascii_lowercase();
         let in_cloud_sync_folder = root_low.contains("onedrive")
             || root_low.contains("dropbox")
@@ -1056,6 +1062,87 @@ impl ArkEngine {
 
     pub fn lookup_quick_reference(&self, query: &str) -> Vec<ReferenceEntry> {
         search_quick_reference(query)
+    }
+
+    // --- Offline Audio & Media Library (delegated to `ark-toolbox::media`) ---
+
+    fn internal_media_dir(&self) -> PathBuf {
+        self.data_root
+            .as_deref()
+            .map(|r| r.join("media"))
+            .unwrap_or_else(|| std::env::temp_dir().join("ark-in-memory-media"))
+    }
+
+    fn load_audio_folder_list(&self) -> Vec<String> {
+        #[derive(Deserialize)]
+        struct AudioCfg {
+            #[serde(default)]
+            folders: Vec<String>,
+        }
+        self.read_portable_config_json("audio-library")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AudioCfg>(&raw).ok())
+            .map(|c| c.folders)
+            .unwrap_or_default()
+    }
+
+    fn save_audio_folder_list(&self, folders: &[String]) -> Result<(), ArkError> {
+        #[derive(Serialize)]
+        struct AudioCfg<'a> {
+            folders: &'a [String],
+        }
+        let json = serde_json::to_string_pretty(&AudioCfg { folders })
+            .map_err(|e| ArkError::InvalidManifest(format!("audio config encode error: {e}")))?;
+        self.write_portable_config_json("audio-library", &json)
+    }
+
+    pub fn list_audio_library(&self) -> Result<AudioLibrarySnapshot, ArkError> {
+        let internal = self.internal_media_dir();
+        let external = self.load_audio_folder_list();
+        self.media.scan(&internal, &external)
+    }
+
+    pub fn add_audio_folder(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<AudioLibrarySnapshot, ArkError> {
+        let dir = path.as_ref();
+        if !dir.is_dir() {
+            return Err(ArkError::EntryNotFound {
+                package: "media".to_owned(),
+                path: dir.display().to_string(),
+            });
+        }
+        let canonical = dir.to_string_lossy().into_owned();
+        let mut folders = self.load_audio_folder_list();
+        if !folders.iter().any(|p| p.eq_ignore_ascii_case(&canonical)) {
+            folders.push(canonical);
+            self.save_audio_folder_list(&folders)?;
+        }
+        self.list_audio_library()
+    }
+
+    pub fn remove_audio_folder(&self, path: &str) -> Result<AudioLibrarySnapshot, ArkError> {
+        let trimmed = path.trim();
+        let mut folders = self.load_audio_folder_list();
+        folders.retain(|p| !p.eq_ignore_ascii_case(trimmed));
+        self.save_audio_folder_list(&folders)?;
+        self.list_audio_library()
+    }
+
+    pub fn import_audio_file(
+        &self,
+        source_path: impl AsRef<Path>,
+    ) -> Result<AudioLibrarySnapshot, ArkError> {
+        let internal = self.internal_media_dir();
+        self.media
+            .import_file_to_internal(source_path.as_ref(), &internal)?;
+        self.list_audio_library()
+    }
+
+    pub fn resolve_audio_track(&self, track_id: &str) -> Option<AudioTrackHandle> {
+        self.media.resolve(track_id)
     }
 
     // --- Personal Vault, Backlinks, Annotations & Offline Web Clipper ---
