@@ -1,6 +1,8 @@
 use std::fs::File;
+#[cfg(not(any(windows, unix)))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(not(any(windows, unix)))]
 use std::sync::Mutex;
 
 use ark_types::ArkError;
@@ -115,12 +117,16 @@ impl ArchiveSource for MemoryArchiveSource {
     }
 }
 
-/// File-backed archive source performing bounded positional seeks without reading the entire file.
+/// File-backed archive source performing lock-free bounded positional reads
+/// (`seek_read` on Windows, `pread`/`read_at` on Unix) without reading the entire file.
 #[derive(Debug)]
 pub struct FileArchiveSource {
     path: PathBuf,
     size: u64,
     max_read: usize,
+    #[cfg(any(windows, unix))]
+    file: File,
+    #[cfg(not(any(windows, unix)))]
     handle: Mutex<File>,
 }
 
@@ -133,6 +139,9 @@ impl FileArchiveSource {
             path: path_buf,
             size,
             max_read: DEFAULT_MAX_CHUNK_READ_BYTES,
+            #[cfg(any(windows, unix))]
+            file,
+            #[cfg(not(any(windows, unix)))]
             handle: Mutex::new(file),
         })
     }
@@ -153,14 +162,65 @@ impl ArchiveSource for FileArchiveSource {
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, ArkError> {
         verify_bounds(offset, len, self.size, self.max_read)?;
-        let mut guard = self
-            .handle
-            .lock()
-            .map_err(|_| std::io::Error::other("archive file mutex poisoned"))?;
-        guard.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; len];
-        guard.read_exact(&mut buf)?;
-        Ok(buf)
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+
+            let mut buf = vec![0u8; len];
+            let mut filled = 0usize;
+            while filled < len {
+                let n = self
+                    .file
+                    .seek_read(&mut buf[filled..], offset.saturating_add(filled as u64))?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF during positional archive read",
+                    )
+                    .into());
+                }
+                filled += n;
+            }
+            Ok(buf)
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+
+            let mut buf = vec![0u8; len];
+            let mut filled = 0usize;
+            while filled < len {
+                let n = self
+                    .file
+                    .read_at(&mut buf[filled..], offset.saturating_add(filled as u64))?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF during positional archive read",
+                    )
+                    .into());
+                }
+                filled += n;
+            }
+            Ok(buf)
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let mut guard = self
+                .handle
+                .lock()
+                .map_err(|_| std::io::Error::other("archive file mutex poisoned"))?;
+            guard.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; len];
+            guard.read_exact(&mut buf)?;
+            Ok(buf)
+        }
     }
 }
 
@@ -193,5 +253,47 @@ mod tests {
             src.read_at(12, 6),
             Err(ArkError::OutOfBoundsRead { .. })
         ));
+    }
+
+    #[test]
+    fn concurrent_positioned_reads_are_thread_safe_and_exact() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let total_len = 64 * 1024usize;
+        let pattern: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+
+        let path = std::env::temp_dir().join("ark_vfs_concurrent_positioned_reads_test.bin");
+        std::fs::write(&path, &pattern).expect("write pattern file");
+
+        let source = Arc::new(FileArchiveSource::open(&path).expect("open source"));
+        let expected = Arc::new(pattern);
+
+        let mut handles = Vec::new();
+        for tid in 0u64..8 {
+            let src = Arc::clone(&source);
+            let exp = Arc::clone(&expected);
+            handles.push(thread::spawn(move || {
+                let mut state = 0x9E37_79B9_7F4A_7C15u64
+                    ^ tid.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                for _ in 0..100 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let len = ((state as usize) % 512) + 1;
+                    let max_off = total_len - len;
+                    let off = ((state >> 16) as usize) % (max_off + 1);
+                    let got = src.read_at(off as u64, len).expect("concurrent read_at");
+                    assert_eq!(got.as_slice(), &exp[off..off + len]);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("reader thread succeeded");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

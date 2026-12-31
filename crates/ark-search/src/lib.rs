@@ -60,6 +60,118 @@ pub struct FusedSearchResult {
 /// Default smoothing constant `k` for Reciprocal Rank Fusion (`1 / (k + rank)`).
 pub const DEFAULT_RRF_K: f32 = 60.0;
 
+/// Parsed offline search operators extracted cleanly without regex overhead:
+/// - `"exact phrase"` -> `phrases`
+/// - `-"excluded phrase"` -> `excluded_phrases`
+/// - `-word` -> `excluded_terms`
+/// - `pkg:<slug>` / `in:<slug>` -> `package_hints`
+/// - `lang:<code>` -> `language_hints`
+/// - `#tag` -> positive term (stripped `#`)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSearchQuery {
+    pub positive_terms: Vec<String>,
+    pub phrases: Vec<String>,
+    pub excluded_terms: Vec<String>,
+    pub excluded_phrases: Vec<String>,
+    pub package_hints: Vec<String>,
+    pub language_hints: Vec<String>,
+    /// Joined positive terms and phrases, suitable for `O(log N)` archive title lookups.
+    pub clean_text: String,
+}
+
+/// Parses structured search operators (`"phrase"`, `-"phrase"`, `-term`, `pkg:`, `in:`, `lang:`, `#tag`).
+pub fn parse_search_operators(raw: &str) -> ParsedSearchQuery {
+    let mut parsed = ParsedSearchQuery::default();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+
+        // Negated quoted phrase: `-"exact phrase"`
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '"' {
+            i += 2;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect::<String>().trim().to_owned();
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            if !phrase.is_empty() {
+                parsed.excluded_phrases.push(phrase);
+            }
+            continue;
+        }
+
+        // Positive quoted phrase: `"exact phrase"`
+        if chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect::<String>().trim().to_owned();
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            if !phrase.is_empty() {
+                parsed.phrases.push(phrase);
+            }
+            continue;
+        }
+
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
+        if token.is_empty() {
+            continue;
+        }
+
+        let lower = token.to_lowercase();
+        if let Some(slug) = lower
+            .strip_prefix("pkg:")
+            .or_else(|| lower.strip_prefix("in:"))
+        {
+            let clean = slug.trim().to_owned();
+            if !clean.is_empty() && !parsed.package_hints.contains(&clean) {
+                parsed.package_hints.push(clean);
+            }
+        } else if let Some(lang) = lower.strip_prefix("lang:") {
+            let clean = lang.trim().to_owned();
+            if !clean.is_empty() && !parsed.language_hints.contains(&clean) {
+                parsed.language_hints.push(clean);
+            }
+        } else if let Some(neg) = token.strip_prefix('-') {
+            let clean = neg.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if !clean.is_empty() {
+                parsed.excluded_terms.push(clean.to_lowercase());
+            }
+        } else if let Some(tag) = token.strip_prefix('#') {
+            let clean = tag.trim();
+            if !clean.is_empty() {
+                parsed.positive_terms.push(clean.to_owned());
+            }
+        } else {
+            parsed.positive_terms.push(token);
+        }
+    }
+
+    let mut parts = Vec::with_capacity(parsed.positive_terms.len() + parsed.phrases.len());
+    parts.extend(parsed.positive_terms.iter().cloned());
+    parts.extend(parsed.phrases.iter().cloned());
+    parsed.clean_text = parts.join(" ");
+    parsed
+}
+
 /// Merges independent ranked lists from per-package indexes using Reciprocal Rank Fusion (RRF),
 /// avoiding invalid comparisons of raw BM25 scores across differently sized corpora.
 pub fn fuse_ranked_results(
@@ -282,6 +394,119 @@ mod tests {
             })
             .expect("ru still searchable");
         assert_eq!(hits_after_del.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn operators_parse_phrases_exclusions_packages_and_languages() {
+        let parsed = parse_search_operators(
+            r#""clean water" charcoal -boiling -"salt ocean" pkg:wiki in:med lang:ru #survival"#,
+        );
+        assert_eq!(parsed.phrases, vec!["clean water"]);
+        assert_eq!(parsed.excluded_phrases, vec!["salt ocean"]);
+        assert_eq!(parsed.excluded_terms, vec!["boiling"]);
+        assert_eq!(parsed.package_hints, vec!["wiki", "med"]);
+        assert_eq!(parsed.language_hints, vec!["ru"]);
+        assert_eq!(parsed.positive_terms, vec!["charcoal", "survival"]);
+        assert_eq!(parsed.clean_text, "charcoal survival clean water");
+    }
+
+    #[test]
+    fn hybrid_search_recovers_typos_and_enforces_phrase_exclusion_and_pkg_operators() {
+        let tmp_root = std::env::temp_dir().join("ark_search_v030_operators_test");
+        let _ = fs::remove_dir_all(&tmp_root);
+        let dir_wiki = tmp_root.join("wiki");
+        let dir_med = tmp_root.join("med");
+        fs::create_dir_all(&dir_wiki).expect("create wiki dir");
+        fs::create_dir_all(&dir_med).expect("create med dir");
+
+        fs::write(
+            dir_wiki.join("water.md"),
+            "---\ntitle: Water Filtration\nlang: en\n---\nActivated charcoal filter removes river silt cleanly.",
+        )
+        .expect("write wiki water");
+        fs::write(
+            dir_wiki.join("boil.md"),
+            "---\ntitle: Emergency Water Boiling\nlang: en\n---\nBoiling water kills pathogens in field camps.",
+        )
+        .expect("write wiki boil");
+        fs::write(
+            dir_med.join("trauma.md"),
+            "---\ntitle: Field Tourniquet Protocol\nlang: en\n---\nRapid water cleanup and direct pressure control bleeding.",
+        )
+        .expect("write med trauma");
+        fs::write(
+            dir_med.join("gravity_ru.md"),
+            "---\ntitle: Гравитация планет\nlang: ru\n---\nЗакон всемирного тяготения удерживает спутники.",
+        )
+        .expect("write med ru");
+
+        let pkg_wiki = PackageId::parse("ark.wiki.en").expect("wiki id");
+        let pkg_med = PackageId::parse("ark.med.guide").expect("med id");
+        let reader_wiki =
+            MarkdownPackageReader::open_path(pkg_wiki.clone(), &dir_wiki).expect("r1");
+        let reader_med = MarkdownPackageReader::open_path(pkg_med.clone(), &dir_med).expect("r2");
+
+        let mut coord = SearchCoordinator::new_in_memory().expect("in-mem coord");
+        coord
+            .index_package_incremental(&reader_wiki, 50, || false)
+            .expect("index wiki");
+        coord
+            .index_package_incremental(&reader_med, 50, || false)
+            .expect("index med");
+
+        // 1. Exact phrase + exclusion (`"charcoal filter"` exists, `-boiling` removes boil doc)
+        let exact_hits = coord
+            .search(&SearchQuery {
+                text: r#"water -boiling "charcoal filter""#.into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("phrase + exclude search");
+        assert_eq!(exact_hits.len(), 1);
+        assert_eq!(exact_hits[0].title, "Water Filtration");
+
+        // 2. Package operator (`pkg:med`) across parallel fan-out
+        let pkg_hits = coord
+            .search(&SearchQuery {
+                text: "water pkg:med".into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("pkg filter search");
+        assert_eq!(pkg_hits.len(), 1);
+        assert_eq!(pkg_hits[0].package_id, pkg_med);
+
+        // 3. Edit-distance 2 typo on 7+ char English title ("Filtraton" -> stem "filtrat" dist 2)
+        let en_typo = coord
+            .search(&SearchQuery {
+                text: "Filtraton".into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("en fuzzy");
+        assert!(!en_typo.is_empty());
+        assert_eq!(en_typo[0].title, "Water Filtration");
+
+        // 4. Russian typo tolerance + lang operator ("гравитоця" -> "Гравитация планет")
+        let ru_typo = coord
+            .search(&SearchQuery {
+                text: "гравитоця lang:ru".into(),
+                mode: SearchMode::Hybrid,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("ru fuzzy");
+        assert!(!ru_typo.is_empty());
+        assert_eq!(ru_typo[0].title, "Гравитация планет");
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

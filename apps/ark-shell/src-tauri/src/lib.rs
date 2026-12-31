@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ark_core::{
     AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
-    InstalledPackageRecord, StorageRootProbe, ThermalState, WorkspaceMode,
+    InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphNode, GraphSubgraph, PathStep};
@@ -49,7 +49,7 @@ struct ActiveDownloadFlags {
 
 #[derive(Debug)]
 pub struct AppState {
-    engine: Mutex<ArkEngine>,
+    engine: Arc<RwLock<ArkEngine>>,
     active_downloads: Mutex<HashMap<String, ActiveDownloadFlags>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
@@ -257,9 +257,15 @@ fn copy_dir_recursive_skip_existing(src: &Path, dst: &Path) -> std::io::Result<u
 }
 
 impl AppState {
-    fn lock_engine(&self) -> std::sync::MutexGuard<'_, ArkEngine> {
+    fn read_engine(&self) -> std::sync::RwLockReadGuard<'_, ArkEngine> {
         self.engine
-            .lock()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_engine(&self) -> std::sync::RwLockWriteGuard<'_, ArkEngine> {
+        self.engine
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -275,7 +281,7 @@ impl Default for AppState {
         let budget = ResourceBudget::preset(ResourceMode::Balanced, initial_storage);
         let fallback_dir = std::env::temp_dir().join("ark-default");
         Self {
-            engine: Mutex::new(ArkEngine::new(budget)),
+            engine: Arc::new(RwLock::new(ArkEngine::new(budget))),
             active_downloads: Mutex::new(HashMap::new()),
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
@@ -288,7 +294,7 @@ impl Default for AppState {
 
 #[tauri::command]
 fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.snapshot())
 }
 
@@ -398,7 +404,7 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 };
                 let state = app.state::<AppState>();
                 let snap = {
-                    let mut guard = state.lock_engine();
+                    let mut guard = state.write_engine();
                     let current_storage = guard.resource_budget().storage_limit_bytes;
                     let budget = ResourceBudget::preset(target_mode, current_storage);
                     guard.set_resource_budget(budget);
@@ -437,7 +443,7 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[tauri::command]
 fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTelemetry, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.detect_hardware())
 }
 
@@ -446,7 +452,7 @@ fn get_seed_catalog(
     category: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<OverlayPackageManifest>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .catalog_packages(category.as_deref())
         .map_err(|e| e.to_string())
@@ -454,7 +460,7 @@ fn get_seed_catalog(
 
 #[tauri::command]
 fn import_catalog_feed_json(raw_json: String, state: State<'_, AppState>) -> Result<usize, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     let count = guard
         .import_catalog_feed_json(&raw_json)
         .map_err(|e| e.to_string())?;
@@ -475,7 +481,7 @@ async fn refresh_remote_mirror_catalog(
         let raw_json = fetch_remote_catalog_feed_json(url.as_deref(), env!("CARGO_PKG_VERSION"))
             .map_err(|e| e.to_string())?;
         let state = app.state::<AppState>();
-        let guard = state.lock_engine();
+        let guard = state.read_engine();
         let count = guard
             .import_catalog_feed_json(&raw_json)
             .map_err(|e| e.to_string())?;
@@ -526,7 +532,7 @@ fn add_custom_package_mirror(
         priority: priority.unwrap_or(0),
         region,
     };
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .add_custom_mirror(&id, &endpoint)
         .map_err(|e| e.to_string())
@@ -539,7 +545,7 @@ fn preview_resource_plan(
     build_indexes: bool,
     state: State<'_, AppState>,
 ) -> Result<InstallationPlan, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     let catalog = guard.catalog_packages(None).map_err(|e| e.to_string())?;
 
     let mut chosen = Vec::new();
@@ -560,7 +566,7 @@ fn set_custom_budget_limits(
     ram_ceiling_bytes: u64,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     let mut next = guard.resource_budget().clone();
     next.mode = ResourceMode::Custom;
     next.storage_limit_bytes = storage_limit_bytes.max(16 * 1024 * 1024);
@@ -595,7 +601,7 @@ fn cancel_overlay_download(
 
     if should_discard && !was_active {
         let parsed = PackageId::parse(&package_id).map_err(|e| e.to_string())?;
-        let guard = state.lock_engine();
+        let guard = state.read_engine();
         let removed = guard
             .discard_package_staging(&parsed)
             .map_err(|e| e.to_string())?;
@@ -616,7 +622,7 @@ async fn install_overlay_package(
 
         // Phase 1: Lock briefly (<0.1ms) to resolve manifest & validate storage/staging budget
         let (resolved_manifest, installer) = {
-            let guard = state.lock_engine();
+            let guard = state.read_engine();
             let resolved = if let Some(m) = manifest {
                 m
             } else if let Some(raw_id) = package_id {
@@ -699,7 +705,7 @@ async fn install_overlay_package(
 
         // Phase 3: Re-lock briefly to mount reader & index initial batch
         {
-            let mut guard = state.lock_engine();
+            let mut guard = state.write_engine();
             guard.finalize_overlay_install(&resolved_manifest, &activated);
         }
 
@@ -740,37 +746,61 @@ fn mount_pmtiles_map(
     state: State<'_, AppState>,
 ) -> Result<PmTilesHeaderInfo, String> {
     let id = PackageId::parse(map_id).map_err(|e| e.to_string())?;
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.mount_pmtiles_map(id, path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_mounted_maps(state: State<'_, AppState>) -> Result<Vec<PmTilesHeaderInfo>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.list_mounted_maps())
 }
 
 #[tauri::command]
-fn query_vector_map_viewport(
+async fn query_vector_map_viewport(
     center_lat: f64,
     center_lon: f64,
     lat_span_deg: f64,
     lon_span_deg: f64,
     state: State<'_, AppState>,
 ) -> Result<DecodedMapViewport, String> {
-    let guard = state.lock_engine();
-    Ok(guard.decode_vector_map_viewport(center_lat, center_lon, lat_span_deg, lon_span_deg))
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = engine.read().unwrap_or_else(|p| p.into_inner());
+        guard.decode_vector_map_viewport(center_lat, center_lon, lat_span_deg, lon_span_deg)
+    })
+    .await
+    .map_err(|e| format!("map viewport task failed: {e}"))
 }
 
 #[tauri::command]
 async fn step_background_indexing(
     state: State<'_, AppState>,
 ) -> Result<Option<IndexProgress>, String> {
-    let res = {
-        let mut guard = state.lock_engine();
-        guard.step_background_indexing()
-    };
-    res.map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        // 1. Short read lock to grab the next pending job handle.
+        let Some(job) = engine
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .next_background_index_job()
+        else {
+            return Ok(None);
+        };
+        // 2. Decode and sanitize the entire cluster-sequential batch completely lock-free!
+        let (docs, scanned) = job
+            .reader
+            .read_searchable_batch(job.resume_offset, job.batch_size)
+            .map_err(|e| e.to_string())?;
+        // 3. Brief write lock to commit prepared batch into Tantivy + SQLite catalog.
+        let mut guard = engine.write().unwrap_or_else(|p| p.into_inner());
+        guard
+            .commit_background_index_batch(&job, &docs, scanned)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("background indexer task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -780,7 +810,7 @@ fn quick_capture_vault_note(
     custom_title: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SavedNoteSummary, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .quick_capture_note(&destination, &markdown_text, custom_title.as_deref())
         .map_err(|e| e.to_string())
@@ -796,7 +826,7 @@ fn save_reading_progress_cmd(
     state: State<'_, AppState>,
 ) -> Result<ReadingProgressRecord, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .save_reading_progress(
             &id,
@@ -815,7 +845,7 @@ fn get_reading_progress_cmd(
     state: State<'_, AppState>,
 ) -> Result<Option<ReadingProgressRecord>, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .get_reading_progress(&id, &entry_path)
         .map_err(|e| e.to_string())
@@ -826,7 +856,7 @@ fn list_recent_reading_progress_cmd(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<ReadingProgressRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .list_recent_reading_progress(limit.unwrap_or(8))
         .map_err(|e| e.to_string())
@@ -840,7 +870,7 @@ fn explore_knowledge_graph(
     include_candidates: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<GraphSubgraph, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     let default_max = if center_query.trim().is_empty() {
         220
     } else {
@@ -862,7 +892,7 @@ fn suggest_graph_nodes(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<GraphNode>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .suggest_graph_nodes(&query, limit.unwrap_or(10))
         .map_err(|e| e.to_string())
@@ -875,7 +905,7 @@ fn explain_knowledge_path(
     max_hops: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PathStep>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .explain_graph_connection(&from_query, &to_query, max_hops.unwrap_or(4))
         .map_err(|e| e.to_string())
@@ -887,7 +917,7 @@ fn review_candidate_edge(
     accept: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .review_graph_edge(edge_id, accept)
         .map_err(|e| e.to_string())
@@ -904,7 +934,7 @@ fn pin_document_coordinates(
     state: State<'_, AppState>,
 ) -> Result<GeoPin, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .pin_document_location(&id, &entry_path, &title, lat, lon, label.as_deref())
         .map_err(|e| e.to_string())
@@ -918,7 +948,7 @@ fn query_map_nearby(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<NearbyGeoHit>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .query_map_near(lat, lon, radius_km.unwrap_or(50.0), limit.unwrap_or(25))
         .map_err(|e| e.to_string())
@@ -942,7 +972,7 @@ fn create_flashcard(
         }
         _ => None,
     };
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .create_flashcard(
             &deck_name,
@@ -961,7 +991,7 @@ fn get_due_flashcards(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FlashcardRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .due_flashcards(deck_filter.as_deref(), limit.unwrap_or(20))
         .map_err(|e| e.to_string())
@@ -973,7 +1003,7 @@ fn review_flashcard(
     rating: ReviewRating,
     state: State<'_, AppState>,
 ) -> Result<FlashcardRecord, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .review_flashcard(card_id, rating)
         .map_err(|e| e.to_string())
@@ -981,7 +1011,7 @@ fn review_flashcard(
 
 #[tauri::command]
 fn get_learn_stats(state: State<'_, AppState>) -> Result<DeckStats, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.learn_stats().map_err(|e| e.to_string())
 }
 
@@ -990,7 +1020,7 @@ fn import_offline_course(
     raw_json: String,
     state: State<'_, AppState>,
 ) -> Result<OfflineCourseManifest, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .import_course_json(&raw_json)
         .map_err(|e| e.to_string())
@@ -1003,7 +1033,7 @@ fn submit_course_quiz(
     selected_indices: Vec<usize>,
     state: State<'_, AppState>,
 ) -> Result<QuizGradeReport, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .submit_lesson_quiz(&course_id, &lesson_id, &selected_indices)
         .map_err(|e| e.to_string())
@@ -1011,7 +1041,7 @@ fn submit_course_quiz(
 
 #[tauri::command]
 fn list_course_progress(state: State<'_, AppState>) -> Result<Vec<CourseProgressSummary>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.list_course_progress().map_err(|e| e.to_string())
 }
 
@@ -1020,7 +1050,7 @@ fn get_offline_course_detail(
     course_id: String,
     state: State<'_, AppState>,
 ) -> Result<CourseDetailView, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .get_course_detail(&course_id)
         .map_err(|e| e.to_string())
@@ -1028,7 +1058,7 @@ fn get_offline_course_detail(
 
 #[tauri::command]
 fn delete_offline_course(course_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.delete_course(&course_id).map_err(|e| e.to_string())
 }
 
@@ -1037,7 +1067,7 @@ fn eval_scientific_calc(
     expression: String,
     state: State<'_, AppState>,
 ) -> Result<CalcEvaluation, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .eval_calculator(&expression)
         .map_err(|e| e.to_string())
@@ -1050,7 +1080,7 @@ fn convert_units_tool(
     to_unit: String,
     state: State<'_, AppState>,
 ) -> Result<UnitConversionResult, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .convert_units(value, &from_unit, &to_unit)
         .map_err(|e| e.to_string())
@@ -1062,7 +1092,7 @@ fn execute_cyber_tool(
     input: String,
     state: State<'_, AppState>,
 ) -> Result<CyberOutput, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .run_cyber_tool(&operation, &input)
         .map_err(|e| e.to_string())
@@ -1073,7 +1103,7 @@ fn lookup_quick_reference(
     query: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<ReferenceEntry>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.lookup_quick_reference(&query))
 }
 
@@ -1084,7 +1114,7 @@ fn preview_porter_budget(
     selection: PorterSelection,
     state: State<'_, AppState>,
 ) -> Result<PorterBudgetPreview, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.preview_porter_budget(&selection))
 }
 
@@ -1095,7 +1125,7 @@ fn export_porter_bundle(
     enforce_budget: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<PortableBundleManifest, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .export_porter_bundle(&selection, dest_dir, enforce_budget.unwrap_or(true))
         .map_err(|e| e.to_string())
@@ -1106,7 +1136,7 @@ fn import_porter_bundle(
     bundle_dir: String,
     state: State<'_, AppState>,
 ) -> Result<BundleImportReport, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .import_porter_bundle(bundle_dir)
         .map_err(|e| e.to_string())
@@ -1118,7 +1148,7 @@ fn start_porter_lan_server(
     bind_addr: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<LocalTransferSessionInfo, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     let addr = bind_addr.unwrap_or_else(|| "0.0.0.0:0".to_owned());
     guard
         .start_porter_lan_server(bundle_dir, &addr)
@@ -1127,13 +1157,13 @@ fn start_porter_lan_server(
 
 #[tauri::command]
 fn get_porter_lan_stats(state: State<'_, AppState>) -> Result<Option<LocalTransferStats>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.porter_lan_server_stats())
 }
 
 #[tauri::command]
 fn stop_porter_lan_server(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.stop_porter_lan_server();
     Ok(())
 }
@@ -1143,7 +1173,7 @@ fn pull_porter_lan_bundle(
     pairing_url: String,
     state: State<'_, AppState>,
 ) -> Result<BundleImportReport, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .pull_porter_lan_bundle(&pairing_url)
         .map_err(|e| e.to_string())
@@ -1158,7 +1188,7 @@ fn update_mobile_runtime_state(
     power: Option<DevicePowerState>,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.update_mobile_runtime(form_factor, lifecycle, thermal, prefers_reduced_motion);
     if let Some(power_state) = power {
         guard.set_power_state(power_state);
@@ -1171,7 +1201,7 @@ fn probe_storage_directory_cmd(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<StorageRootProbe, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.probe_storage_root(path))
 }
 
@@ -1193,7 +1223,7 @@ fn compile_esp32_arkmicro(
         max_entry_uncompressed_bytes: max_entry_bytes.unwrap_or(16 * 1024),
         max_entries: 25_000,
     };
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .compile_arkmicro_package(&parsed_ids, include_vault, &cfg, output_path)
         .map_err(|e| e.to_string())
@@ -1205,7 +1235,7 @@ fn preview_esp32_portal_html(
     request_uri: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     let uri = request_uri.unwrap_or_else(|| "/".to_owned());
     let (_, html) = guard
         .preview_arkmicro_wifi_portal(arkmicro_path, &uri)
@@ -1222,7 +1252,7 @@ fn preview_esp32_eink_page(
     page_index: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<MicroScreenPreview, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .preview_arkmicro_eink_page(
             arkmicro_path,
@@ -1243,7 +1273,7 @@ fn save_vault_note(
     markdown_body: String,
     state: State<'_, AppState>,
 ) -> Result<SavedNoteSummary, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .save_vault_note(&note_rel_path, &title, &markdown_body)
         .map_err(|e| e.to_string())
@@ -1251,19 +1281,19 @@ fn save_vault_note(
 
 #[tauri::command]
 fn clip_web_url(url: String, state: State<'_, AppState>) -> Result<ClippedArticle, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.clip_web_url(&url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_vault_notes(state: State<'_, AppState>) -> Result<Vec<SavedNoteSummary>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.list_vault_notes().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn read_vault_note_raw(entry_path: String, state: State<'_, AppState>) -> Result<String, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .read_vault_note_markdown(&entry_path)
         .map_err(|e| e.to_string())
@@ -1274,7 +1304,7 @@ fn delete_vault_note(
     entry_path: String,
     state: State<'_, AppState>,
 ) -> Result<TrashedNoteSummary, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .trash_vault_note(&entry_path)
         .map_err(|e| e.to_string())
@@ -1282,7 +1312,7 @@ fn delete_vault_note(
 
 #[tauri::command]
 fn list_vault_trash(state: State<'_, AppState>) -> Result<Vec<TrashedNoteSummary>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.list_trashed_vault_notes().map_err(|e| e.to_string())
 }
 
@@ -1291,7 +1321,7 @@ fn restore_vault_trash_item(
     trash_id: String,
     state: State<'_, AppState>,
 ) -> Result<SavedNoteSummary, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .restore_trashed_vault_note(&trash_id)
         .map_err(|e| e.to_string())
@@ -1299,7 +1329,7 @@ fn restore_vault_trash_item(
 
 #[tauri::command]
 fn purge_vault_trash_item(trash_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .purge_trashed_vault_note(&trash_id)
         .map_err(|e| e.to_string())
@@ -1307,7 +1337,7 @@ fn purge_vault_trash_item(trash_id: String, state: State<'_, AppState>) -> Resul
 
 #[tauri::command]
 fn empty_vault_trash_cmd(state: State<'_, AppState>) -> Result<usize, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.empty_vault_trash().map_err(|e| e.to_string())
 }
 
@@ -1316,7 +1346,7 @@ fn create_vault_folder_cmd(
     folder_rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .create_vault_folder(&folder_rel_path)
         .map_err(|e| e.to_string())
@@ -1324,7 +1354,7 @@ fn create_vault_folder_cmd(
 
 #[tauri::command]
 fn list_vault_folders_cmd(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.list_vault_folders().map_err(|e| e.to_string())
 }
 
@@ -1334,7 +1364,7 @@ fn move_vault_note_cmd(
     to_rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<SavedNoteSummary, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .move_vault_note(&from_entry_path, &to_rel_path)
         .map_err(|e| e.to_string())
@@ -1345,7 +1375,7 @@ fn delete_vault_folder_cmd(
     folder_rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .delete_vault_folder(&folder_rel_path)
         .map_err(|e| e.to_string())
@@ -1353,7 +1383,7 @@ fn delete_vault_folder_cmd(
 
 #[tauri::command]
 fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceStorageInfo, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     let current = guard
         .data_root()
         .map(Path::to_path_buf)
@@ -1389,7 +1419,7 @@ fn switch_workspace_data_dir(
     std::fs::create_dir_all(&dst_dir)
         .map_err(|e| format!("Cannot create target folder '{}': {e}", dst_dir.display()))?;
 
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.flush_all_databases();
     let old_dir = guard.data_root().map(Path::to_path_buf);
 
@@ -1432,7 +1462,7 @@ fn switch_workspace_data_dir(
 
 #[tauri::command]
 fn read_portable_config(key: String, state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .read_portable_config_json(&key)
         .map_err(|e| e.to_string())
@@ -1444,7 +1474,7 @@ fn write_portable_config(
     json_value: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .write_portable_config_json(&key, &json_value)
         .map_err(|e| e.to_string())
@@ -1455,7 +1485,7 @@ fn list_all_flashcards_cmd(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<FlashcardRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .list_all_flashcards(limit.unwrap_or(100))
         .map_err(|e| e.to_string())
@@ -1463,7 +1493,7 @@ fn list_all_flashcards_cmd(
 
 #[tauri::command]
 fn delete_flashcard_cmd(card_id: i64, state: State<'_, AppState>) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard.delete_flashcard(card_id).map_err(|e| e.to_string())
 }
 
@@ -1475,7 +1505,7 @@ fn update_flashcard_cmd(
     back_answer: String,
     state: State<'_, AppState>,
 ) -> Result<FlashcardRecord, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .update_flashcard(card_id, &deck_name, &front_prompt, &back_answer)
         .map_err(|e| e.to_string())
@@ -1487,7 +1517,7 @@ fn remove_installed_package(
     state: State<'_, AppState>,
 ) -> Result<InstalledPackageRecord, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.remove_package(&id).map_err(|e| e.to_string())
 }
 
@@ -1496,7 +1526,7 @@ fn get_vault_backlinks(
     target_ref: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<BacklinkRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .vault_backlinks(&target_ref)
         .map_err(|e| e.to_string())
@@ -1512,7 +1542,7 @@ fn add_document_annotation(
     state: State<'_, AppState>,
 ) -> Result<AnnotationRecord, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .add_annotation(
             &id,
@@ -1531,7 +1561,7 @@ fn list_document_annotations(
     state: State<'_, AppState>,
 ) -> Result<Vec<AnnotationRecord>, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .list_annotations(&id, &entry_path)
         .map_err(|e| e.to_string())
@@ -1542,7 +1572,7 @@ fn delete_document_annotation(
     annotation_id: i64,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .delete_annotation(annotation_id)
         .map_err(|e| e.to_string())
@@ -1554,7 +1584,7 @@ fn list_all_annotations_cmd(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<AnnotationRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .list_all_annotations(kind, limit.unwrap_or(100))
         .map_err(|e| e.to_string())
@@ -1815,7 +1845,7 @@ fn set_workspace_mode(
     mode: WorkspaceMode,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.set_active_mode(mode);
     Ok(guard.snapshot())
 }
@@ -1825,7 +1855,7 @@ fn set_resource_mode(
     mode: ResourceMode,
     state: State<'_, AppState>,
 ) -> Result<EngineSnapshot, String> {
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     let current_storage = guard.resource_budget().storage_limit_bytes;
     let budget = ResourceBudget::preset(mode, current_storage);
     guard.set_resource_budget(budget);
@@ -1839,7 +1869,7 @@ fn mount_local_package(
     state: State<'_, AppState>,
 ) -> Result<PackageMetadata, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard.mount_local_path(id, path).map_err(|e| e.to_string())
 }
 
@@ -1850,14 +1880,14 @@ fn index_mounted_package(
     state: State<'_, AppState>,
 ) -> Result<IndexProgress, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let mut guard = state.lock_engine();
+    let mut guard = state.write_engine();
     guard
         .index_package(&id, batch_size.unwrap_or(100), false)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn search_knowledge(
+async fn search_knowledge(
     text: String,
     mode: Option<SearchMode>,
     package_filter: Option<Vec<String>>,
@@ -1879,8 +1909,13 @@ fn search_knowledge(
         languages: Vec::new(),
         limit: limit.unwrap_or(25).min(100),
     };
-    let guard = state.lock_engine();
-    guard.search(&query).map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = engine.read().unwrap_or_else(|p| p.into_inner());
+        guard.search(&query).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("search task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1889,9 +1924,26 @@ fn suggest_document_titles(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<CatalogDocumentRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     guard
         .suggest_titles(&prefix, limit.unwrap_or(10).min(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pick_random_article_cmd(
+    package_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RandomArticleHit, String> {
+    let pkg_filter = match package_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(PackageId::parse(raw).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let guard = state.read_engine();
+    guard
+        .pick_random_article(pkg_filter.as_ref())
         .map_err(|e| e.to_string())
 }
 
@@ -1899,7 +1951,7 @@ fn suggest_document_titles(
 fn list_installed_packages(
     state: State<'_, AppState>,
 ) -> Result<Vec<InstalledPackageRecord>, String> {
-    let guard = state.lock_engine();
+    let guard = state.read_engine();
     Ok(guard.list_packages())
 }
 
@@ -1912,7 +1964,7 @@ fn list_package_entries(
 ) -> Result<Vec<EntrySummary>, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
     let reader = {
-        let guard = state.lock_engine();
+        let guard = state.read_engine();
         guard.reader_handle(&id).map_err(|e| e.to_string())?
     };
     reader
@@ -1921,16 +1973,21 @@ fn list_package_entries(
 }
 
 #[tauri::command]
-fn open_package_document(
+async fn open_package_document(
     package_id: String,
     entry_path: String,
     state: State<'_, AppState>,
 ) -> Result<NormalizedDocument, String> {
     let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
-    let guard = state.lock_engine();
-    guard
-        .open_document(&id, &entry_path)
-        .map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = engine.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .open_document(&id, &entry_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("document open task failed: {e}"))?
 }
 
 fn plain_response(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
@@ -1988,7 +2045,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
             }
         };
         let map_reader = {
-            let guard = state.lock_engine();
+            let guard = state.read_engine();
             match guard.map_handle(&map_id) {
                 Ok(m) => m,
                 Err(err) => {
@@ -2057,7 +2114,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
         };
 
         let reader = {
-            let guard = state.lock_engine();
+            let guard = state.read_engine();
             match guard.reader_handle(&pkg_id) {
                 Ok(r) => r,
                 Err(err) => {
@@ -2174,7 +2231,7 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .manage(AppState {
-            engine: Mutex::new(engine),
+            engine: Arc::new(RwLock::new(engine)),
             active_downloads: Mutex::new(HashMap::new()),
             default_data_dir,
             pointer_file_path,
@@ -2302,6 +2359,7 @@ pub fn run() {
             index_mounted_package,
             search_knowledge,
             suggest_document_titles,
+            pick_random_article_cmd,
             list_installed_packages,
             list_package_entries,
             open_package_document,
@@ -2357,7 +2415,7 @@ mod tests {
         pm[99] = 1; // MVT
 
         {
-            let mut guard = state.engine.lock().expect("lock engine");
+            let mut guard = state.write_engine();
             let id = PackageId::parse("demo.pack").expect("valid id");
             guard
                 .mount_local_path(id, &tmp)

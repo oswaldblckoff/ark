@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Lock-Free Positioned VFS I/O (`ark-vfs`)**: replaced `Mutex<File>` + `seek` with zero-`unsafe` OS-native positioned reads (`FileExt::seek_read` on Windows, `pread`/`FileExt::read_at` on Unix) so article assets, ZIM indexes, and map tiles stream concurrently without contention.
+- **RAM-Budgeted ZIM Cluster LRU Cache (`ark-formats`)**: added an in-memory decompressed LZMA2/Zstd cluster cache (`ClusterLruCache`) automatically scaled to the active power mode (`16 MiB` Eco / `64 MiB` Balanced / `256 MiB` Performance) with live budget eviction.
+- **Cluster-Sequential ZIM Batch Indexing (`ark-formats`, `ark-search`, `ark-core`)**: `read_searchable_batch` sorts entries by `(cluster_num, blob_num)` so each solid compressed cluster decompresses once per batch instead of per article, and split background indexing (`next_background_index_job` / `commit_background_index_batch`) decodes batches completely outside engine locks.
+- **Parallel Multi-Package Search & Query Operators (`ark-search`, `ark-core`)**: added scoped multi-threaded fan-out across mounted indexes and `O(log N)` ZIM title lookups, structured offline query operators (`"exact phrase"`, `-"excluded phrase"`, `-exclude`, `pkg:<slug>`, `in:<slug>`, `lang:<code>`, `#tag`), and upgraded Hybrid fuzzy typo tolerance (edit distance 2 on 7+ char titles, stemmed + lowercase matching, boosted ranking).
+- **Fine-Grained `Arc<RwLock<ArkEngine>>` & Off-Thread Async Hot Commands (`ark-shell`)**: upgraded the Tauri host shell from a single global `Mutex<ArkEngine>` to concurrent `RwLock` read access with `spawn_blocking` off-UI-thread execution for background indexing, global search, document opening, and vector map viewport decoding.
+
+## [0.2.1] - 2026-12-30
+
+### Added
+- **Random Article Discovery** (`pick_random_article`, `pick_random_article_cmd`): instant `O(1)` random sampling across mounted `.zim`, `.epub`, `.pdf`, and Markdown archives with buttons on Home Bridge and Library, `:random` in `Ctrl+K`, and `random` in Console.
+- **Recent Documents & Recent Searches** in `Ctrl+K` Command Palette (persisted locally): opening the empty palette immediately surfaces recently opened articles/notes, recent search queries, and quick actions with unified keyboard navigation.
+- **Clean Print / Save-to-PDF** (`@media print` stylesheet) and 1-click Print buttons in Reader and Vault Studio.
+- **Reader Comfort**: estimated reading time (`~N min`), active scrolled heading breadcrumb in the toolbar, and floating `↑ Top` quick-return button on long articles.
+- **Bilingual Settings Quick Search** matching English & Russian keywords (e.g., `tray/трей`, `font/шрифт`, `theme/тема`, `hotkeys/хоткеи`, `folder/папка`) to jump directly to any section.
+- **Syntax-Highlighted Interactive Console**: real-time escaped token highlighting inside both the live prompt and scrollback (`verb`, `enum`, `package`, `number`, `string`, `error`), TUI header bar with `Copy Log` & `Clear (Ctrl+L)`, persistent command history, clickable `search` / `ls notes` result chips, and new commands (`random`, `capture`, `layout`, `tray`, `print`).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

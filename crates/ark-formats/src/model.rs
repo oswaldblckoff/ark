@@ -111,6 +111,43 @@ pub trait PackageReader: Send + Sync + fmt::Debug {
 
     fn list_entries(&self, offset: u32, limit: u32) -> Result<Vec<EntrySummary>, ArkError>;
 
+    /// Adjusts any internal decompression/page cache ceiling (in bytes) when power/RAM mode changes.
+    fn set_cache_budget_bytes(&self, _max_bytes: usize) {}
+
+    /// Reads up to `limit` directory entries starting at `offset`, returning all readable
+    /// documents plus the exact number of directory entries scanned (`<= limit`).
+    /// Archive formats with solid clusters (e.g. OpenZIM) override this to decode clusters once.
+    fn read_searchable_batch(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<NormalizedDocument>, u32), ArkError> {
+        let total = self.metadata().entry_count;
+        let scanned = limit.min(total.saturating_sub(offset));
+        if scanned == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let entries = self.list_entries(offset, scanned)?;
+        let mut docs = Vec::new();
+        for item in &entries {
+            if item.is_redirect {
+                continue;
+            }
+            let lower = item.mime_type.to_ascii_lowercase();
+            let searchable = lower.starts_with("text/html")
+                || lower.starts_with("text/markdown")
+                || lower.starts_with("text/plain")
+                || lower.starts_with("application/xhtml");
+            if !searchable {
+                continue;
+            }
+            if let Ok(doc) = self.read_document(&item.entry_path) {
+                docs.push(doc);
+            }
+        }
+        Ok((docs, scanned))
+    }
+
     /// Fast zero-index title/entry lookup (`O(log N)` on ZIM B-trees, in-memory scan on EPUB/Markdown).
     fn search_titles_fast(&self, query: &str, limit: usize) -> Result<Vec<EntrySummary>, ArkError> {
         let needle = query.trim().to_lowercase();

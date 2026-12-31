@@ -464,6 +464,21 @@
     }
   }
 
+  function printCurrentNote() {
+    const prevMode = editorMode;
+    if (effectiveEditorMode === "edit") {
+      editorMode = "read";
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.print();
+          editorMode = prevMode;
+        });
+      });
+      return;
+    }
+    window.print();
+  }
+
   function insertFormatting(prefix: string, suffix = "", placeholder = "text") {
     if (!textareaEl) {
       noteBody = `${noteBody}${prefix}${placeholder}${suffix}`;
@@ -1032,6 +1047,15 @@
       >
         <ArkIcon name="ui-check" size={14} {motionTier} />
         {#if !themeStore.isMobile}Save{/if}
+      </button>
+
+      <button
+        type="button"
+        class="ark-btn"
+        title="Print or Save Note as Clean PDF"
+        onclick={printCurrentNote}
+      >
+        <ArkIcon name="act-export" size={14} {motionTier} />
       </button>
 
       {#if !themeStore.isMobile}

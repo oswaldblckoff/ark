@@ -12,6 +12,35 @@ import type {
 } from "./types";
 
 const SESSION_KEY = "ark.workspace.session.v2";
+const RECENT_DOCS_KEY = "ark.workspace.recentDocs.v1";
+
+export interface RecentDocEntry {
+  packageId: string;
+  entryPath: string;
+  title: string;
+  openedAt: number;
+}
+
+function loadRecentDocs(): RecentDocEntry[] {
+  try {
+    const raw = localStorage.getItem(RECENT_DOCS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is RecentDocEntry =>
+          typeof x === "object" &&
+          x !== null &&
+          typeof (x as RecentDocEntry).packageId === "string" &&
+          typeof (x as RecentDocEntry).entryPath === "string" &&
+          typeof (x as RecentDocEntry).title === "string",
+      )
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
 
 let nextUid = 1;
 let topZ = 20;
@@ -203,7 +232,21 @@ class WorkspaceController {
   zenMode = $state<boolean>(false);
   pendingSession = $state<SavedSessionSummary | null>(null);
   pointerDrag = $state<PointerTabDrag | null>(null);
+  recentDocs = $state<RecentDocEntry[]>(loadRecentDocs());
   private portableSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  recordRecentDoc(packageId: string, entryPath: string, title: string) {
+    const cleanTitle = (title || entryPath || packageId).trim();
+    const key = `${packageId}|${entryPath}`;
+    const next: RecentDocEntry[] = [
+      { packageId, entryPath, title: cleanTitle, openedAt: Date.now() },
+      ...this.recentDocs.filter((d) => `${d.packageId}|${d.entryPath}` !== key),
+    ].slice(0, 6);
+    this.recentDocs = next;
+    try {
+      localStorage.setItem(RECENT_DOCS_KEY, JSON.stringify(next));
+    } catch {}
+  }
 
   constructor() {
     const stored = readStoredSession();
@@ -409,6 +452,7 @@ class WorkspaceController {
     title?: string,
     mode: "current" | "tab" | "split" | "float" = "current",
   ) {
+    this.recordRecentDoc(packageId, entryPath, title ?? (entryPath || packageId));
     if (mode === "float") {
       this.openView("reader", {
         packageId,

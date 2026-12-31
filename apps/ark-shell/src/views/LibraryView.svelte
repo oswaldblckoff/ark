@@ -11,6 +11,7 @@
     InstalledPackageRecord,
     MotionTier,
     PathStep,
+    RandomArticleHit,
     SearchMode,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
@@ -259,6 +260,17 @@
     try {
       await invoke("delete_document_annotation", { annotationId });
       await refreshSavedAnnotations();
+    } catch (err) {
+      busyMsg = String(err);
+    }
+  }
+
+  async function openRandomArticle() {
+    try {
+      const hit = await invoke<RandomArticleHit>("pick_random_article_cmd", {
+        packageId: !searchAllSources && selectedPkgId ? selectedPkgId : null,
+      });
+      workspaceStore.openDocument(hit.package_id, hit.entry_path, hit.title, "current");
     } catch (err) {
       busyMsg = String(err);
     }
@@ -676,6 +688,15 @@
             <option value="lexical">Exact Words (BM25)</option>
             <option value="exact">Exact Phrase</option>
           </select>
+          <button
+            type="button"
+            class="ark-btn"
+            title="Discover a random article from your library"
+            onclick={() => void openRandomArticle()}
+          >
+            <ArkIcon name="src-wiki" size={14} {motionTier} />
+            {themeStore.isMobile ? "" : "Random"}
+          </button>
         </div>
 
         {#if busyMsg}
