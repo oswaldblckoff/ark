@@ -317,6 +317,7 @@ fn hide_to_system_tray(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn quit_ark_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    let _ = state.write_engine().flush_background_indexing();
     state.quitting.store(true, Ordering::Relaxed);
     app.exit(0);
 }
@@ -801,6 +802,14 @@ async fn step_background_indexing(
     })
     .await
     .map_err(|e| format!("background indexer task failed: {e}"))?
+}
+
+#[tauri::command]
+fn flush_background_indexing(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .write_engine()
+        .flush_background_indexing()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1420,6 +1429,7 @@ fn switch_workspace_data_dir(
         .map_err(|e| format!("Cannot create target folder '{}': {e}", dst_dir.display()))?;
 
     let mut guard = state.write_engine();
+    let _ = guard.flush_background_indexing();
     guard.flush_all_databases();
     let old_dir = guard.data_root().map(Path::to_path_buf);
 
@@ -2289,6 +2299,7 @@ pub fn run() {
             list_mounted_maps,
             query_vector_map_viewport,
             step_background_indexing,
+            flush_background_indexing,
             quick_capture_vault_note,
             save_reading_progress_cmd,
             get_reading_progress_cmd,

@@ -1411,6 +1411,20 @@
     max-width: 100%;
     border-radius: var(--ark-radius-sm);
   }
+  :global(html[data-scheme="dark"])
+    .doc-html
+    :global([style*="background"]:not(.ark-hl):not(.ark-find-hit)),
+  :global(html[data-scheme="dark"]) .doc-html :global([bgcolor]) {
+    background-color: var(--ark-bg-elev) !important;
+    background-image: none !important;
+    color: var(--ark-ink) !important;
+    border-color: var(--ark-line-strong) !important;
+  }
+  :global(html[data-scheme="dark"])
+    .doc-html
+    :global([style*="color"]:not(.ark-hl):not(.ark-find-hit):not(a)) {
+    color: var(--ark-ink) !important;
+  }
   .selection-menu {
     position: absolute;
     display: flex;

@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ark_formats::{NormalizedDocument, PackageMetadata, PackageReader};
 use ark_types::{ArkError, PackageId};
 use serde::{Deserialize, Serialize};
+use tantivy::IndexWriter;
 
 use crate::catalog::GlobalCatalog;
 use crate::index::PackageTextIndex;
@@ -24,6 +26,28 @@ pub struct IndexProgress {
     pub total_entries: u32,
 }
 
+/// Target number of indexed documents accumulated in a reusable `IndexWriter` before flushing
+/// a Tantivy segment commit and SQLite catalog batch.
+const COMMIT_DOCS_THRESHOLD: usize = 1_500;
+
+struct ActiveIndexSession {
+    package_id: PackageId,
+    metadata: PackageMetadata,
+    writer: IndexWriter,
+    uncommitted_docs: usize,
+    pending_catalog_docs: Vec<NormalizedDocument>,
+}
+
+impl fmt::Debug for ActiveIndexSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveIndexSession")
+            .field("package_id", &self.package_id)
+            .field("uncommitted_docs", &self.uncommitted_docs)
+            .field("pending_catalog_len", &self.pending_catalog_docs.len())
+            .finish()
+    }
+}
+
 /// Coordinates independent per-package Tantivy `.arkidx` indexes, pausable background indexing,
 /// and the SQLite Global Metadata Catalog.
 #[derive(Debug)]
@@ -32,6 +56,7 @@ pub struct SearchCoordinator {
     index_root_dir: Option<PathBuf>,
     package_indexes: BTreeMap<PackageId, Arc<PackageTextIndex>>,
     manifests: BTreeMap<PackageId, ArkIdxManifest>,
+    active_session: Mutex<Option<ActiveIndexSession>>,
 }
 
 impl SearchCoordinator {
@@ -41,6 +66,7 @@ impl SearchCoordinator {
             index_root_dir: None,
             package_indexes: BTreeMap::new(),
             manifests: BTreeMap::new(),
+            active_session: Mutex::new(None),
         })
     }
 
@@ -75,6 +101,7 @@ impl SearchCoordinator {
             index_root_dir: Some(indexes_dir),
             package_indexes,
             manifests,
+            active_session: Mutex::new(None),
         })
     }
 
@@ -129,8 +156,52 @@ impl SearchCoordinator {
             .ok_or_else(|| ArkError::PackageNotFound(pkg_id.to_string()))
     }
 
-    /// Commits a pre-decoded batch of documents (read outside any engine lock via
-    /// `PackageReader::read_searchable_batch`) into Tantivy and the SQLite catalog.
+    /// Commits and drops the active reusable `IndexWriter` session, reloading the reader,
+    /// flushing pending SQLite catalog rows, and persisting the `.arkidx` manifest checkpoint.
+    pub fn flush_active_session(&mut self) -> Result<(), ArkError> {
+        let maybe_session = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(mut session) = maybe_session else {
+            return Ok(());
+        };
+
+        let idx = self.package_indexes.get(&session.package_id).cloned();
+        let has_work = session.uncommitted_docs > 0 || !session.pending_catalog_docs.is_empty();
+        if has_work {
+            session
+                .writer
+                .commit()
+                .map_err(|e| ArkError::IndexFailure(format!("tantivy commit failed: {e}")))?;
+            if let Some(ref i) = idx {
+                i.reload()?;
+            }
+            if !session.pending_catalog_docs.is_empty() {
+                self.catalog
+                    .upsert_documents_batch(&session.pending_catalog_docs)?;
+            }
+        }
+
+        if let Some(manifest) = self.manifests.get(&session.package_id) {
+            if let Some(ref i) = idx
+                && let Some(dir) = i.disk_dir()
+            {
+                manifest.save_to_dir(dir)?;
+            }
+            self.catalog
+                .upsert_package(&session.metadata, manifest.state)?;
+        }
+
+        // Dropping `session.writer` releases Tantivy's heap buffer and merge threads immediately.
+        drop(session);
+        Ok(())
+    }
+
+    /// Accumulates a pre-decoded batch of documents (read outside any engine lock via
+    /// `PackageReader::read_searchable_batch`) into a long-lived reusable `IndexWriter`,
+    /// committing only every `COMMIT_DOCS_THRESHOLD` docs or when the package reaches `Ready`.
     pub fn commit_prepared_batch(
         &mut self,
         meta: &PackageMetadata,
@@ -138,51 +209,114 @@ impl SearchCoordinator {
         entries_scanned: u32,
     ) -> Result<IndexProgress, ArkError> {
         let pkg_id = meta.package_id.clone();
+
+        // Flush previous package's writer session before switching to a different package.
+        let switching_pkg = {
+            let guard = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|session| session.package_id != pkg_id)
+        };
+        if switching_pkg {
+            self.flush_active_session()?;
+        }
+
         let idx = self.ensure_package_index(meta)?;
         let mut manifest = self.manifests.get(&pkg_id).cloned().unwrap_or_else(|| {
             ArkIdxManifest::new(pkg_id.clone(), meta.entry_count, meta.archive_bytes)
         });
-
         manifest.state = IndexBuildState::Building;
-        self.catalog.upsert_package(meta, manifest.state)?;
-        if !docs.is_empty() {
-            let writer = idx.writer()?;
-            for doc in docs {
-                idx.add_normalized_document(&writer, doc);
+
+        let mut needs_pkg_upsert = false;
+        let mut should_commit_keep_open = false;
+        let mut pending_to_flush: Vec<NormalizedDocument> = Vec::new();
+
+        {
+            let mut guard = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(ActiveIndexSession {
+                    package_id: pkg_id.clone(),
+                    metadata: meta.clone(),
+                    writer: idx.writer()?,
+                    uncommitted_docs: 0,
+                    pending_catalog_docs: Vec::new(),
+                });
+                needs_pkg_upsert = true;
             }
-            let mut writer = writer;
-            writer
-                .commit()
-                .map_err(|e| ArkError::IndexFailure(format!("tantivy commit failed: {e}")))?;
-            idx.reload()?;
-            self.catalog.upsert_documents_batch(docs)?;
+            if let Some(session) = guard.as_mut() {
+                for doc in docs {
+                    // Append-only initial indexing skips per-doc `delete_term` tombstones.
+                    idx.add_normalized_document_fast(&session.writer, doc, true);
+                }
+                session.uncommitted_docs = session.uncommitted_docs.saturating_add(docs.len());
+                session.pending_catalog_docs.extend(docs.iter().cloned());
+                if session.uncommitted_docs >= COMMIT_DOCS_THRESHOLD {
+                    should_commit_keep_open = true;
+                }
+            }
+        }
+
+        if needs_pkg_upsert {
+            self.catalog.upsert_package(meta, manifest.state)?;
         }
 
         manifest.indexed_doc_count = manifest
             .indexed_doc_count
             .saturating_add(u32::try_from(docs.len()).unwrap_or(0));
+        let advance = if entries_scanned == 0 {
+            1
+        } else {
+            entries_scanned
+        };
         manifest.next_resume_offset = manifest
             .next_resume_offset
-            .saturating_add(entries_scanned.max(u32::from(entries_scanned == 0)))
+            .saturating_add(advance)
             .min(meta.entry_count);
 
         if manifest.next_resume_offset >= meta.entry_count {
             manifest.state = IndexBuildState::Ready;
         }
-        if let Some(dir) = idx.disk_dir() {
-            manifest.save_to_dir(dir)?;
-        }
-        self.catalog.upsert_package(meta, manifest.state)?;
+        self.manifests.insert(pkg_id.clone(), manifest.clone());
 
-        let progress = IndexProgress {
-            package_id: pkg_id.clone(),
+        if manifest.state == IndexBuildState::Ready {
+            self.flush_active_session()?;
+        } else if should_commit_keep_open {
+            {
+                let mut guard = self
+                    .active_session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(session) = guard.as_mut() {
+                    session.writer.commit().map_err(|e| {
+                        ArkError::IndexFailure(format!("tantivy commit failed: {e}"))
+                    })?;
+                    session.uncommitted_docs = 0;
+                    pending_to_flush = std::mem::take(&mut session.pending_catalog_docs);
+                }
+            }
+            idx.reload()?;
+            if !pending_to_flush.is_empty() {
+                self.catalog.upsert_documents_batch(&pending_to_flush)?;
+            }
+            if let Some(dir) = idx.disk_dir() {
+                manifest.save_to_dir(dir)?;
+            }
+            self.catalog.upsert_package(meta, manifest.state)?;
+        }
+
+        Ok(IndexProgress {
+            package_id: pkg_id,
             state: manifest.state,
             indexed_doc_count: manifest.indexed_doc_count,
             next_resume_offset: manifest.next_resume_offset,
             total_entries: manifest.total_entries,
-        };
-        self.manifests.insert(pkg_id, manifest);
-        Ok(progress)
+        })
     }
 
     /// Executes at most ONE bounded batch (`batch_size` entries) of full-text indexing and checkpoints
@@ -252,7 +386,8 @@ impl SearchCoordinator {
     ) -> Result<IndexProgress, ArkError> {
         let meta = reader.metadata();
         let pkg_id = meta.package_id.clone();
-        let step = batch_size.clamp(1, 200);
+        let step = batch_size.clamp(1, 2000);
+        let _ = self.flush_active_session();
 
         let idx = self.ensure_package_index(meta)?;
         let mut manifest = self.manifests.get(&pkg_id).cloned().unwrap_or_else(|| {
@@ -416,6 +551,18 @@ impl SearchCoordinator {
 
     /// Removes one package's index and catalog metadata without touching any other package's index.
     pub fn remove_package_index(&mut self, package_id: &PackageId) -> Result<(), ArkError> {
+        let is_active = {
+            let guard = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|session| &session.package_id == package_id)
+        };
+        if is_active {
+            let _ = self.flush_active_session();
+        }
         let removed = self.package_indexes.remove(package_id);
         self.manifests.remove(package_id);
         self.catalog.remove_package(package_id)?;
