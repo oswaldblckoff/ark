@@ -91,6 +91,18 @@ pub struct BackgroundIndexJob {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiskBreakdown {
+    pub packages_bytes: u64,
+    pub indexes_bytes: u64,
+    pub staging_bytes: u64,
+    pub staging_file_count: usize,
+    pub vault_bytes: u64,
+    pub catalogs_bytes: u64,
+    pub total_bytes: u64,
+    pub in_cloud_sync_folder: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RandomArticleHit {
     pub package_id: PackageId,
     pub entry_path: String,
@@ -305,6 +317,87 @@ impl ArkEngine {
     /// and checkpoint offsets are durably flushed before pause, workspace switch, or exit.
     pub fn flush_background_indexing(&mut self) -> Result<(), ArkError> {
         self.search.flush_active_session()
+    }
+
+    fn walk_dir_bytes(path: &Path) -> u64 {
+        if !path.exists() {
+            return 0;
+        }
+        let mut total = 0u64;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    total = total.saturating_add(Self::walk_dir_bytes(&p));
+                } else if let Ok(meta) = p.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
+
+    /// Computes live disk usage per ARK data folder (`packages`, `indexes`, `staging`, `vault`, `catalogs`)
+    /// and detects whether the workspace resides inside a cloud-sync folder (e.g. OneDrive/Dropbox).
+    pub fn disk_breakdown(&self) -> WorkspaceDiskBreakdown {
+        let Some(root) = self.data_root.as_deref() else {
+            return WorkspaceDiskBreakdown {
+                packages_bytes: 0,
+                indexes_bytes: 0,
+                staging_bytes: 0,
+                staging_file_count: 0,
+                vault_bytes: 0,
+                catalogs_bytes: 0,
+                total_bytes: 0,
+                in_cloud_sync_folder: false,
+            };
+        };
+        let packages_bytes = Self::walk_dir_bytes(&root.join("packages"));
+        let indexes_bytes = Self::walk_dir_bytes(&root.join("indexes"));
+        let (staging_bytes, staging_file_count) = self
+            .installer
+            .as_ref()
+            .map(PackageInstaller::staging_usage)
+            .unwrap_or((0, 0));
+        let vault_bytes = Self::walk_dir_bytes(&root.join("vault"));
+        let catalogs_bytes = Self::walk_dir_bytes(&root.join("catalogs"));
+        let total_bytes = packages_bytes
+            .saturating_add(indexes_bytes)
+            .saturating_add(staging_bytes)
+            .saturating_add(vault_bytes)
+            .saturating_add(catalogs_bytes);
+        let root_low = root.to_string_lossy().to_ascii_lowercase();
+        let in_cloud_sync_folder = root_low.contains("onedrive")
+            || root_low.contains("dropbox")
+            || root_low.contains("icloud")
+            || root_low.contains("google drive");
+
+        WorkspaceDiskBreakdown {
+            packages_bytes,
+            indexes_bytes,
+            staging_bytes,
+            staging_file_count,
+            vault_bytes,
+            catalogs_bytes,
+            total_bytes,
+            in_cloud_sync_folder,
+        }
+    }
+
+    /// Purges all leftover partial downloads inside `staging/`, returning `(freed_bytes, removed_files)`.
+    pub fn clear_staging_cache(&self) -> Result<(u64, usize), ArkError> {
+        match self.installer {
+            Some(ref inst) => inst.clear_all_staging(),
+            None => Ok((0, 0)),
+        }
+    }
+
+    /// Clears all `.arkidx` indexes so background indexing rebuilds fresh compact v2 indexes,
+    /// immediately keeping personal Vault notes indexed and searchable.
+    pub fn rebuild_compact_indexes(&mut self) -> Result<(u64, usize), ArkError> {
+        let res = self.search.clear_all_indexes()?;
+        let _ = self.refresh_vault_reader_and_index();
+        Ok(res)
     }
 
     fn sanitize_config_key(key: &str) -> Result<String, ArkError> {

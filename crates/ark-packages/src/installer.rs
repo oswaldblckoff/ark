@@ -208,6 +208,51 @@ impl PackageInstaller {
         Ok(())
     }
 
+    fn dir_size_and_files(path: &Path) -> (u64, usize) {
+        if !path.exists() {
+            return (0, 0);
+        }
+        let mut bytes = 0u64;
+        let mut files = 0usize;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let (b, f) = Self::dir_size_and_files(&p);
+                    bytes = bytes.saturating_add(b);
+                    files = files.saturating_add(f);
+                } else if let Ok(meta) = p.metadata() {
+                    bytes = bytes.saturating_add(meta.len());
+                    files = files.saturating_add(1);
+                }
+            }
+        }
+        (bytes, files)
+    }
+
+    /// Returns `(total_bytes, file_count)` currently occupied by partial downloads in `staging/`.
+    pub fn staging_usage(&self) -> (u64, usize) {
+        Self::dir_size_and_files(&self.staging_root)
+    }
+
+    /// Purges all leftover partial downloads and journals inside `staging/`, returning
+    /// `(freed_bytes, removed_file_count)`.
+    pub fn clear_all_staging(&self) -> Result<(u64, usize), ArkError> {
+        let (bytes, files) = self.staging_usage();
+        if self.staging_root.exists() {
+            for entry in fs::read_dir(&self.staging_root)? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.is_dir() {
+                    fs::remove_dir_all(p)?;
+                } else {
+                    fs::remove_file(p)?;
+                }
+            }
+        }
+        Ok((bytes, files))
+    }
+
     /// Removes any staged partial download directory (`.part` + `tx.json`) for `package_id`.
     pub fn abort_staging_for_package(&self, package_id: &PackageId) -> Result<bool, ArkError> {
         if !self.staging_root.exists() {
@@ -789,5 +834,27 @@ mod tests {
 
         assert!(outcome.is_ok(), "HTTPS fetch must never panic on TLS setup");
         assert!(outcome.expect("no panic").is_err());
+    }
+
+    #[test]
+    fn staging_usage_and_clear_all_purges_leftover_partials() {
+        let tmp = std::env::temp_dir().join("ark_installer_clear_staging_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let installer = PackageInstaller::new(&tmp).expect("create installer");
+        let stale_dir = tmp.join("staging").join("stale.pkg@1.0");
+        fs::create_dir_all(&stale_dir).expect("mkdir stale");
+        fs::write(stale_dir.join("payload.part"), vec![7u8; 4096]).expect("write part");
+        fs::write(stale_dir.join("tx.json"), b"{}").expect("write tx");
+
+        let (used, files) = installer.staging_usage();
+        assert_eq!(used, 4098);
+        assert_eq!(files, 2);
+
+        let (freed, removed) = installer.clear_all_staging().expect("clear staging");
+        assert_eq!(freed, 4098);
+        assert_eq!(removed, 2);
+        assert_eq!(installer.staging_usage(), (0, 0));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

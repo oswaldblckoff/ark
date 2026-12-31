@@ -563,4 +563,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_root);
     }
+
+    #[test]
+    fn compact_v2_schema_evicts_obsolete_v1_index_and_clears_cleanly() {
+        let tmp_root = std::env::temp_dir().join("ark_search_v032_compact_evict_test");
+        let _ = fs::remove_dir_all(&tmp_root);
+        let old_dir = tmp_root.join("indexes").join("legacy.v1.arkidx");
+        fs::create_dir_all(old_dir.join("tantivy")).expect("mkdir old");
+        fs::write(old_dir.join("tantivy").join("big.store"), vec![1u8; 2048]).expect("write store");
+        fs::write(
+            old_dir.join(ARKIDX_MANIFEST_FILE),
+            r#"{"schema_version":1,"package_id":"ark:pkg:legacy.v1","engine":"tantivy-0.27","analyzer_profile":"ark_multilingual_v1","state":"ready","indexed_doc_count":1,"total_entries":1,"next_resume_offset":1,"source_archive_bytes":100}"#,
+        )
+        .expect("write v1 manifest");
+
+        let mut coord = SearchCoordinator::open_persistent(&tmp_root).expect("open coord");
+        assert!(
+            !old_dir.exists(),
+            "obsolete v1 .arkidx directory must be evicted on open"
+        );
+        assert_eq!(coord.indexed_package_count(), 0);
+
+        // Index a fresh v2 package and verify clear_all_indexes frees disk space cleanly.
+        let src_dir = tmp_root.join("docs");
+        fs::create_dir_all(&src_dir).expect("mkdir docs");
+        fs::write(src_dir.join("note.md"), "# Water\nClean drinking water.").expect("write doc");
+        let pkg = PackageId::parse("ark.v2.compact").expect("pkg");
+        let reader = MarkdownPackageReader::open_path(pkg, &src_dir).expect("open md");
+        coord
+            .index_package_incremental(&reader, 10, || false)
+            .expect("index v2");
+        assert_eq!(coord.indexed_package_count(), 1);
+
+        let (freed, removed) = coord.clear_all_indexes().expect("clear all");
+        assert_eq!(removed, 1);
+        assert!(freed > 0);
+        assert_eq!(coord.indexed_package_count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }

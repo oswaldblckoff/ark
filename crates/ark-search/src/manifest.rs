@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use ark_types::{ArkError, PackageId};
 use serde::{Deserialize, Serialize};
 
-pub const ARKIDX_SCHEMA_VERSION: u32 = 1;
+pub const ARKIDX_SCHEMA_VERSION: u32 = 2;
 pub const ARKIDX_MANIFEST_FILE: &str = "arkidx.manifest.json";
 pub const ARKIDX_TANTIVY_SUBDIR: &str = "tantivy";
 pub const ARK_ANALYZER_NAME: &str = "ark_multilingual_v1";
