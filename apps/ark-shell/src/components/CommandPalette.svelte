@@ -511,7 +511,7 @@
           bind:value={query}
           oninput={onInput}
           onkeydown={handleKey}
-          placeholder="Search encyclopaedias & notes, compute '150 psi to bar' / '2^16', or type ':split', ':theme'…"
+          placeholder="Search (&quot;phrase&quot;, -exclude, pkg:wiki), compute '150 psi to bar', or type ':split', ':theme'…"
         />
         <kbd>ESC</kbd>
       </div>
