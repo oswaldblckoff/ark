@@ -1,0 +1,54 @@
+# Changelog
+
+All notable released changes to **ARK** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`) for the unified application and all 14 workspace Rust crates, paired with independent integer schema contracts for portable user data (`ark-workspace.json`, SQLite `PRAGMA user_version`, `.arkmicro`, and Porter bundles).
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-30
+
+### Added
+- Zero-index `O(log N)` OpenZIM binary title/redirect search (`ZimPackageReader::search_titles_fast`) fused directly into `ArkEngine::search` with live lead-paragraph previews, making multi-million-article `.zim` archives searchable at `0 ms` before full-text indexing completes.
+- Gentle non-blocking background Tantivy full-text indexer (`step_background_indexing`, auto-pausing in `Eco` mode) and automatic startup remounting of persisted `indexes/*.arkidx` full-text indexes.
+- Pure Rust zero-dependency Mapbox Vector Tile (MVT v2.1 Protobuf) geometry decoder (`ark-maps::mvt`) rendering street grids, highways, rivers, parks, building footprints, and collision-checked city labels from `.pmtiles` archives in Offline Maps.
+- Markdown `#tag` and YAML frontmatter `tags:` parser (`extract_markdown_tags`), automatic `#tag` topic hub clustering in the Knowledge Graph, and 1-click `#tag` filter chips in Personal Vault.
+- Automatic reading progress persistence (`reading_progress` table), **Continue Reading** shelf on the Home Bridge, and live inline yellow highlighter markers rendered directly inside Reader article bodies.
+- Global **Quick Capture** modal (`Alt+Q`, System Tray, Context Menu, `:capture`) appending timestamped thoughts to today's Daily Log (`notes/daily/YYYY-MM-DD.md`) or standalone Inbox notes, plus 1-click `+ Card` vocabulary flashcard creation inside Reader Inline Lookup.
+- Dynamic `import()` view code-splitting in `ViewRenderer.svelte`, cutting initial cold-start frontend JS bundle size by over 70%.
+
+## [0.1.5] - 2026-12-30
+
+### Added
+- True mobile & narrow-viewport (`< 760px`) adaptive UX: single-pane auto-collapse, thumb-friendly bottom navigation bar with slide-up `More` modules sheet, compact mobile top bar, and slide-over overlay drawers across Library, Vault, Offline Maps, Reader, and Settings.
+- Custom native-feel ARK Context Menu (`ContextMenu.svelte`) for desktop right-click and mobile/touch long-press (`460 ms`) across editable inputs, Markdown notes, selected text quotes, tabs, documents, and links.
+- Native OS System Tray integration using the dedicated `assets/logo/tray-icon.png` silhouette with quick search, new note, power mode switching, and `Minimize to System Tray on Close`.
+- Interactive Global Keyboard Shortcuts recorder (9 customizable bindings with conflict detection), Form Factor selector (`Auto`, `Desktop`, `Mobile`), and Tray/Context Menu controls in Settings.
+- Knowledge Graph visual declutter controls (`Smart Titles` anti-overlap culling, `Dots Only` constellation view, `All Titles`, duplicate 1-link topic tag collapsing, node size, cluster spacing, and up to 500 visible nodes).
+- Expanded seed mirror catalog (`default-mirrors.json` generation 5) to 26 verified packages, OS-safe user data directories, and manual two-channel updater (`Check for Major Updates` & `Update Mirrors`).
+- Unified lockstep SemVer & independent data-schema contract system (`ark-types::version`, `ark-workspace.json` portable schema guard, SQLite `PRAGMA user_version` validation, compile-time Git SHA & channel telemetry, and `scripts/version.mjs`).
+- Unified Vault Markdown Studio (`Edit | Split | Read` live preview, formatting toolbar, `[[WikiLink]]` picker, auto-save, `Ctrl+S`, word count, and clickable backlinks).
+- Native OS folder & file browse dialogs (`Browse…`) across Portable Workspace Settings, Library, Offline Maps, and ARK Porter.
+- Real offline Text-to-Speech (TTS) article & selection reader, inline cross-archive `Lookup`, and global `Bookmarks & Highlights` tab in Library and Home.
+- Interactive Offline Course Player & Quiz Grader in ARK Learn with two built-in starter courses, inline flashcard editing, and keyboard FSRS shortcuts (`Space`, `1`–`4`).
+- Offline continental basemap silhouette, `.pmtiles` coverage bounding-box overlays, and click-to-pin placement in Offline Maps.
+
+### Fixed
+- Persisted `Eco` (Battery), `Balanced`, `Performance`, and `Custom` power modes in portable `config/resource-budget.json` across restarts and workspace switches.
+- Fixed Knowledge Graph search input auto-populating a single hub title and blocking Full Graph overview across all installed documents, and auto-enriched mounted archives on boot.
+- Fixed `Ctrl+K` / `Ctrl+P` Command Palette and Console `search` IPC parameter mismatch (`text`) restoring instant global search.
+- Fixed ARK Porter search-index checkbox reactivity in the storage budget bar.
+
+## [0.1.0] - 2026-12-29
+
+### Added
+- Portable external workspace directory support (`workspace-pointer.json`), nested Vault folders, and Recycle Bin recovery.
+- Live streaming package download progress with speed, ETA, SHA-256 verification, automatic mirror failover, and HTTP `206` pause/resume.
+- Standalone Offline Maps (`MapsView`) for `.pmtiles` v3 archives and spring-physics Knowledge Graph companion tab in Library.
+- Pointer-driven tiling tab reordering, split-edge docking, floating inner windows, and 6 tactile Lottie state animations.
+
+## [0.1.0-alpha.1] - 2026-12-27
+
+### Added
+- Initial 14-crate Rust workspace (`ark-types`, `ark-micro`, `ark-vfs`, `ark-formats`, `ark-packages`, `ark-search`, `ark-graph`, `ark-maps`, `ark-vault`, `ark-learn`, `ark-toolbox`, `ark-porter`, `ark-core`, `ark-shell`).
+- Zero-copy `.zim`, `.epub`, `.pdf`, `.pmtiles`, and Markdown readers with Tantivy + SQLite WAL hybrid RRF search and `#![no_std]` ESP32 `.arkmicro` compilation.

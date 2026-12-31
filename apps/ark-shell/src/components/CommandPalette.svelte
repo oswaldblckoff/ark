@@ -9,6 +9,7 @@
     open: boolean;
     motionTier: MotionTier;
     onClose: () => void;
+    onOpenQuickCapture?: () => void;
     onSetResourceMode: (mode: ResourceMode) => void;
     onRefreshEngine: () => void;
   }
@@ -17,6 +18,7 @@
     open,
     motionTier,
     onClose,
+    onOpenQuickCapture,
     onSetResourceMode,
     onRefreshEngine,
   }: Props = $props();
@@ -33,9 +35,93 @@
   let selectedIdx = $state(0);
   let searchHits = $state<FusedSearchResult[]>([]);
   let instantAnswer = $state<{ label: string; value: string; detail?: string } | null>(null);
+  let isSearching = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let evalTimer: ReturnType<typeof setTimeout> | null = null;
+  let evalSeq = 0;
 
   const COMMANDS: CommandAction[] = [
+    {
+      id: ":library",
+      label: "Open Library & Full-Text Search",
+      hint: "Books, ZIM wikis & PDFs",
+      icon: "nav-library",
+      run: (split) =>
+        workspaceStore.openView("library", {
+          subTab: "documents",
+          ...(split ? { inSplit: "row" } : {}),
+        }),
+    },
+    {
+      id: ":graph",
+      label: "Open Living Knowledge Graph",
+      hint: "Library · Spring-physics graph",
+      icon: "nav-atlas",
+      run: (split) =>
+        workspaceStore.openView("library", {
+          subTab: "graph",
+          ...(split ? { inSplit: "row" } : {}),
+        }),
+    },
+    {
+      id: ":capture",
+      label: "Quick Capture Thought (Daily Log / Inbox)",
+      hint: themeStore.config.shortcuts.quickCapture,
+      icon: "ui-plus",
+      run: () => {
+        if (onOpenQuickCapture) onOpenQuickCapture();
+        else workspaceStore.openView("vault");
+      },
+    },
+    {
+      id: ":new note",
+      label: "Open Vault & Write Markdown Note",
+      hint: "Personal Vault",
+      icon: "src-note",
+      run: (split) => workspaceStore.openView("vault", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":maps",
+      label: "Open Standalone Offline Maps",
+      hint: "PMTiles v3 & geo pins",
+      icon: "map-layers",
+      run: (split) => workspaceStore.openView("atlas", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":learn",
+      label: "Open ARK Learn (FSRS Flashcards & Courses)",
+      hint: "Spaced repetition & quizzes",
+      icon: "nav-learn",
+      run: (split) => workspaceStore.openView("learn", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":toolbox",
+      label: "Open Mini-Apps Toolbox",
+      hint: "Calc, units, crypto & reference",
+      icon: "nav-toolbox",
+      run: (split) => workspaceStore.openView("toolbox", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":catalog",
+      label: "Open Catalog & Mirror Downloads",
+      hint: "Download Wikipedia, docs & maps",
+      icon: "nav-packages",
+      run: (split) => workspaceStore.openView("packages", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":porter",
+      label: "ARK Porter · Transfer Bundle",
+      hint: "USB / Wi-Fi / ESP32",
+      icon: "nav-porter",
+      run: (split) => workspaceStore.openView("porter", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":settings",
+      label: "Open Settings & Portable Folder",
+      hint: "Themes, reading & storage folder",
+      icon: "nav-settings",
+      run: (split) => workspaceStore.openView("settings", split ? { inSplit: "row" } : {}),
+    },
     {
       id: ":split v",
       label: "Split Active Tile Right",
@@ -63,27 +149,6 @@
       hint: "Shift+Enter to split",
       icon: "tool-cyber",
       run: (split) => workspaceStore.openView("console", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":new note",
-      label: "Create Personal Markdown Note",
-      hint: "Personal Vault",
-      icon: "src-note",
-      run: (split) => workspaceStore.openView("vault", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":atlas",
-      label: "Explore Hybrid Knowledge Graph & Maps",
-      hint: "Atlas Mode",
-      icon: "nav-atlas",
-      run: (split) => workspaceStore.openView("atlas", split ? { inSplit: "row" } : {}),
-    },
-    {
-      id: ":porter",
-      label: "ARK Porter · Transfer App & Knowledge Bundle",
-      hint: "USB / Wi-Fi QR / ESP32",
-      icon: "nav-porter",
-      run: (split) => workspaceStore.openView("porter", split ? { inSplit: "row" } : {}),
     },
     {
       id: ":profile operator",
@@ -120,6 +185,45 @@
       icon: "mode-performance",
       run: () => onSetResourceMode("performance"),
     },
+    {
+      id: ":layout mobile",
+      label: "Switch Form Factor → Mobile Compact UX",
+      hint: "Bottom bar & drawers",
+      icon: "dev-mobile",
+      run: () => themeStore.setLayoutMode("mobile"),
+    },
+    {
+      id: ":layout desktop",
+      label: "Switch Form Factor → Desktop Tiling",
+      hint: "Split panes & Waybar",
+      icon: "dev-desktop",
+      run: () => themeStore.setLayoutMode("desktop"),
+    },
+    {
+      id: ":layout auto",
+      label: "Switch Form Factor → Auto Responsive (< 760px)",
+      hint: "Default",
+      icon: "dev-mobile",
+      run: () => themeStore.setLayoutMode("auto"),
+    },
+    {
+      id: ":tray",
+      label: "Hide ARK Window to System Tray",
+      hint: "Background ready",
+      icon: "ui-minus",
+      run: () => {
+        void invoke("hide_to_system_tray").catch(() => {});
+      },
+    },
+    {
+      id: ":quit",
+      label: "Quit ARK Completely",
+      hint: "Exit application",
+      icon: "ui-close",
+      run: () => {
+        void invoke("quit_ark_app").catch(() => {});
+      },
+    },
     ...BUILTIN_THEMES.map((t) => ({
       id: `:theme ${t.id}`,
       label: `Theme → ${t.name}`,
@@ -149,10 +253,12 @@
   });
 
   async function evaluateLiveInput(raw: string) {
+    const seq = ++evalSeq;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith(":") || trimmed.startsWith(">")) {
       instantAnswer = null;
       searchHits = [];
+      isSearching = false;
       return;
     }
 
@@ -165,12 +271,13 @@
           fromUnit: unitMatch[2],
           toUnit: unitMatch[3],
         });
+        if (seq !== evalSeq) return;
         instantAnswer = {
           label: `Unit Conversion (${res.category})`,
           value: res.formatted,
         };
       } catch {
-        instantAnswer = null;
+        if (seq === evalSeq) instantAnswer = null;
       }
     } else if (/[0-9]/.test(trimmed) && /^[0-9a-fxob+\-*/^().%\sA-Za-z_]+$/.test(trimmed) && /[+\-*/^()]|^0[xbo]/i.test(trimmed)) {
       try {
@@ -178,43 +285,60 @@
           "eval_scientific_calc",
           { expression: trimmed },
         );
+        if (seq !== evalSeq) return;
         instantAnswer = {
           label: "Scientific Calculator",
           value: calc.formatted,
           detail: calc.hex_int ?? undefined,
         };
       } catch {
-        instantAnswer = null;
+        if (seq === evalSeq) instantAnswer = null;
       }
     } else {
       instantAnswer = null;
     }
 
     // 2. Hybrid RRF Search across all knowledge bases & Vault
+    isSearching = true;
     try {
-      searchHits = await invoke<FusedSearchResult[]>("search_knowledge", {
-        queryText: trimmed,
+      const hits = await invoke<FusedSearchResult[]>("search_knowledge", {
+        text: trimmed,
         mode: "hybrid",
-        limit: 10,
+        limit: 12,
       });
+      if (seq === evalSeq) searchHits = hits;
     } catch {
-      searchHits = [];
+      if (seq === evalSeq) searchHits = [];
+    } finally {
+      if (seq === evalSeq) isSearching = false;
     }
   }
 
   $effect(() => {
     if (open) {
+      if (evalTimer) {
+        clearTimeout(evalTimer);
+        evalTimer = null;
+      }
+      evalSeq += 1;
       query = "";
       selectedIdx = 0;
       instantAnswer = null;
       searchHits = [];
+      isSearching = false;
       queueMicrotask(() => inputEl?.focus());
     }
   });
 
   function onInput() {
     selectedIdx = 0;
-    void evaluateLiveInput(query);
+    if (evalTimer) clearTimeout(evalTimer);
+    const snapshotQuery = query;
+    if (!snapshotQuery.trim() || snapshotQuery.trimStart().startsWith(":") || snapshotQuery.trimStart().startsWith(">")) {
+      void evaluateLiveInput(snapshotQuery);
+      return;
+    }
+    evalTimer = setTimeout(() => void evaluateLiveInput(snapshotQuery), 90);
   }
 
   async function executeSelection(inSplit = false) {
@@ -347,7 +471,18 @@
               </div>
             </button>
           {/each}
+        {:else if !isCommandMode && query.trim().length > 0 && filteredCommands.length === 0}
+          <div class="empty-palette">
+            {isSearching
+              ? "Searching mounted archives & notes…"
+              : `No documents or commands matched "${query.trim()}". Press ':' to browse commands.`}
+          </div>
         {:else}
+          {#if !isCommandMode && query.trim().length > 0 && !instantAnswer}
+            <div class="empty-palette" style="padding:6px 10px 2px">
+              No exact document matches for "{query.trim()}" — matching commands below:
+            </div>
+          {/if}
           <div class="group-title">
             {isCommandMode ? "ARK Commands" : "Quick Actions & Commands (Prefix with ':' for full list)"}
           </div>
@@ -433,6 +568,11 @@
     color: var(--ark-ink-muted);
     padding: 6px 9px 3px;
   }
+  .empty-palette {
+    padding: 14px 12px;
+    font-size: 12.5px;
+    color: var(--ark-ink-muted);
+  }
   .item {
     width: 100%;
     text-align: left;
@@ -491,5 +631,13 @@
     background: color-mix(in srgb, var(--ark-accent) 18%, transparent);
     padding: 0 2px;
     border-radius: 3px;
+  }
+  @media (max-width: 760px) {
+    .overlay {
+      padding-top: 10px;
+    }
+    .palette {
+      width: calc(100% - 14px);
+    }
   }
 </style>

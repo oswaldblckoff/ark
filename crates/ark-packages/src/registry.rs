@@ -476,12 +476,12 @@ mod tests {
             "file:///E:/offline-usb/devdocs_en_rust.zim"
         );
 
-        // Import generation 5 update and verify custom mirror survives feed refresh
-        // while zombie packages absent from generation 5 are cleanly pruned.
-        let gen5 = r#"{
+        // Import generation 6 update and verify custom mirror survives feed refresh
+        // while zombie packages absent from generation 6 are cleanly pruned.
+        let gen6 = r#"{
             "feed_id": "ark.official.seed",
             "feed_name": "ARK Curated Open Knowledge Mirrors",
-            "generation": 5,
+            "generation": 6,
             "updated_at": "2026-12-30T00:00:00Z",
             "packages": [{
                 "schema_version": 1,
@@ -508,18 +508,18 @@ mod tests {
             }]
         }"#;
         store
-            .import_feed_json(gen5, None)
-            .expect("gen 5 feed imports");
+            .import_feed_json(gen6, None)
+            .expect("gen 6 feed imports");
 
-        let after_gen5 = store.list_packages(None).expect("list all");
-        assert_eq!(after_gen5.len(), 1, "zombie packages must be pruned");
-        let updated_rust = &after_gen5[0];
+        let after_gen6 = store.list_packages(None).expect("list all");
+        assert_eq!(after_gen6.len(), 1, "zombie packages must be pruned");
+        let updated_rust = &after_gen6[0];
         assert_eq!(updated_rust.package_id, devdocs);
         assert_eq!(updated_rust.version, "2026-11");
         assert_eq!(updated_rust.mirrors.len(), 2);
 
-        // Attempting to replay older generation 4 must fail with rollback protection!
-        let replay_gen4 = default_seed_feed_json();
-        assert!(store.import_feed_json(replay_gen4, None).is_err());
+        // Attempting to replay older seed generation 5 must fail with rollback protection!
+        let replay_gen5 = default_seed_feed_json();
+        assert!(store.import_feed_json(replay_gen5, None).is_err());
     }
 }

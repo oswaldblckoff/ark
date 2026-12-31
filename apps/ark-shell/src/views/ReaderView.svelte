@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
@@ -7,9 +8,11 @@
     BacklinkRecord,
     EntrySummary,
     ExtractedDocLink,
+    FusedSearchResult,
     MotionTier,
     NormalizedDocument,
     ReaderFontFamily,
+    ReadingProgressRecord,
     SavedNoteSummary,
     TileTab,
   } from "../lib/types";
@@ -30,7 +33,79 @@
 
   let showConnections = $state(true);
   let showTypography = $state(false);
+  let typoWrapEl = $state<HTMLDivElement | null>(null);
   let toast = $state<string | null>(null);
+
+  // Real Offline Speech Synthesis (TTS) & Cross-Lookup state
+  let isSpeaking = $state(false);
+  let showLookupModal = $state(false);
+  let lookupTerm = $state("");
+  let lookupHits = $state<FusedSearchResult[]>([]);
+  let lookupLoading = $state(false);
+
+  const activeBookmark = $derived(annotations.find((a) => a.kind === "bookmark") ?? null);
+
+  function stopSpeech() {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    isSpeaking = false;
+  }
+
+  onDestroy(() => {
+    stopSpeech();
+  });
+
+  function speakTextOffline(rawText: string) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      notify("System offline speech synthesis is unavailable on this WebView.");
+      return;
+    }
+    const clean = rawText.replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(clean.slice(0, 12000));
+    utter.onend = () => {
+      isSpeaking = false;
+    };
+    utter.onerror = () => {
+      isSpeaking = false;
+    };
+    isSpeaking = true;
+    window.speechSynthesis.speak(utter);
+    menuPos = null;
+    notify("Reading aloud offline…");
+  }
+
+  function toggleReadArticleAloud() {
+    if (isSpeaking) {
+      stopSpeech();
+      notify("Stopped reading aloud");
+      return;
+    }
+    const bodyText = articleEl?.querySelector(".prose")?.textContent ?? doc?.title ?? "";
+    speakTextOffline(bodyText);
+  }
+
+  async function runInlineLookup(termOverride?: string) {
+    const term = (termOverride ?? selectionQuote).trim();
+    if (!term) return;
+    lookupTerm = term;
+    showLookupModal = true;
+    lookupLoading = true;
+    menuPos = null;
+    try {
+      lookupHits = await invoke<FusedSearchResult[]>("search_knowledge", {
+        text: term,
+        mode: "hybrid",
+        limit: 8,
+      });
+    } catch {
+      lookupHits = [];
+    } finally {
+      lookupLoading = false;
+    }
+  }
 
   // Floating text-selection menu state
   let selectionQuote = $state("");
@@ -48,15 +123,102 @@
   let findIndex = $state(0);
   let findInputEl = $state<HTMLInputElement | null>(null);
   let rawHtmlBase = "";
+  let scrollProgressPct = $state(0);
+  let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let restoringScroll = false;
+
+  /** Marks every saved Highlight quote directly inside the rendered article DOM like a real book highlighter! */
+  function applyInlineSavedHighlights() {
+    if (!articleEl || !doc || findQuery.trim()) return;
+    const htmlHost = articleEl.querySelector(".doc-html");
+    if (!htmlHost) return;
+    htmlHost.innerHTML = rawHtmlBase || doc.safe_html;
+
+    const quotes = annotations
+      .filter((a) => a.kind === "highlight" && a.selected_quote && a.selected_quote.trim().length >= 3)
+      .map((a) => a.selected_quote!.trim());
+    if (quotes.length === 0) return;
+
+    const walker = document.createTreeWalker(htmlHost, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let cur: Node | null = walker.nextNode();
+    while (cur) {
+      if (cur.nodeType === Node.TEXT_NODE && cur.nodeValue && cur.nodeValue.trim().length >= 3) {
+        textNodes.push(cur as Text);
+      }
+      cur = walker.nextNode();
+    }
+
+    for (const quote of quotes) {
+      const snippet = quote.length > 140 ? quote.slice(0, 140) : quote;
+      const lowerNeedle = snippet.toLowerCase();
+      for (let i = 0; i < textNodes.length; i += 1) {
+        const tn = textNodes[i];
+        if (!tn.isConnected) continue;
+        const val = tn.nodeValue ?? "";
+        const idx = val.toLowerCase().indexOf(lowerNeedle);
+        if (idx === -1) continue;
+
+        const frag = document.createDocumentFragment();
+        if (idx > 0) frag.appendChild(document.createTextNode(val.slice(0, idx)));
+        const mark = document.createElement("mark");
+        mark.className = "ark-saved-highlight";
+        mark.textContent = val.slice(idx, idx + snippet.length);
+        frag.appendChild(mark);
+        if (idx + snippet.length < val.length) {
+          frag.appendChild(document.createTextNode(val.slice(idx + snippet.length)));
+        }
+        tn.parentNode?.replaceChild(frag, tn);
+        break;
+      }
+    }
+  }
+
+  function handleArticleScroll() {
+    if (!articleEl || !doc || restoringScroll) return;
+    const maxScroll = Math.max(1, articleEl.scrollHeight - articleEl.clientHeight);
+    const ratio = Math.min(1, Math.max(0, articleEl.scrollTop / maxScroll));
+    scrollProgressPct = Math.round(ratio * 100);
+
+    if (progressSaveTimer) clearTimeout(progressSaveTimer);
+    if (ratio < 0.015 && scrollProgressPct === 0) return;
+
+    const pkgId = doc.package_id;
+    const entryPath = doc.entry_path;
+    const title = doc.title;
+    progressSaveTimer = setTimeout(() => {
+      void invoke("save_reading_progress_cmd", {
+        packageId: pkgId,
+        entryPath,
+        title,
+        scrollRatio: Number(ratio.toFixed(4)),
+        headingAnchor: null,
+      }).catch(() => {});
+    }, 450);
+  }
+
+  async function saveLookupHitAsFlashcard(term: string, hit: FusedSearchResult) {
+    const cleanDef = hit.snippet.replace(/<\/?b>/gi, "").trim();
+    try {
+      await invoke("create_flashcard", {
+        deckName: "Vocabulary & Lookup",
+        frontPrompt: term,
+        backAnswer: `${cleanDef} (${hit.title})`,
+        sourcePackageId: hit.package_id,
+        sourceEntryPath: hit.entry_path,
+        sourceQuote: cleanDef.slice(0, 260),
+      });
+      await onRefreshEngine();
+      notify(`Saved "${term}" to Vocabulary & Lookup deck`);
+    } catch (err) {
+      notify(String(err));
+    }
+  }
 
   function clearFindHighlights() {
-    if (!articleEl) return;
-    const htmlHost = articleEl.querySelector(".doc-html");
-    if (htmlHost && rawHtmlBase) {
-      htmlHost.innerHTML = rawHtmlBase;
-    }
     findCount = 0;
     findIndex = 0;
+    applyInlineSavedHighlights();
   }
 
   function applyFindHighlights(queryStr: string, jumpIdx = 0) {
@@ -152,12 +314,23 @@
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         openFindBar();
-      } else if (e.key === "Escape" && findOpen) {
-        closeFindBar();
+      } else if (e.key === "Escape") {
+        if (findOpen) closeFindBar();
+        if (showTypography) showTypography = false;
+        if (showLookupModal) showLookupModal = false;
+      }
+    };
+    const onDocDown = (e: MouseEvent) => {
+      if (showTypography && typoWrapEl && !typoWrapEl.contains(e.target as Node)) {
+        showTypography = false;
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDocDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDocDown);
+    };
   });
 
   function notify(msg: string) {
@@ -168,6 +341,8 @@
   }
 
   async function loadCurrentDocument(pkgId: string, entryPath: string) {
+    stopSpeech();
+    showLookupModal = false;
     loadError = null;
     try {
       const loaded = await invoke<NormalizedDocument>("open_package_document", {
@@ -180,12 +355,37 @@
       findIndex = 0;
       workspaceStore.updateTabTitle(tab.id, loaded.title);
 
-      annotations = await invoke<AnnotationRecord[]>("list_document_annotations", {
-        packageId: loaded.package_id,
-        entryPath: loaded.entry_path,
-      });
-      backlinks = await invoke<BacklinkRecord[]>("get_vault_backlinks", {
-        targetRef: loaded.title,
+      const [annList, blList, savedProg] = await Promise.all([
+        invoke<AnnotationRecord[]>("list_document_annotations", {
+          packageId: loaded.package_id,
+          entryPath: loaded.entry_path,
+        }),
+        invoke<BacklinkRecord[]>("get_vault_backlinks", {
+          targetRef: loaded.title,
+        }),
+        invoke<ReadingProgressRecord | null>("get_reading_progress_cmd", {
+          packageId: loaded.package_id,
+          entryPath: loaded.entry_path,
+        }).catch(() => null),
+      ]);
+      annotations = annList;
+      backlinks = blList;
+
+      queueMicrotask(() => {
+        applyInlineSavedHighlights();
+        if (!articleEl) return;
+        if (savedProg && savedProg.scroll_ratio > 0.03) {
+          restoringScroll = true;
+          const maxScroll = Math.max(0, articleEl.scrollHeight - articleEl.clientHeight);
+          articleEl.scrollTop = Math.round(maxScroll * savedProg.scroll_ratio);
+          scrollProgressPct = Math.round(savedProg.scroll_ratio * 100);
+          setTimeout(() => {
+            restoringScroll = false;
+          }, 120);
+        } else {
+          articleEl.scrollTop = 0;
+          scrollProgressPct = 0;
+        }
       });
     } catch (err) {
       loadError = String(err);
@@ -219,6 +419,30 @@
     };
   }
 
+  async function toggleBookmark() {
+    if (!doc) return;
+    if (activeBookmark) {
+      await removeAnnotation(activeBookmark.annotation_id);
+      notify("Removed bookmark");
+      return;
+    }
+    await addHighlight("bookmark");
+  }
+
+  async function removeAnnotation(annotationId: number) {
+    if (!doc) return;
+    try {
+      await invoke("delete_document_annotation", { annotationId });
+      annotations = await invoke<AnnotationRecord[]>("list_document_annotations", {
+        packageId: doc.package_id,
+        entryPath: doc.entry_path,
+      });
+      queueMicrotask(() => applyInlineSavedHighlights());
+    } catch (err) {
+      notify(String(err));
+    }
+  }
+
   async function addHighlight(kind: "highlight" | "bookmark") {
     if (!doc) return;
     try {
@@ -233,6 +457,7 @@
         packageId: doc.package_id,
         entryPath: doc.entry_path,
       });
+      queueMicrotask(() => applyInlineSavedHighlights());
       menuPos = null;
       window.getSelection()?.removeAllRanges();
       notify(kind === "bookmark" ? "Bookmarked article" : "Saved highlight");
@@ -535,7 +760,21 @@
         <ArkIcon name="act-search" size={15} {motionTier} />
       </button>
 
-      <button type="button" title="Bookmark Article" onclick={() => addHighlight("bookmark")}>
+      <button
+        type="button"
+        class={[isSpeaking && "active-btn"]}
+        title={isSpeaking ? "Stop Reading Aloud" : "Read Article Aloud (Offline Voice)"}
+        onclick={toggleReadArticleAloud}
+      >
+        <ArkIcon name={isSpeaking ? "ui-close" : "act-play"} size={15} {motionTier} />
+      </button>
+
+      <button
+        type="button"
+        class={[activeBookmark !== null && "active-bookmark"]}
+        title={activeBookmark ? "Remove Bookmark" : "Bookmark Article"}
+        onclick={toggleBookmark}
+      >
         <ArkIcon name="act-bookmark" size={15} {motionTier} />
       </button>
 
@@ -554,7 +793,7 @@
         </button>
       {/if}
 
-      <div class="typo-wrap">
+      <div bind:this={typoWrapEl} class="typo-wrap">
         <button
           type="button"
           title="Typography & Reading Comfort"
@@ -645,12 +884,19 @@
     <div class="toast">{toast}</div>
   {/if}
 
+  {#if scrollProgressPct > 0}
+    <div class="reading-progress-track" title="{scrollProgressPct}% read">
+      <div class="reading-progress-fill" style="width: {scrollProgressPct}%"></div>
+    </div>
+  {/if}
+
   <div class="reader-body">
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <article
       bind:this={articleEl}
       class="prose-stage"
+      onscroll={handleArticleScroll}
       onmouseup={checkTextSelection}
       onclick={handleBodyClick}
     >
@@ -680,20 +926,77 @@
           <span class="slot-sep"></span>
           <button
             type="button"
-            class="future-slot"
-            title="Offline Translator plugin slot (v1.1 module)"
-            onclick={() => notify("Offline Translator module slot ready for v1.1 plugin")}
+            title="Cross-lookup selected phrase across all mounted dictionaries, wikis & notes"
+            onclick={() => void runInlineLookup()}
           >
-            Translate
+            <ArkIcon name="act-search" size={13} {motionTier} />
+            Lookup
           </button>
           <button
             type="button"
-            class="future-slot"
-            title="Offline TTS Voice Reader slot (v1.1 module)"
-            onclick={() => notify("Offline Voice TTS module slot ready for v1.1 plugin")}
+            title="Read selected text aloud using offline OS voice"
+            onclick={() => speakTextOffline(selectionQuote)}
           >
+            <ArkIcon name="act-play" size={13} {motionTier} />
             Speak
           </button>
+        </div>
+      {/if}
+
+      {#if showLookupModal}
+        <div class="inline-card-creator">
+          <div class="creator-head">
+            <strong>Cross-Archive Lookup · “{lookupTerm}”</strong>
+            <button type="button" onclick={() => (showLookupModal = false)}>
+              <ArkIcon name="ui-close" size={14} {motionTier} />
+            </button>
+          </div>
+          {#if lookupLoading}
+            <small style="color:var(--ark-ink-muted)">Searching dictionaries, wikis &amp; notes…</small>
+          {:else if lookupHits.length === 0}
+            <small style="color:var(--ark-ink-muted)">No other occurrences found in mounted packages.</small>
+          {:else}
+            <div class="lookup-hits">
+              {#each lookupHits as hit}
+                <div class="lookup-row">
+                  <div style="flex:1;min-width:0">
+                    <div style="display:flex;align-items:center;gap:6px">
+                      <strong>{hit.title}</strong>
+                      <span class="ark-mono" style="font-size:10.5px;color:var(--ark-ink-muted)">
+                        {hit.package_id.replace("ark:pkg:", "")}
+                      </span>
+                    </div>
+                    <div class="lookup-snip">{@html hit.snippet}</div>
+                  </div>
+                  <div style="display:flex;gap:5px;flex-shrink:0">
+                    <button
+                      type="button"
+                      class="ark-btn"
+                      style="font-size:11.5px;padding:4px 8px"
+                      title="Save definition to Vocabulary & Lookup FSRS deck"
+                      onclick={() => void saveLookupHitAsFlashcard(lookupTerm, hit)}
+                    >
+                      + Card
+                    </button>
+                    <button
+                      type="button"
+                      class="ark-btn"
+                      style="font-size:11.5px;padding:4px 9px"
+                      onclick={() =>
+                        workspaceStore.openDocument(
+                          hit.package_id,
+                          hit.entry_path,
+                          hit.title,
+                          themeStore.isMobile ? "current" : "split",
+                        )}
+                    >
+                      Open
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
 
@@ -727,7 +1030,12 @@
     </article>
 
     {#if showConnections && doc}
-      <aside class="conn-drawer">
+      {#if themeStore.isMobile}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="conn-backdrop" onclick={() => (showConnections = false)}></div>
+      {/if}
+      <aside class={["conn-drawer", themeStore.isMobile && "mobile-conn"]}>
         {#if doc.outline && doc.outline.length > 0}
           <div class="drawer-sec">
             <span class="sec-title">Outline</span>
@@ -737,7 +1045,10 @@
                   type="button"
                   class="toc-item"
                   style="padding-left: {Math.max(6, (h.level - 1) * 11)}px"
-                  onclick={() => scrollToAnchor(h.anchor)}
+                  onclick={() => {
+                    scrollToAnchor(h.anchor);
+                    if (themeStore.isMobile) showConnections = false;
+                  }}
                 >
                   {h.text}
                 </button>
@@ -797,7 +1108,17 @@
             <span class="sec-title">Highlights &amp; Bookmarks ({annotations.length})</span>
             {#each annotations as ann}
               <div class="ann-item">
-                <small class="ark-mono" style="text-transform:uppercase">{ann.kind}</small>
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <small class="ark-mono" style="text-transform:uppercase">{ann.kind}</small>
+                  <button
+                    type="button"
+                    title="Remove annotation"
+                    style="padding:1px 4px;font-size:11px;color:var(--ark-ink-muted)"
+                    onclick={() => void removeAnnotation(ann.annotation_id)}
+                  >
+                    ✕
+                  </button>
+                </div>
                 {#if ann.selected_quote}
                   <p>“{ann.selected_quote}”</p>
                 {/if}
@@ -844,6 +1165,35 @@
     background: color-mix(in srgb, var(--ark-ink) 10%, transparent);
     color: var(--ark-ink);
   }
+  .active-bookmark {
+    background: var(--ark-accent);
+    color: var(--ark-accent-fg);
+  }
+  .lookup-hits {
+    display: grid;
+    gap: 6px;
+    max-height: 230px;
+    overflow-y: auto;
+  }
+  .lookup-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 9px;
+    background: var(--ark-bg-card);
+    border: 1px solid var(--ark-line);
+    border-radius: var(--ark-radius-sm);
+    font-size: 12.5px;
+  }
+  .lookup-snip {
+    font-size: 11.5px;
+    color: var(--ark-ink-muted);
+    overflow: hidden;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
   .typo-wrap {
     position: relative;
   }
@@ -885,6 +1235,22 @@
     flex: 1;
     display: flex;
     overflow: hidden;
+    position: relative;
+  }
+  .conn-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.34);
+    z-index: 37;
+  }
+  .conn-drawer.mobile-conn {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 38;
+    width: min(275px, 84vw);
+    box-shadow: -14px 0 36px rgba(0, 0, 0, 0.28);
   }
   .prose-stage {
     flex: 1;
@@ -968,11 +1334,6 @@
     height: 16px;
     background: var(--ark-line);
     margin: 0 2px;
-  }
-  .future-slot {
-    font-size: 11px;
-    color: var(--ark-ink-muted);
-    opacity: 0.75;
   }
   .inline-card-creator {
     max-width: var(--ark-reader-measure);
@@ -1081,6 +1442,24 @@
     font-size: 12px;
     border-radius: 4px;
   }
+  .reading-progress-track {
+    height: 2px;
+    width: 100%;
+    background: transparent;
+    flex-shrink: 0;
+  }
+  .reading-progress-fill {
+    height: 100%;
+    background: var(--ark-accent);
+    transition: width 0.12s ease;
+  }
+  .doc-html :global(mark.ark-saved-highlight) {
+    background: color-mix(in srgb, var(--ark-warn) 30%, transparent);
+    color: inherit;
+    padding: 1px 2px;
+    border-radius: 3px;
+    border-bottom: 1.5px solid var(--ark-warn);
+  }
   .doc-html :global(mark.ark-find-hit) {
     background: color-mix(in srgb, var(--ark-warn) 42%, transparent);
     color: inherit;
@@ -1109,8 +1488,27 @@
     padding: 16px;
   }
   @media (max-width: 780px) {
-    .conn-drawer {
-      display: none;
+    .conn-drawer:not(.mobile-conn) {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 38;
+      width: min(275px, 84vw);
+      box-shadow: -14px 0 36px rgba(0, 0, 0, 0.28);
+    }
+    .find-bar {
+      left: 10px;
+      right: 10px;
+    }
+    .find-bar input {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+    .selection-menu {
+      max-width: calc(100% - 16px);
+      flex-wrap: wrap;
     }
   }
 </style>

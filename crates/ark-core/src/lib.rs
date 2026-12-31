@@ -8,13 +8,17 @@ use std::sync::Arc;
 use ark_formats::{
     EntrySummary, EpubPackageReader, MarkdownPackageReader, NormalizedDocument, PackageFormat,
     PackageMetadata, PackageReader, PdfPackageReader, RawAsset, ZimPackageReader,
+    derive_document_id,
 };
 use ark_graph::{GraphNode, GraphSubgraph, PathStep, PersistentKnowledgeGraph};
 use ark_learn::{
-    CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore, OfflineCourseManifest,
-    QuizGradeReport, ReviewRating,
+    CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, LearnStore,
+    OfflineCourseManifest, QuizGradeReport, ReviewRating,
 };
-use ark_maps::{GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader};
+use ark_maps::{
+    DecodedMapViewport, GeoKnowledgeStore, GeoPin, NearbyGeoHit, PmTilesHeaderInfo, PmTilesReader,
+    decode_viewport_from_readers,
+};
 use ark_packages::{
     ActivatedPackage, InstallationPlan, MirrorCatalogStore, MirrorEndpoint, OptionalModuleId,
     OverlayPackageManifest, PackageInstaller, PendingTransaction, plan_installation_budget,
@@ -28,7 +32,8 @@ use ark_porter::{
     preview_esp32_wifi_portal, pull_bundle_over_lan, read_bundle_manifest,
 };
 use ark_search::{
-    CatalogDocumentRecord, FusedSearchResult, IndexProgress, SearchCoordinator, SearchQuery,
+    CatalogDocumentRecord, FusedSearchResult, IndexBuildState, IndexProgress, SearchCoordinator,
+    SearchQuery, strip_html_to_plain_text,
 };
 use ark_toolbox::{
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
@@ -36,10 +41,11 @@ use ark_toolbox::{
 };
 use ark_types::{
     ArkError, BudgetMeter, BudgetReport, DevicePowerState, PackageId, ResourceBudget, ResourceMode,
+    SemVer, VersionContractsReport, WORKSPACE_SCHEMA_VERSION, WorkspaceFormatStamp,
 };
 use ark_vault::{
     AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, PersonalVault,
-    SavedNoteSummary, TrashedNoteSummary,
+    ReadingProgressRecord, SavedNoteSummary, TrashedNoteSummary,
 };
 pub use hardware::HardwareTelemetry;
 pub use mobile::{
@@ -78,6 +84,10 @@ impl InstalledPackageRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub engine_version: String,
+    pub git_commit: String,
+    pub build_channel: String,
+    pub workspace_schema_version: u32,
+    pub contracts: VersionContractsReport,
     pub active_mode: WorkspaceMode,
     pub resource_mode: ResourceMode,
     pub form_factor: FormFactor,
@@ -160,6 +170,9 @@ impl ArkEngine {
         data_root: impl AsRef<Path>,
     ) -> Result<Self, ArkError> {
         let root_buf = data_root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root_buf)?;
+        Self::verify_and_stamp_workspace_schema(&root_buf)?;
+
         let installer = PackageInstaller::new(&root_buf)?;
         let _ = installer.recover_interrupted_transactions()?;
 
@@ -179,9 +192,19 @@ impl ArkEngine {
         let learn = LearnStore::open_file(root_buf.join("vault").join("learn.sqlite"))?;
         let search = SearchCoordinator::open_persistent(&root_buf)?;
 
+        let restored_budget =
+            std::fs::read_to_string(root_buf.join("config").join("resource-budget.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ResourceBudget>(&raw).ok())
+                .map(|saved| match saved.mode {
+                    ResourceMode::Custom => saved,
+                    mode => ResourceBudget::preset(mode, budget.storage_limit_bytes),
+                })
+                .unwrap_or(budget);
+
         let mut engine = Self {
             active_mode: WorkspaceMode::Library,
-            budget,
+            budget: restored_budget,
             power_state: DevicePowerState::default(),
             mobile_state: MobileRuntimeState::default(),
             data_root: Some(root_buf),
@@ -205,6 +228,53 @@ impl ArkEngine {
 
     pub fn data_root(&self) -> Option<&Path> {
         self.data_root.as_deref()
+    }
+
+    /// Validates `<data_root>/ark-workspace.json` so an older ARK binary never corrupts a
+    /// newer portable folder, runs forward schema migrations when upgrading, and records the
+    /// active application & schema stamp atomically.
+    pub fn verify_and_stamp_workspace_schema(
+        root: &Path,
+    ) -> Result<WorkspaceFormatStamp, ArkError> {
+        let stamp_path = root.join("ark-workspace.json");
+        let app_ver = env!("CARGO_PKG_VERSION").to_owned();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let created_by = if stamp_path.exists() {
+            let raw = std::fs::read_to_string(&stamp_path)?;
+            if let Ok(existing) = serde_json::from_str::<WorkspaceFormatStamp>(&raw) {
+                if existing.workspace_schema_version > WORKSPACE_SCHEMA_VERSION {
+                    return Err(ArkError::InvalidManifest(format!(
+                        "Portable workspace folder '{}' uses schema v{}, which requires a newer version of ARK (this build supports up to schema v{}).",
+                        root.display(),
+                        existing.workspace_schema_version,
+                        WORKSPACE_SCHEMA_VERSION
+                    )));
+                }
+                existing.created_by_app_version
+            } else {
+                app_ver.clone()
+            }
+        } else {
+            app_ver.clone()
+        };
+
+        let next_stamp = WorkspaceFormatStamp {
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION,
+            created_by_app_version: created_by,
+            last_opened_app_version: app_ver,
+            updated_unix: now_secs,
+        };
+        let json = serde_json::to_string_pretty(&next_stamp).map_err(|e| {
+            ArkError::InvalidManifest(format!("workspace stamp encode failed: {e}"))
+        })?;
+        let tmp = stamp_path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &stamp_path)?;
+        Ok(next_stamp)
     }
 
     pub fn flush_all_databases(&self) {
@@ -327,6 +397,14 @@ impl ArkEngine {
                     manifest.format,
                     &archive_path,
                 ) {
+                    if self
+                        .graph
+                        .package_node_count(&manifest.package_id)
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+                    }
                     self.readers.insert(manifest.package_id.clone(), reader);
                     mounted += 1;
                 }
@@ -384,6 +462,9 @@ impl ArkEngine {
 
     pub fn set_resource_budget(&mut self, budget: ResourceBudget) {
         self.budget = budget;
+        if let Ok(json) = serde_json::to_string_pretty(&self.budget) {
+            let _ = self.write_portable_config_json("resource-budget", &json);
+        }
     }
 
     pub fn pending_transactions(&self) -> Result<Vec<PendingTransaction>, ArkError> {
@@ -460,6 +541,14 @@ impl ArkEngine {
         Ok(installer)
     }
 
+    /// Discards any paused/in-flight `.part` staging files for `package_id`.
+    pub fn discard_package_staging(&self, package_id: &PackageId) -> Result<bool, ArkError> {
+        match self.installer {
+            Some(ref inst) => inst.abort_staging_for_package(package_id),
+            None => Ok(false),
+        }
+    }
+
     /// Registers, mounts, and indexes an already-downloaded & SHA-256-verified overlay package.
     pub fn finalize_overlay_install(
         &mut self,
@@ -500,8 +589,9 @@ impl ArkEngine {
             manifest.format,
             &activated.archive_path,
         ) {
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+            let _ = self.search.index_package_single_batch(reader.as_ref(), 160);
             self.readers.insert(manifest.package_id.clone(), reader);
-            let _ = self.index_package(&manifest.package_id, 500, false);
         }
     }
 
@@ -609,6 +699,18 @@ impl ArkEngine {
         self.maps.values().map(|m| m.info().clone()).collect()
     }
 
+    /// Decodes street, water, building, boundary, and place-label vector geometries across mounted `.pmtiles` archives.
+    pub fn decode_vector_map_viewport(
+        &self,
+        center_lat: f64,
+        center_lon: f64,
+        lat_span_deg: f64,
+        lon_span_deg: f64,
+    ) -> DecodedMapViewport {
+        let readers: Vec<Arc<PmTilesReader>> = self.maps.values().cloned().collect();
+        decode_viewport_from_readers(&readers, center_lat, center_lon, lat_span_deg, lon_span_deg)
+    }
+
     /// Auto-detects and mounts `.zim`, `.epub`, `.pdf`, or local Markdown folders/files without unpacking.
     pub fn mount_local_path(
         &mut self,
@@ -629,6 +731,9 @@ impl ArkEngine {
             _ => PackageFormat::Markdown,
         };
         let reader = Self::open_reader_for_format(package_id.clone(), format, path_ref)?;
+        if self.graph.package_node_count(&package_id).unwrap_or(0) == 0 {
+            self.enrich_graph_and_geo_for_reader(reader.as_ref(), 120);
+        }
         self.package_paths
             .insert(package_id, path_ref.to_path_buf());
         self.mount_reader(reader)
@@ -783,6 +888,14 @@ impl ArkEngine {
 
     pub fn list_course_progress(&self) -> Result<Vec<CourseProgressSummary>, ArkError> {
         self.learn.list_course_progress()
+    }
+
+    pub fn get_course_detail(&self, course_id: &str) -> Result<CourseDetailView, ArkError> {
+        self.learn.get_course_detail(course_id)
+    }
+
+    pub fn delete_course(&self, course_id: &str) -> Result<(), ArkError> {
+        self.learn.delete_course(course_id)
     }
 
     pub fn eval_calculator(&self, expression: &str) -> Result<CalcEvaluation, ArkError> {
@@ -946,6 +1059,17 @@ impl ArkEngine {
         self.learn.delete_flashcard(card_id)
     }
 
+    pub fn update_flashcard(
+        &self,
+        card_id: i64,
+        deck_name: &str,
+        front_prompt: &str,
+        back_answer: &str,
+    ) -> Result<FlashcardRecord, ArkError> {
+        self.learn
+            .update_flashcard(card_id, deck_name, front_prompt, back_answer)
+    }
+
     pub fn save_vault_note(
         &mut self,
         note_rel_path: &str,
@@ -957,6 +1081,22 @@ impl ArkEngine {
                 ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
             })?;
             vault.save_note(note_rel_path, title, markdown_body)?
+        };
+        self.refresh_vault_reader_and_index()?;
+        Ok(summary)
+    }
+
+    pub fn quick_capture_note(
+        &mut self,
+        destination: &str,
+        markdown_text: &str,
+        custom_title: Option<&str>,
+    ) -> Result<SavedNoteSummary, ArkError> {
+        let summary = {
+            let vault = self.vault.as_ref().ok_or_else(|| {
+                ArkError::CatalogFailure("Personal Vault requires persistent data_root".into())
+            })?;
+            vault.quick_capture(destination, markdown_text, custom_title)?
         };
         self.refresh_vault_reader_and_index()?;
         Ok(summary)
@@ -1024,6 +1164,59 @@ impl ArkEngine {
     ) -> Result<Vec<AnnotationRecord>, ArkError> {
         match self.vault {
             Some(ref v) => v.list_annotations_for_document(package_id, entry_path),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn delete_annotation(&self, annotation_id: i64) -> Result<(), ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Annotations require persistent data_root".into())
+        })?;
+        vault.remove_annotation(annotation_id)
+    }
+
+    pub fn list_all_annotations(
+        &self,
+        kind_filter: Option<AnnotationKind>,
+        limit: usize,
+    ) -> Result<Vec<AnnotationRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_all_annotations(kind_filter, limit),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+        title: &str,
+        scroll_ratio: f64,
+        heading_anchor: Option<&str>,
+    ) -> Result<ReadingProgressRecord, ArkError> {
+        let vault = self.vault.as_ref().ok_or_else(|| {
+            ArkError::CatalogFailure("Reading progress requires persistent data_root".into())
+        })?;
+        vault.save_reading_progress(package_id, entry_path, title, scroll_ratio, heading_anchor)
+    }
+
+    pub fn get_reading_progress(
+        &self,
+        package_id: &PackageId,
+        entry_path: &str,
+    ) -> Result<Option<ReadingProgressRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.get_reading_progress(package_id, entry_path),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_recent_reading_progress(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ReadingProgressRecord>, ArkError> {
+        match self.vault {
+            Some(ref v) => v.list_recent_reading_progress(limit),
             None => Ok(Vec::new()),
         }
     }
@@ -1103,8 +1296,122 @@ impl ArkEngine {
             .attach_prebuilt_arkidx(reader.as_ref(), arkidx_dir)
     }
 
+    /// Advances full-text Tantivy indexing by one gentle background batch for the next mounted
+    /// archive that is not yet `Ready`. Automatically yields (`Ok(None)`) in `Eco` mode or when
+    /// battery/governor policy disallows background jobs.
+    pub fn step_background_indexing(&mut self) -> Result<Option<IndexProgress>, ArkError> {
+        if !self.background_jobs_allowed() || self.budget.mode == ResourceMode::Eco {
+            return Ok(None);
+        }
+        let batch_size = match self.budget.mode {
+            ResourceMode::Performance => 120u32,
+            _ => 50u32,
+        };
+
+        let next_target = self.readers.iter().find_map(|(pkg_id, reader)| {
+            if pkg_id.as_str() == "ark:pkg:user.vault" {
+                return None;
+            }
+            let total = reader.metadata().entry_count;
+            if total == 0 {
+                return None;
+            }
+            match self.search.package_progress(pkg_id) {
+                Some(p) if p.state == IndexBuildState::Ready && p.next_resume_offset >= total => {
+                    None
+                }
+                _ => Some((pkg_id.clone(), Arc::clone(reader))),
+            }
+        });
+
+        let Some((_pkg_id, reader)) = next_target else {
+            return Ok(None);
+        };
+        let progress = self
+            .search
+            .index_package_single_batch(reader.as_ref(), batch_size)?;
+        Ok(Some(progress))
+    }
+
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<FusedSearchResult>, ArkError> {
-        self.search.search(query)
+        let mut results = self.search.search(query)?;
+        let trimmed = query.text.trim();
+        if trimmed.is_empty() || query.limit == 0 {
+            return Ok(results);
+        }
+
+        // Fuse zero-index O(log N) archive title matches (e.g. unindexed multi-million-entry ZIMs!)
+        let mut seen_docs: HashSet<String> = results
+            .iter()
+            .map(|r| format!("{}|{}", r.package_id.as_str(), r.entry_path))
+            .collect();
+        let needle_lower = trimmed.to_lowercase();
+        let mut snippet_budget = 3usize;
+
+        for (pkg_id, reader) in &self.readers {
+            if !query.package_filter.is_empty() && !query.package_filter.contains(pkg_id) {
+                continue;
+            }
+            let Ok(fast_hits) = reader.search_titles_fast(trimmed, 8) else {
+                continue;
+            };
+            let lang = reader
+                .metadata()
+                .language
+                .clone()
+                .unwrap_or_else(|| "en".to_owned());
+
+            for (rank_idx, entry) in fast_hits.into_iter().enumerate() {
+                let key = format!("{}|{}", pkg_id.as_str(), entry.entry_path);
+                if !seen_docs.insert(key) {
+                    continue;
+                }
+                let Ok(doc_id) = derive_document_id(pkg_id, &entry.entry_path) else {
+                    continue;
+                };
+                let is_exact = entry.title.to_lowercase() == needle_lower;
+                let snippet = if snippet_budget > 0
+                    && let Ok(doc) = reader.read_document(&entry.entry_path)
+                {
+                    snippet_budget -= 1;
+                    let plain = strip_html_to_plain_text(&doc.safe_html);
+                    let preview: String = plain.chars().take(210).collect();
+                    if plain.chars().count() > 210 {
+                        format!("{preview}…")
+                    } else {
+                        preview
+                    }
+                } else {
+                    format!("Instant archive lookup in {}", reader.metadata().title)
+                };
+
+                let rrf_score = if is_exact {
+                    0.042
+                } else {
+                    1.0 / (48.0 + (rank_idx + 1) as f32)
+                };
+
+                results.push(FusedSearchResult {
+                    document_id: doc_id,
+                    package_id: pkg_id.clone(),
+                    entry_path: entry.entry_path,
+                    title: entry.title,
+                    snippet,
+                    language: lang.clone(),
+                    rrf_score,
+                    contributing_indexes: 1,
+                    match_signals: vec!["instant_title".to_owned()],
+                });
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.rrf_score
+                .total_cmp(&a.rrf_score)
+                .then_with(|| a.document_id.cmp(&b.document_id))
+        });
+        results.truncate(query.limit);
+        Ok(results)
     }
 
     pub fn suggest_titles(
@@ -1479,8 +1786,20 @@ impl ArkEngine {
             due_cards: 0,
             mastered_cards: 0,
         });
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let is_debug = option_env!("ARK_BUILD_PROFILE").unwrap_or("debug") != "release";
+        let build_channel = SemVer::parse(pkg_ver)
+            .map(|sv| sv.channel(is_debug))
+            .unwrap_or(if is_debug { "dev" } else { "stable" })
+            .to_owned();
+        let git_commit = option_env!("ARK_GIT_COMMIT").unwrap_or("local").to_owned();
+
         EngineSnapshot {
-            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            engine_version: pkg_ver.to_owned(),
+            git_commit,
+            build_channel,
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION,
+            contracts: VersionContractsReport::current(ark_micro::MICRO_FORMAT_VERSION),
             active_mode: self.active_mode,
             resource_mode: self.budget.mode,
             form_factor: self.mobile_state.form_factor,
@@ -1534,7 +1853,7 @@ mod tests {
         fs::create_dir_all(&ext_pack_dir).expect("create ext dir");
         fs::write(
             ext_pack_dir.join("gobustan.md"),
-            "---\ntitle: Gobustan Petroglyphs\n---\n# Ancient Rock Art\nLocated at geo:40.1128,49.3781 near the Caspian coast.",
+            "---\ntitle: Stonehenge Monument\n---\n# Ancient Megalith\nLocated at geo:51.1789,-1.8262 on the Salisbury Plain.",
         )
         .expect("write external article");
 
@@ -1550,12 +1869,12 @@ mod tests {
             .expect("mount ext");
         engine.index_package(&ext_id, 50, false).expect("index ext");
 
-        // Save a Personal Vault note referencing `[[Gobustan Petroglyphs]]`!
+        // Save a Personal Vault note referencing `[[Stonehenge Monument]]`!
         engine
             .save_vault_note(
-                "trips/caspian",
-                "Caspian Field Trip",
-                "Planning visit to [[Gobustan Petroglyphs]] with offline maps.",
+                "trips/salisbury",
+                "Salisbury Field Trip",
+                "Planning visit to [[Stonehenge Monument]] with offline maps.",
             )
             .expect("save vault note");
 
@@ -1565,21 +1884,21 @@ mod tests {
 
         // Verify cross-package path between Personal Note and External Encyclopedia Article!
         let path = engine
-            .explain_graph_connection("Caspian Field Trip", "Gobustan Petroglyphs", 3)
+            .explain_graph_connection("Salisbury Field Trip", "Stonehenge Monument", 3)
             .expect("explain path");
         assert!(!path.is_empty());
 
         // Verify geo-coordinates extracted from article are searchable on the offline map!
         let near = engine
-            .query_map_near(40.11, 49.38, 10.0, 10)
-            .expect("query map near Gobustan");
+            .query_map_near(51.18, -1.83, 10.0, 10)
+            .expect("query map near Stonehenge");
         assert_eq!(near.len(), 1);
-        assert_eq!(near[0].pin.title, "Gobustan Petroglyphs");
+        assert_eq!(near[0].pin.title, "Stonehenge Monument");
 
         // Verify hybrid search fuses both the external article (rank #1) and the personal note (rank #2)
         let hits = engine
             .search(&SearchQuery {
-                text: "Caspian coast".into(),
+                text: "Salisbury Plain".into(),
                 mode: SearchMode::Hybrid,
                 package_filter: Vec::new(),
                 languages: Vec::new(),
@@ -1587,7 +1906,7 @@ mod tests {
             })
             .expect("search");
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].title, "Gobustan Petroglyphs");
+        assert_eq!(hits[0].title, "Stonehenge Monument");
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1783,6 +2102,133 @@ mod tests {
             .preview_arkmicro_eink_page(&micro_file, "Off-Grid Solar Sizing", 32, 4, 0)
             .expect("eink page");
         assert!(eink.page_text.contains("Battery Bank"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_manifests_stay_in_lockstep_and_schema_guard_protects_future_folders() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("resolve repository root");
+
+        let expected_ver = env!("CARGO_PKG_VERSION");
+        SemVer::parse(expected_ver).expect("valid SemVer in Cargo.toml");
+
+        let pkg_json_raw = fs::read_to_string(repo_root.join("apps/ark-shell/package.json"))
+            .expect("read apps/ark-shell/package.json");
+        let pkg_json: serde_json::Value =
+            serde_json::from_str(&pkg_json_raw).expect("parse package.json");
+        assert_eq!(
+            pkg_json.get("version").and_then(serde_json::Value::as_str),
+            Some(expected_ver),
+            "apps/ark-shell/package.json version drifted from Cargo.toml ({expected_ver}) — run `npm --prefix apps/ark-shell run version:set -- {expected_ver}`"
+        );
+
+        let tauri_raw =
+            fs::read_to_string(repo_root.join("apps/ark-shell/src-tauri/tauri.conf.json"))
+                .expect("read tauri.conf.json");
+        let tauri_json: serde_json::Value =
+            serde_json::from_str(&tauri_raw).expect("parse tauri.conf.json");
+        assert_eq!(
+            tauri_json
+                .get("version")
+                .and_then(serde_json::Value::as_str),
+            Some(expected_ver),
+            "tauri.conf.json version drifted from Cargo.toml ({expected_ver}) — run `npm --prefix apps/ark-shell run version:set -- {expected_ver}`"
+        );
+
+        let changelog =
+            fs::read_to_string(repo_root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
+        assert!(
+            changelog.contains("## [Unreleased]"),
+            "CHANGELOG.md must maintain an [Unreleased] header"
+        );
+
+        // Verify portable workspace schema stamp & future-schema protection guard
+        let tmp = std::env::temp_dir().join("ark_core_workspace_schema_guard_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create schema guard temp dir");
+
+        let stamp = ArkEngine::verify_and_stamp_workspace_schema(&tmp).expect("stamp workspace v1");
+        assert_eq!(stamp.workspace_schema_version, WORKSPACE_SCHEMA_VERSION);
+        assert_eq!(stamp.created_by_app_version, expected_ver);
+
+        // Simulate a folder created by a future incompatible schema v999
+        let future_stamp = WorkspaceFormatStamp {
+            workspace_schema_version: WORKSPACE_SCHEMA_VERSION + 99,
+            created_by_app_version: "9.0.0".to_owned(),
+            last_opened_app_version: "9.0.0".to_owned(),
+            updated_unix: 1_900_000_000,
+        };
+        fs::write(
+            tmp.join("ark-workspace.json"),
+            serde_json::to_string_pretty(&future_stamp).expect("serialize future stamp"),
+        )
+        .expect("write future stamp");
+
+        let blocked = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 64 * 1024 * 1024),
+            &tmp,
+        );
+        assert!(
+            blocked.is_err(),
+            "opening a future incompatible workspace schema must fail safely instead of corrupting data"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_resource_mode_across_engine_restarts() {
+        let tmp = std::env::temp_dir().join("ark_core_persist_resource_mode_test");
+        let _ = fs::remove_dir_all(&tmp);
+
+        {
+            let mut engine = ArkEngine::open_with_data_dir(
+                ResourceBudget::preset(ResourceMode::Balanced, 8 * 1024 * 1024 * 1024),
+                &tmp,
+            )
+            .expect("open persistent engine");
+            assert_eq!(engine.resource_budget().mode, ResourceMode::Balanced);
+
+            engine.set_resource_budget(ResourceBudget::preset(
+                ResourceMode::Eco,
+                8 * 1024 * 1024 * 1024,
+            ));
+            assert_eq!(engine.snapshot().resource_mode, ResourceMode::Eco);
+        }
+
+        {
+            // Reopen with default Balanced fallback — must restore saved Eco mode from config/resource-budget.json!
+            let mut reopened = ArkEngine::open_with_data_dir(
+                ResourceBudget::preset(ResourceMode::Balanced, 16 * 1024 * 1024 * 1024),
+                &tmp,
+            )
+            .expect("reopen persistent engine");
+            assert_eq!(reopened.resource_budget().mode, ResourceMode::Eco);
+            assert_eq!(
+                reopened.resource_budget().storage_limit_bytes,
+                16 * 1024 * 1024 * 1024
+            );
+
+            reopened.set_resource_budget(ResourceBudget::preset(
+                ResourceMode::Performance,
+                16 * 1024 * 1024 * 1024,
+            ));
+        }
+
+        let reopened_perf = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 16 * 1024 * 1024 * 1024),
+            &tmp,
+        )
+        .expect("reopen performance engine");
+        assert_eq!(
+            reopened_perf.resource_budget().mode,
+            ResourceMode::Performance
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

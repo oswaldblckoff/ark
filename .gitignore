@@ -23,7 +23,7 @@ pnpm-debug.log*
 **/src-tauri/target/
 
 # Local ARK Data, Archives & Indexes (never commit datasets)
-/ark-data/
+**/ark-data/
 *.zim
 *.pmtiles
 *.arkpack

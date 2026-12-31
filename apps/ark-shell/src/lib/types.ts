@@ -25,8 +25,22 @@ export interface BudgetReport {
   background_jobs_allowed: boolean;
 }
 
+export interface VersionContractsReport {
+  workspace_schema_version: number;
+  vault_sqlite_schema_version: number;
+  learn_sqlite_schema_version: number;
+  porter_bundle_schema_version: number;
+  catalog_feed_schema_version: number;
+  overlay_manifest_schema_version: number;
+  micro_format_version: number;
+}
+
 export interface EngineSnapshot {
   engine_version: string;
+  git_commit?: string;
+  build_channel?: string;
+  workspace_schema_version?: number;
+  contracts?: VersionContractsReport;
   active_mode: WorkspaceMode;
   resource_mode: ResourceMode;
   form_factor: "desktop" | "phone" | "tablet" | "embedded";
@@ -52,8 +66,28 @@ export interface WorkspaceStorageInfo {
   current_data_dir: string;
   default_data_dir: string;
   is_custom: boolean;
+  storage_mode?: string;
   pointer_file_path: string;
   free_disk_bytes: number;
+}
+
+export interface ReleaseInstallerAsset {
+  name: string;
+  size_bytes: number;
+  download_url: string;
+  platform: string;
+}
+
+export interface ReleaseUpdateCheckReport {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_title: string;
+  release_notes: string;
+  published_at: string | null;
+  assets: ReleaseInstallerAsset[];
+  status_message: string;
 }
 
 export interface DownloadProgressEvent {
@@ -141,6 +175,7 @@ export interface NormalizedDocument {
   safe_html: string;
   outline: DocumentOutlineHeading[];
   links: ExtractedDocLink[];
+  tags?: string[];
   provenance: {
     format: "zim" | "markdown" | "epub" | "pdf" | "pmtiles";
     source_title: string;
@@ -173,6 +208,32 @@ export interface SavedNoteSummary {
   source_url: string | null;
   updated_unix: number;
   outgoing_link_count: number;
+  tags?: string[];
+}
+
+export interface ReadingProgressRecord {
+  package_id: string;
+  entry_path: string;
+  title: string;
+  scroll_ratio: number;
+  heading_anchor: string | null;
+  updated_unix: number;
+}
+
+export interface IndexProgress {
+  package_id: string;
+  state: "building" | "paused" | "ready" | "failed";
+  indexed_doc_count: number;
+  next_resume_offset: number;
+  total_entries: number;
+}
+
+export interface DecodedMapViewport {
+  tile_zoom: number;
+  tiles_decoded: number;
+  polygons: { kind: string; rings: [number, number][][] }[];
+  lines: { kind: string; points: [number, number][] }[];
+  labels: { name: string; kind: string; lon: number; lat: number }[];
 }
 
 export interface TrashedNoteSummary {
@@ -194,10 +255,84 @@ export interface AnnotationRecord {
   annotation_id: number;
   package_id: string;
   entry_path: string;
-  kind: "highlight" | "bookmark" | "note";
+  kind: "highlight" | "bookmark" | "margin_note";
   selected_quote: string | null;
   note_body: string | null;
   created_unix: number;
+}
+
+export interface QuizQuestion {
+  prompt: string;
+  options: string[];
+  correct_index: number;
+  explanation: string;
+}
+
+export interface CourseLesson {
+  lesson_id: string;
+  title: string;
+  summary_markdown: string;
+  linked_package_id: string | null;
+  linked_entry_path: string | null;
+  quiz: QuizQuestion[];
+}
+
+export interface OfflineCourseManifest {
+  course_id: string;
+  title: string;
+  category: string;
+  passing_score_pct: number;
+  lessons: CourseLesson[];
+}
+
+export interface CourseProgressSummary {
+  course_id: string;
+  title: string;
+  category: string;
+  completed_lessons: number;
+  total_lessons: number;
+  completion_pct: number;
+}
+
+export interface LessonProgressEntry {
+  lesson_id: string;
+  best_score_pct: number;
+  completed: boolean;
+}
+
+export interface CourseDetailView {
+  manifest: OfflineCourseManifest;
+  lesson_progress: LessonProgressEntry[];
+}
+
+export interface QuizGradeReport {
+  course_id: string;
+  lesson_id: string;
+  correct_count: number;
+  total_questions: number;
+  score_pct: number;
+  passed: boolean;
+  explanations: string[];
+}
+
+export interface MapBounds {
+  min_lon: number;
+  min_lat: number;
+  max_lon: number;
+  max_lat: number;
+  center_lon: number;
+  center_lat: number;
+  center_zoom: number;
+}
+
+export interface PmTilesHeaderInfo {
+  map_id: string;
+  tile_type: "mvt" | "png" | "jpeg" | "webp" | "avif" | "unknown";
+  min_zoom: number;
+  max_zoom: number;
+  addressed_tiles_count: number;
+  archive_bytes: number;
+  bounds: MapBounds;
 }
 
 export interface FlashcardRecord {
@@ -305,6 +440,21 @@ export interface WorkspaceDesktop {
 export type UiProfile = "everyday" | "operator";
 export type DockPosition = "left" | "top" | "bottom" | "hidden";
 export type ReaderFontFamily = "sans" | "serif" | "mono";
+export type LayoutFormMode = "auto" | "desktop" | "mobile";
+
+export type ShortcutActionId =
+  | "omnibar"
+  | "quickCapture"
+  | "newNote"
+  | "settings"
+  | "toggleTheme"
+  | "zenMode"
+  | "splitRight"
+  | "splitDown"
+  | "zoomTile"
+  | "closeTab";
+
+export type ShortcutBindings = Record<ShortcutActionId, string>;
 
 export interface ThemePalette {
   id: string;
@@ -329,7 +479,13 @@ export interface UiCustomization {
   themeId: string;
   customPalette: ThemePalette | null;
   dockPosition: DockPosition;
+  layoutMode: LayoutFormMode;
   nativeWindowFrame: boolean;
+  closeToTray: boolean;
+  startMinimizedToTray: boolean;
+  customContextMenu: boolean;
+  confirmBeforeTrash: boolean;
+  defaultSearchScope: "all" | "selected";
   radiusPx: number;
   tileGapPx: number;
   activeBorderPx: number;
@@ -338,6 +494,7 @@ export interface UiCustomization {
   readerMaxWidthCh: number;
   autoRestoreSession: boolean;
   showSplashOnBoot: boolean;
+  shortcuts: ShortcutBindings;
   topBar: {
     workspaces: boolean;
     telemetry: boolean;

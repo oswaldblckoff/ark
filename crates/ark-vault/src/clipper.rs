@@ -220,6 +220,7 @@ impl PersonalVault {
             Some(source_url),
             clipped_unix,
             &[],
+            &["webclip".to_owned()],
         )?;
 
         Ok(ClippedArticle {

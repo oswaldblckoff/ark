@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { pickOpenFile } from "../lib/dialogs";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
     DownloadProgressEvent,
@@ -34,8 +35,17 @@
     onRefreshEngine,
   }: Props = $props();
 
-  type StoreTab = "all" | "starters" | "maps" | "encyclopedia" | "tech";
+  type StoreTab =
+    | "all"
+    | "starters"
+    | "encyclopedia"
+    | "books"
+    | "medicine"
+    | "tech"
+    | "maps";
   let activeTab = $state<StoreTab>("all");
+  let langFilter = $state<"all" | "ru" | "en">("all");
+  let catalogQuery = $state("");
 
   let catalog = $state<OverlayPackageManifest[]>([]);
   let selectedPkgs = $state<string[]>(["ark:pkg:kiwix.alpinelinux.en"]);
@@ -51,6 +61,7 @@
 
   let customMirrorPkg = $state("ark:pkg:kiwix.alpinelinux.en");
   let customMirrorUrl = $state("");
+  let refreshingMirrors = $state(false);
   let status = $state<string | null>(null);
   let isError = $state(false);
   let justVerified = $state(false);
@@ -58,12 +69,28 @@
   const installedIdSet = $derived(new Set(installed.map((p) => p.id)));
 
   const filteredCatalog = $derived.by(() => {
-    if (activeTab === "all") return catalog;
-    if (activeTab === "starters") return catalog.filter((c) => c.download_bytes <= 50 * 1024 ** 2);
-    if (activeTab === "maps")
-      return catalog.filter((c) => c.format === "pmtiles" || c.category === "maps");
-    if (activeTab === "encyclopedia") return catalog.filter((c) => c.category === "encyclopedia");
-    return catalog.filter((c) => c.category === "computing" || c.category === "engineering");
+    const q = catalogQuery.trim().toLowerCase();
+    return catalog.filter((c) => {
+      if (activeTab === "starters" && c.download_bytes > 50 * 1024 ** 2) return false;
+      if (activeTab === "maps" && c.format !== "pmtiles" && c.category !== "maps") return false;
+      if (activeTab === "encyclopedia" && c.category !== "encyclopedia") return false;
+      if (activeTab === "books" && c.category !== "books") return false;
+      if (activeTab === "medicine" && c.category !== "medicine" && c.category !== "survival")
+        return false;
+      if (activeTab === "tech" && c.category !== "computing" && c.category !== "engineering")
+        return false;
+      if (langFilter !== "all" && !c.languages.includes(langFilter)) return false;
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.description.toLowerCase().includes(q) &&
+        !c.package_id.toLowerCase().includes(q) &&
+        !c.category.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
   });
 
   function fmt(b: number): string {
@@ -190,9 +217,16 @@
       justVerified = true;
     } catch (err) {
       const msg = String(err);
-      if (msg.toLowerCase().includes("paused by user")) {
+      const lower = msg.toLowerCase();
+      if (lower.includes("cancelled and partial file removed")) {
         isError = false;
-        status = `Paused "${manifest.name}". Partial file kept — click Resume Download anytime.`;
+        const next = { ...progressByPkg };
+        delete next[manifest.package_id];
+        progressByPkg = next;
+        status = `Cancelled "${manifest.name}" and removed partial file.`;
+      } else if (lower.includes("paused by user")) {
+        isError = false;
+        status = `Paused "${manifest.name}". Partial file kept — click Resume Download or Cancel.`;
       } else {
         isError = true;
         status = `Download failed: ${msg}`;
@@ -205,10 +239,26 @@
     }
   }
 
-  async function cancelDownload(packageId: string) {
+  async function pauseDownload(packageId: string) {
     try {
-      await invoke("cancel_overlay_download", { packageId });
+      await invoke("cancel_overlay_download", { packageId, discardPartial: false });
     } catch {}
+  }
+
+  async function cancelAndDiscardDownload(packageId: string, name?: string) {
+    try {
+      await invoke("cancel_overlay_download", { packageId, discardPartial: true });
+      if (installingId !== packageId) {
+        const next = { ...progressByPkg };
+        delete next[packageId];
+        progressByPkg = next;
+        isError = false;
+        status = `Cancelled "${name ?? packageId}" and removed partial file.`;
+      }
+    } catch (err) {
+      isError = true;
+      status = String(err);
+    }
   }
 
   async function removeInstalled(packageId: string) {
@@ -241,6 +291,50 @@
     }
   }
 
+  async function refreshRemoteCatalog() {
+    refreshingMirrors = true;
+    isError = false;
+    status = "Checking GitHub for updated mirror catalog feed…";
+    try {
+      const count = await invoke<number>("refresh_remote_mirror_catalog", { url: null });
+      await loadCatalogAndPlan();
+      await onRefreshEngine();
+      status = `Mirror catalog updated (${count} verified packages available).`;
+    } catch (err) {
+      const msg = String(err);
+      if (msg.toLowerCase().includes("rollback") || msg.toLowerCase().includes("generation")) {
+        isError = false;
+        status = "Your mirror catalog is already on the latest generation ✓";
+      } else {
+        isError = true;
+        status = `Mirror update failed: ${msg}`;
+      }
+    } finally {
+      refreshingMirrors = false;
+    }
+  }
+
+  async function importOfflineCatalogFile() {
+    const picked = await pickOpenFile(
+      "Import Offline Mirror Catalog Feed (.json)",
+      "Catalog JSON",
+      ["json"],
+    );
+    if (!picked) return;
+    try {
+      const count = await invoke<number>("import_mirror_catalog_from_file", {
+        filePath: picked,
+      });
+      await loadCatalogAndPlan();
+      await onRefreshEngine();
+      isError = false;
+      status = `Imported offline mirror feed (${count} packages).`;
+    } catch (err) {
+      isError = true;
+      status = String(err);
+    }
+  }
+
   $effect(() => {
     void loadCatalogAndPlan();
     let unlisten: UnlistenFn | null = null;
@@ -265,12 +359,33 @@
       <h2>Knowledge Catalog &amp; Downloads</h2>
       <p>Pick ready-made offline encyclopaedias, developer manuals, and vector maps. Every download is resumable (HTTP 206), SHA-256 verified, and stored inside your workspace folder.</p>
     </div>
-    {#if hardware}
-      <div class="disk-pill ark-mono">
-        <ArkIcon name="res-disk" size={14} {motionTier} />
-        Free Disk: <b>{fmt(hardware.free_disk_bytes)}</b>
-      </div>
-    {/if}
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button
+        type="button"
+        class="ark-btn"
+        disabled={refreshingMirrors}
+        title="Fetch latest mirror catalog feed from GitHub without reinstalling ARK"
+        onclick={refreshRemoteCatalog}
+      >
+        <ArkIcon name="ui-refresh" size={14} {motionTier} />
+        {refreshingMirrors ? "Updating…" : "Update Mirrors"}
+      </button>
+      <button
+        type="button"
+        class="ark-btn"
+        title="Import a mirror catalog .json file offline from USB"
+        onclick={importOfflineCatalogFile}
+      >
+        <ArkIcon name="act-import" size={14} {motionTier} />
+        Import Feed…
+      </button>
+      {#if hardware}
+        <div class="disk-pill ark-mono">
+          <ArkIcon name="res-disk" size={14} {motionTier} />
+          Free Disk: <b>{fmt(hardware.free_disk_bytes)}</b>
+        </div>
+      {/if}
+    </div>
   </header>
 
   {#if installingId && progressByPkg[installingId]}
@@ -299,10 +414,25 @@
               <button
                 type="button"
                 class="ark-btn pause-btn"
-                onclick={() => cancelDownload(activeEvt.package_id)}
+                title="Pause and keep partial file to resume later"
+                onclick={() => pauseDownload(activeEvt.package_id)}
               >
                 <ArkIcon name="act-pause" size={12} {motionTier} />
                 Pause
+              </button>
+              <button
+                type="button"
+                class="ark-btn pause-btn"
+                style="color:var(--ark-danger);border-color:color-mix(in srgb, var(--ark-danger) 45%, var(--ark-line))"
+                title="Cancel download and delete partial file"
+                onclick={() =>
+                  cancelAndDiscardDownload(
+                    activeEvt.package_id,
+                    catalog.find((c) => c.package_id === activeEvt.package_id)?.name,
+                  )}
+              >
+                <ArkIcon name="ui-close" size={12} motionTier="off" />
+                Cancel
               </button>
             {/if}
           </div>
@@ -327,23 +457,51 @@
     </div>
   {/if}
 
-  <nav class="cat-tabs" aria-label="Catalog Categories">
-    {#each [
-      { id: "all", label: `All (${catalog.length})` },
-      { id: "starters", label: "Quick Starters (<50 MB)" },
-      { id: "maps", label: "Offline Maps" },
-      { id: "encyclopedia", label: "Encyclopaedias" },
-      { id: "tech", label: "Tech & Repair" },
-    ] as t}
-      <button
-        type="button"
-        class={["cat-tab", activeTab === t.id && "active"]}
-        onclick={() => (activeTab = t.id as StoreTab)}
-      >
-        {t.label}
-      </button>
-    {/each}
-  </nav>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between">
+    <nav class="cat-tabs" aria-label="Catalog Categories">
+      {#each [
+        { id: "all", label: `All (${catalog.length})` },
+        { id: "starters", label: "Quick Starters (<50 MB)" },
+        { id: "encyclopedia", label: "Encyclopaedias" },
+        { id: "books", label: "Books & Dictionaries" },
+        { id: "medicine", label: "Medicine & Survival" },
+        { id: "tech", label: "Tech & Engineering" },
+        { id: "maps", label: "Offline Maps" },
+      ] as t}
+        <button
+          type="button"
+          class={["cat-tab", activeTab === t.id && "active"]}
+          onclick={() => (activeTab = t.id as StoreTab)}
+        >
+          {t.label}
+        </button>
+      {/each}
+    </nav>
+
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+      <div style="display:inline-flex;gap:2px;padding:2px;background:var(--ark-bg-elev);border:1px solid var(--ark-line);border-radius:var(--ark-radius-sm)">
+        {#each [
+          { id: "all", label: "All Lang" },
+          { id: "ru", label: "RU" },
+          { id: "en", label: "EN" },
+        ] as lf}
+          <button
+            type="button"
+            class={["cat-tab", langFilter === lf.id && "active"]}
+            style="padding:3px 9px;font-size:11.5px"
+            onclick={() => (langFilter = lf.id as typeof langFilter)}
+          >
+            {lf.label}
+          </button>
+        {/each}
+      </div>
+      <input
+        bind:value={catalogQuery}
+        placeholder="Filter catalog (Python, Wiki, Med…)"
+        style="width:210px;font-size:12px"
+      />
+    </div>
+  </div>
 
   <div class="store-grid">
     {#each filteredCatalog as item}
@@ -402,25 +560,48 @@
                     {fmt(evt.received_bytes)} / {fmt(evt.total_bytes)}
                     {#if evt.eta_seconds !== null} · {fmtEta(evt.eta_seconds)}{/if}
                   </span>
-                  <button
-                    type="button"
-                    class="ark-btn pause-btn"
-                    onclick={() => cancelDownload(item.package_id)}
-                  >
-                    Pause
-                  </button>
+                  <div style="display:flex;gap:5px">
+                    <button
+                      type="button"
+                      class="ark-btn pause-btn"
+                      title="Pause and keep partial file"
+                      onclick={() => pauseDownload(item.package_id)}
+                    >
+                      Pause
+                    </button>
+                    <button
+                      type="button"
+                      class="ark-btn pause-btn"
+                      style="color:var(--ark-danger)"
+                      title="Cancel download and delete partial file"
+                      onclick={() => cancelAndDiscardDownload(item.package_id, item.name)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               {:else if evt.stage === "cancelled"}
-                <button
-                  type="button"
-                  class="ark-btn-primary"
-                  style="justify-content:center;width:100%;margin-top:4px"
-                  disabled={installingId !== null}
-                  onclick={() => installPackage(item)}
-                >
-                  <ArkIcon name="act-play" size={13} {motionTier} />
-                  Resume Download ({fmt(evt.received_bytes)} saved)
-                </button>
+                <div style="display:flex;gap:6px;margin-top:4px">
+                  <button
+                    type="button"
+                    class="ark-btn-primary"
+                    style="justify-content:center;flex:1"
+                    disabled={installingId !== null}
+                    onclick={() => installPackage(item)}
+                  >
+                    <ArkIcon name="act-play" size={13} {motionTier} />
+                    Resume ({fmt(evt.received_bytes)})
+                  </button>
+                  <button
+                    type="button"
+                    class="ark-btn"
+                    style="color:var(--ark-danger)"
+                    title="Discard partial download file"
+                    onclick={() => cancelAndDiscardDownload(item.package_id, item.name)}
+                  >
+                    Cancel
+                  </button>
+                </div>
               {/if}
             </div>
           {/each}

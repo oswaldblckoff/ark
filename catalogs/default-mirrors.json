@@ -1,9 +1,119 @@
 {
   "feed_id": "ark.official.seed",
   "feed_name": "ARK Curated Open Knowledge Mirrors",
-  "generation": 4,
-  "updated_at": "2026-12-29T12:00:00Z",
+  "generation": 5,
+  "updated_at": "2026-12-29T20:00:00Z",
   "packages": [
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.bash",
+      "name": "GNU Bash & Shell Scripting Reference (DevDocs)",
+      "version": "2026-10",
+      "description": "Ultra-light offline Bash manual, builtins, parameter expansion, and shell scripting guide (0.5 MB).",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_bash_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / GNU",
+      "license_spdx": "GFDL-1.3-or-later",
+      "download_bytes": 572117,
+      "installed_bytes": 572117,
+      "estimated_index_bytes": 450000,
+      "estimated_ram_bytes": 8388608,
+      "sha256_hex": "ea4afb04ddf90f31363829ef9fa2485405dc05bd1fc62b4626245fe70c24735d",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_bash_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_bash_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.c",
+      "name": "C Language & Standard Library Reference (DevDocs)",
+      "version": "2026-10",
+      "description": "Compact offline C language syntax, preprocessor, and POSIX/ISO C standard library documentation.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_c_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 1356873,
+      "installed_bytes": 1356873,
+      "estimated_index_bytes": 950000,
+      "estimated_ram_bytes": 8388608,
+      "sha256_hex": "5b5c00cd83c0cbfc7e89220721afbbc15ce82210d62229ac3639a169a3352431",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_c_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_c_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.git",
+      "name": "Git Official Documentation & Book (DevDocs)",
+      "version": "2026-10",
+      "description": "Offline Git commands, branching workflows, internals, and troubleshooting reference.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_git_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / Git Project",
+      "license_spdx": "GPL-2.0-only",
+      "download_bytes": 1588644,
+      "installed_bytes": 1588644,
+      "estimated_index_bytes": 1100000,
+      "estimated_ram_bytes": 8388608,
+      "sha256_hex": "9f458df135af723d54279b0a55cffe8428b4f6453adeeef830635a01f63f5a6a",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_git_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_git_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.docker",
+      "name": "Docker CLI, Compose & Engine Docs (DevDocs)",
+      "version": "2026-10",
+      "description": "Offline containerization docs covering Dockerfile syntax, networking, volumes, and Docker Compose.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_docker_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / Docker",
+      "license_spdx": "Apache-2.0",
+      "download_bytes": 1782594,
+      "installed_bytes": 1782594,
+      "estimated_index_bytes": 1200000,
+      "estimated_ram_bytes": 8388608,
+      "sha256_hex": "3deccfa4bdac936c1377aef585414636695f8d67bf75302c6d7af130a29ee76c",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_docker_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_docker_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.devdocs.javascript",
+      "name": "JavaScript MDN Complete Reference (DevDocs)",
+      "version": "2026-10",
+      "description": "Full offline ECMAScript, Web APIs, Promises, Array/String methods, and MDN guides.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_javascript_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / MDN",
+      "license_spdx": "CC-BY-SA-2.5",
+      "download_bytes": 2641021,
+      "installed_bytes": 2641021,
+      "estimated_index_bytes": 1900000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "a4a70cffdc68d2c70d40ff6bd55bf42c70d2e18c2445e5b481b22d6b9495f344",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_javascript_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_javascript_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
     {
       "schema_version": 1,
       "package_id": "ark:pkg:kiwix.alpinelinux.en",
@@ -22,41 +132,30 @@
       "estimated_ram_bytes": 12582912,
       "sha256_hex": "730ffb68af1b6a87636297f875c79446a820ab181180fed842a38c63bc68fff5",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/alpinelinux_en_all_maxi_2026-10.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
       "schema_version": 1,
-      "package_id": "ark:pkg:maps.protomaps.firenze",
-      "name": "Protomaps OpenStreetMap — Florence Vector Map (Starter)",
-      "version": "2026-12",
-      "description": "Compact 6.3 MB offline OpenStreetMap vector tile archive (.pmtiles v3) to test zero-copy offline maps immediately.",
-      "category": "maps",
-      "languages": ["en", "it"],
-      "format": "pmtiles",
-      "file_name": "protomaps_firenze.pmtiles",
-      "publisher": "Protomaps / OpenStreetMap Contributors",
-      "license_spdx": "ODbL-1.0",
-      "download_bytes": 6601156,
-      "installed_bytes": 6601156,
-      "estimated_index_bytes": 0,
-      "estimated_ram_bytes": 16777216,
-      "sha256_hex": "7190f3d807a62f4f012b574007c96b809f6842f45a6b0c508639331fc68fd30a",
+      "package_id": "ark:pkg:kiwix.devdocs.python",
+      "name": "Python 3 Language & Standard Library (DevDocs)",
+      "version": "2026-10",
+      "description": "Offline Python 3 documentation covering syntax, standard modules, asyncio, typing, and recipes.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "devdocs_en_python_2026-10.zim",
+      "publisher": "OpenZIM / DevDocs / PSF",
+      "license_spdx": "PSF-2.0",
+      "download_bytes": 4775641,
+      "installed_bytes": 4775641,
+      "estimated_index_bytes": 3200000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "f9ac72bb99c0b29f57ddff1c686e83b63b35568d35dc58b63bdd7ef554a83009",
       "mirrors": [
-        {
-          "url": "https://protomaps.github.io/PMTiles/protomaps(vector)ODbL_firenze.pmtiles",
-          "priority": 1,
-          "region": "global"
-        }
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_python_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_python_2026-10.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
@@ -77,16 +176,73 @@
       "estimated_ram_bytes": 12582912,
       "sha256_hex": "90350f0cf55b26190b7fdc3b52f06fb263d835d4458f7c870be15a0a6a856023",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/devdocs/devdocs_en_rust_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:maps.protomaps.firenze",
+      "name": "Protomaps OpenStreetMap — Florence Vector Map (Starter)",
+      "version": "2026-12",
+      "description": "Compact 6.3 MB offline OpenStreetMap vector tile archive (.pmtiles v3) to test zero-copy offline maps immediately.",
+      "category": "maps",
+      "languages": ["en", "it"],
+      "format": "pmtiles",
+      "file_name": "protomaps_firenze.pmtiles",
+      "publisher": "Protomaps / OpenStreetMap Contributors",
+      "license_spdx": "ODbL-1.0",
+      "download_bytes": 6601156,
+      "installed_bytes": 6601156,
+      "estimated_index_bytes": 0,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "7190f3d807a62f4f012b574007c96b809f6842f45a6b0c508639331fc68fd30a",
+      "mirrors": [
+        { "url": "https://protomaps.github.io/PMTiles/protomaps(vector)ODbL_firenze.pmtiles", "priority": 1, "region": "global" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.gutenberg.ru",
+      "name": "Project Gutenberg — Русская классика (Books)",
+      "version": "2026-01",
+      "description": "Public-domain Russian literature classics formatted cleanly for zero-copy offline reading.",
+      "category": "books",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "gutenberg_ru_all_2026-01.zim",
+      "publisher": "OpenZIM / Project Gutenberg",
+      "license_spdx": "Public-Domain",
+      "download_bytes": 7233753,
+      "installed_bytes": 7233753,
+      "estimated_index_bytes": 4800000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "b31da262b5a2bf3052bc0955f703c2af4b66e3a0ba0fc3006a0b26e4972e5750",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/gutenberg/gutenberg_ru_all_2026-01.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/gutenberg/gutenberg_ru_all_2026-01.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.zimgit.water.en",
+      "name": "Zimgit Field Water Purification & Sanitation Guides",
+      "version": "2024-08",
+      "description": "Compact practical field manuals for water filtration, boiling, disinfection, and safe storage.",
+      "category": "survival",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "zimgit-water_en_2024-08.zim",
+      "publisher": "OpenZIM / Zimgit",
+      "license_spdx": "Public-Domain",
+      "download_bytes": 20924451,
+      "installed_bytes": 20924451,
+      "estimated_index_bytes": 8000000,
+      "estimated_ram_bytes": 12582912,
+      "sha256_hex": "392c7bc970a44fddd61dd17f6eabf1f4e21936f2d5c27c83093e1dc475cb56b6",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/other/zimgit-water_en_2024-08.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/zimgit-water_en_2024-08.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
@@ -107,16 +263,250 @@
       "estimated_ram_bytes": 16777216,
       "sha256_hex": "e0cabb299ce29d7a60e0a65cab4d3e14d8e60b5995daeb60b2932bbac04e505b",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikibooks.ru",
+      "name": "Викиучебник (Русский — Полный текст без фото)",
+      "version": "2026-10",
+      "description": "Open-content Russian textbooks covering programming, math, physics, languages, and crafts.",
+      "category": "books",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "wikibooks_ru_all_nopic_2026-10.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 44231503,
+      "installed_bytes": 44231503,
+      "estimated_index_bytes": 22000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "c309369f56566b4783f67c1e72ed5375347333ba2947af355bc1334f788ed897",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/wikibooks/wikibooks_ru_all_nopic_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikibooks/wikibooks_ru_all_nopic_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.zimgit.medicine.en",
+      "name": "Zimgit Field & Emergency Medicine Library",
+      "version": "2024-08",
+      "description": "Curated offline first-aid, triage, trauma, and field medical reference handbooks (70 MB).",
+      "category": "medicine",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "zimgit-medicine_en_2024-08.zim",
+      "publisher": "OpenZIM / Zimgit",
+      "license_spdx": "Public-Domain",
+      "download_bytes": 70179585,
+      "installed_bytes": 70179585,
+      "estimated_index_bytes": 24000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "a86c31b93e9800aae2cd812ef18cbf9c087a7537784c62fbc259db7f9f9d18c0",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/other/zimgit-medicine_en_2024-08.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/zimgit-medicine_en_2024-08.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikivoyage.ru",
+      "name": "Викигид (Русский — Мировой путеводитель)",
+      "version": "2026-12",
+      "description": "Offline worldwide travel guides, cities, routes, transit, and safety tips in Russian.",
+      "category": "books",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "wikivoyage_ru_all_nopic_2026-12.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 121949591,
+      "installed_bytes": 121949591,
+      "estimated_index_bytes": 48000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "9d7292a0d827affe89ad3022883bb8b699b57ec2829ff12e95e6d93b423e61dc",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/wikivoyage/wikivoyage_ru_all_nopic_2026-12.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikivoyage/wikivoyage_ru_all_nopic_2026-12.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.appropedia.en",
+      "name": "Appropedia — Off-Grid Solar, Agriculture & Appropriate Tech",
+      "version": "2026-02",
+      "description": "Collaborative wiki covering sustainable engineering, rainwater harvesting, solar power, and DIY tools.",
+      "category": "engineering",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "appropedia_en_all_maxi_2026-02.zim",
+      "publisher": "OpenZIM / Appropedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 581641351,
+      "installed_bytes": 581641351,
+      "estimated_index_bytes": 65000000,
+      "estimated_ram_bytes": 16777216,
+      "sha256_hex": "dcf200ba723c27397e1c9a2e4891ff91fa13993df1fa285315190d8525a53469",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/other/appropedia_en_all_maxi_2026-02.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/appropedia_en_all_maxi_2026-02.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.zimgit.postdisaster.en",
+      "name": "Zimgit Post-Disaster Resilience & Field Engineering Pack",
+      "version": "2024-05",
+      "description": "Comprehensive emergency preparedness library covering shelter, power, radio, agriculture, and logistics.",
+      "category": "survival",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "zimgit-post-disaster_en_2024-05.zim",
+      "publisher": "OpenZIM / Zimgit",
+      "license_spdx": "Public-Domain",
+      "download_bytes": 644665513,
+      "installed_bytes": 644665513,
+      "estimated_index_bytes": 80000000,
+      "estimated_ram_bytes": 20971520,
+      "sha256_hex": "0ba9bb358b768b94eb0d7920752fe356bf097de514ee61843f3a4da6cce174f8",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/other/zimgit-post-disaster_en_2024-05.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/zimgit-post-disaster_en_2024-05.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.stackexchange.unix",
+      "name": "Unix & Linux StackExchange Q&A Archive",
+      "version": "2026-10",
+      "description": "Offline engineering Q&A covering Linux administration, shells, systemd, filesystems, and networking.",
+      "category": "computing",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "unix.stackexchange.com_en_all_2026-10.zim",
+      "publisher": "OpenZIM / StackExchange",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 1316253305,
+      "installed_bytes": 1316253305,
+      "estimated_index_bytes": 150000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "793f0fbaf64e9eb8d2fd59fec80f62cf94acb22ca94c87eb25ae145dd589e551",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/stack_exchange/unix.stackexchange.com_en_all_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/stack_exchange/unix.stackexchange.com_en_all_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikipedia.ru.top",
+      "name": "Википедия (Русский — Топ 50 000 статей, компактная)",
+      "version": "2026-10",
+      "description": "Best starting Russian Wikipedia: top 50,000 essential articles without images in just 1.2 GiB.",
+      "category": "encyclopedia",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "wikipedia_ru_top_nopic_2026-10.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 1324258846,
+      "installed_bytes": 1324258846,
+      "estimated_index_bytes": 145000000,
+      "estimated_ram_bytes": 20971520,
+      "sha256_hex": "904c780047eadf27835da47fb38413ffddd45dd1b9b060908ecd0937b4d2b078",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_top_nopic_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_ru_top_nopic_2026-10.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wiktionary.ru",
+      "name": "Викисловарь (Русский — Полный словарь без фото)",
+      "version": "2026-09",
+      "description": "Complete Russian dictionary with definitions, etymology, morphology, synonyms, and translations.",
+      "category": "books",
+      "languages": ["ru"],
+      "format": "zim",
+      "file_name": "wiktionary_ru_all_nopic_2026-09.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 2146353166,
+      "installed_bytes": 2146353166,
+      "estimated_index_bytes": 180000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "ee32465ee8f8456826331b50ba26a66ee1d733d2ad62b71086d056abaa5403ea",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/wiktionary/wiktionary_ru_all_nopic_2026-09.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wiktionary/wiktionary_ru_all_nopic_2026-09.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.mdwiki.en",
+      "name": "MDWiki — Complete Illustrated Medical Encyclopaedia",
+      "version": "2025-11",
+      "description": "Offline medical encyclopaedia curated by clinicians from Wikimedia medicine articles (illustrated).",
+      "category": "medicine",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "mdwiki_en_all_maxi_2025-11.zim",
+      "publisher": "OpenZIM / Wiki Project Med",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 2302838768,
+      "installed_bytes": 2302838768,
+      "estimated_index_bytes": 190000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "ee51df7860dbcab8c628aad32cf9972726ab708d784cdaf3e217d596920edf80",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/other/mdwiki_en_all_maxi_2025-11.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/other/mdwiki_en_all_maxi_2025-11.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.wikipedia.en.top",
+      "name": "Wikipedia (English — Top 50,000 Essential Articles)",
+      "version": "2026-12",
+      "description": "Fast, balanced English Wikipedia with the 50,000 most important articles without photos (3.2 GiB).",
+      "category": "encyclopedia",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "wikipedia_en_top_nopic_2026-12.zim",
+      "publisher": "OpenZIM / Wikimedia",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 3467743184,
+      "installed_bytes": 3467743184,
+      "estimated_index_bytes": 260000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "e587d14ebbb7fbe3809e14ffc221ec19d33beb1b2df602117906ffc8f6ec9705",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_top_nopic_2026-12.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_top_nopic_2026-12.zim", "priority": 2, "region": "eu" }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "package_id": "ark:pkg:kiwix.stackexchange.electronics",
+      "name": "Electrical Engineering StackExchange Q&A Archive",
+      "version": "2026-10",
+      "description": "Offline circuit design, PCB layout, microcontrollers, radio, power electronics, and troubleshooting archive.",
+      "category": "engineering",
+      "languages": ["en"],
+      "format": "zim",
+      "file_name": "electronics.stackexchange.com_en_all_2026-10.zim",
+      "publisher": "OpenZIM / StackExchange",
+      "license_spdx": "CC-BY-SA-4.0",
+      "download_bytes": 4261397539,
+      "installed_bytes": 4261397539,
+      "estimated_index_bytes": 290000000,
+      "estimated_ram_bytes": 25165824,
+      "sha256_hex": "b28e58b24ed55c602265729b34b0c6cc4e12228e6fe2f55df5b5e9eae169b266",
+      "mirrors": [
+        { "url": "https://download.kiwix.org/zim/stack_exchange/electronics.stackexchange.com_en_all_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/stack_exchange/electronics.stackexchange.com_en_all_2026-10.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
@@ -137,16 +527,8 @@
       "estimated_ram_bytes": 16777216,
       "sha256_hex": "42a7940cd71c44468055fd7d40837d45e51f2762a4e7da33a28f7ee3e2e6e003",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
@@ -167,16 +549,8 @@
       "estimated_ram_bytes": 25165824,
       "sha256_hex": "350d8956ee3d7abe2839c464c3a983f93d6934a16c7f04b10715b49439dfd349",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_en_all_mini_2026-09.zim", "priority": 2, "region": "eu" }
       ]
     },
     {
@@ -197,16 +571,8 @@
       "estimated_ram_bytes": 25165824,
       "sha256_hex": "be67a1b14cde2ceb74cd173606da367e238b7b5812e2a2e87de124899e912c7d",
       "mirrors": [
-        {
-          "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
-          "priority": 1,
-          "region": "global"
-        },
-        {
-          "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim",
-          "priority": 2,
-          "region": "eu"
-        }
+        { "url": "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim", "priority": 1, "region": "global" },
+        { "url": "https://mirror.download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim", "priority": 2, "region": "eu" }
       ]
     }
   ]

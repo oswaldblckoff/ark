@@ -3,11 +3,14 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ark_types::{ArkError, PackageId};
+use ark_types::{ArkError, LEARN_SQLITE_SCHEMA_VERSION, PackageId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::courses::{CourseProgressSummary, OfflineCourseManifest, QuizGradeReport};
+use crate::courses::{
+    CourseDetailView, CourseProgressSummary, LessonProgressEntry, OfflineCourseManifest,
+    QuizGradeReport,
+};
 use crate::fsrs::{CardMemoryState, ReviewRating, schedule_fsrs_review};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +81,16 @@ impl LearnStore {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > LEARN_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "ARK Learn database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{LEARN_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| ArkError::CatalogFailure(format!("learn wal checkpoint failed: {e}")))
@@ -88,6 +101,16 @@ impl LearnStore {
             .conn
             .lock()
             .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+
+        let existing_ver: u32 = guard
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_ver > LEARN_SQLITE_SCHEMA_VERSION {
+            return Err(ArkError::CatalogFailure(format!(
+                "ARK Learn database uses schema v{existing_ver}, which requires a newer version of ARK (current engine supports up to v{LEARN_SQLITE_SCHEMA_VERSION})."
+            )));
+        }
+
         guard
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -131,6 +154,16 @@ impl LearnStore {
                  );",
             )
             .map_err(|e| ArkError::CatalogFailure(format!("learn schema init failed: {e}")))?;
+
+        if existing_ver < LEARN_SQLITE_SCHEMA_VERSION {
+            guard
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {LEARN_SQLITE_SCHEMA_VERSION};"
+                ))
+                .map_err(|e| {
+                    ArkError::CatalogFailure(format!("learn user_version stamp failed: {e}"))
+                })?;
+        }
         Ok(())
     }
 
@@ -282,6 +315,54 @@ impl LearnStore {
             )
             .map_err(|e| ArkError::CatalogFailure(format!("delete card failed: {e}")))?;
         Ok(())
+    }
+
+    pub fn update_flashcard(
+        &self,
+        card_id: i64,
+        deck_name: &str,
+        front_prompt: &str,
+        back_answer: &str,
+    ) -> Result<FlashcardRecord, ArkError> {
+        let deck = if deck_name.trim().is_empty() {
+            "General"
+        } else {
+            deck_name.trim()
+        };
+        if front_prompt.trim().is_empty() || back_answer.trim().is_empty() {
+            return Err(ArkError::InvalidManifest(
+                "flashcard front_prompt and back_answer must not be empty".into(),
+            ));
+        }
+
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        let changed = guard
+            .execute(
+                "UPDATE flashcards
+                 SET deck_name = ?1, front_prompt = ?2, back_answer = ?3
+                 WHERE card_id = ?4",
+                params![deck, front_prompt.trim(), back_answer.trim(), card_id],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("update_flashcard failed: {e}")))?;
+        if changed == 0 {
+            return Err(ArkError::EntryNotFound {
+                package: "ark-learn".into(),
+                path: format!("card/{card_id}"),
+            });
+        }
+        guard
+            .query_row(
+                "SELECT card_id, deck_name, front_prompt, back_answer, source_package_id,
+                        source_entry_path, source_quote, stability_days, difficulty, reps, lapses,
+                        last_review_unix, due_unix
+                 FROM flashcards WHERE card_id = ?1",
+                params![card_id],
+                Self::map_card_row,
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("lookup updated card failed: {e}")))
     }
 
     pub fn review_flashcard(
@@ -525,6 +606,77 @@ impl LearnStore {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    pub fn get_course_detail(&self, course_id: &str) -> Result<CourseDetailView, ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        let raw_json: String = guard
+            .query_row(
+                "SELECT manifest_json FROM courses WHERE course_id = ?1",
+                params![course_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ArkError::CatalogFailure(format!("course detail lookup failed: {e}")))?
+            .ok_or_else(|| ArkError::EntryNotFound {
+                package: "ark-learn".into(),
+                path: course_id.to_owned(),
+            })?;
+
+        let manifest: OfflineCourseManifest = serde_json::from_str(&raw_json)
+            .map_err(|e| ArkError::InvalidManifest(format!("corrupt stored course: {e}")))?;
+
+        let mut stmt = guard
+            .prepare(
+                "SELECT lesson_id, best_score_pct, completed
+                 FROM lesson_progress
+                 WHERE course_id = ?1",
+            )
+            .map_err(|e| {
+                ArkError::CatalogFailure(format!("prepare lesson_progress failed: {e}"))
+            })?;
+
+        let lesson_progress = stmt
+            .query_map(params![course_id], |r| {
+                let score_i64: i64 = r.get(1)?;
+                let done_i64: i64 = r.get(2)?;
+                Ok(LessonProgressEntry {
+                    lesson_id: r.get(0)?,
+                    best_score_pct: u8::try_from(score_i64.clamp(0, 100)).unwrap_or(0),
+                    completed: done_i64 != 0,
+                })
+            })
+            .map_err(|e| ArkError::CatalogFailure(format!("query lesson_progress failed: {e}")))?
+            .filter_map(Result::ok)
+            .collect();
+
+        Ok(CourseDetailView {
+            manifest,
+            lesson_progress,
+        })
+    }
+
+    pub fn delete_course(&self, course_id: &str) -> Result<(), ArkError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| ArkError::CatalogFailure("learn sqlite mutex poisoned".into()))?;
+        guard
+            .execute(
+                "DELETE FROM lesson_progress WHERE course_id = ?1",
+                params![course_id],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("delete course progress failed: {e}")))?;
+        guard
+            .execute(
+                "DELETE FROM courses WHERE course_id = ?1",
+                params![course_id],
+            )
+            .map_err(|e| ArkError::CatalogFailure(format!("delete course failed: {e}")))?;
+        Ok(())
+    }
+
     fn map_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FlashcardRecord> {
         let pkg_opt: Option<String> = r.get(4)?;
         let last_opt: Option<i64> = r.get(11)?;
@@ -609,5 +761,33 @@ mod tests {
 
         let progress = store.list_course_progress().expect("list progress");
         assert_eq!(progress[0].completion_pct, 100);
+
+        let detail = store
+            .get_course_detail("ark.course.first-aid")
+            .expect("get course detail");
+        assert_eq!(detail.manifest.lessons.len(), 1);
+        assert_eq!(detail.lesson_progress.len(), 1);
+        assert!(detail.lesson_progress[0].completed);
+
+        let edited = store
+            .update_flashcard(
+                card.card_id,
+                "Physics Core",
+                "Standard Earth gravity g0?",
+                "9.80665 m/s^2",
+            )
+            .expect("update card");
+        assert_eq!(edited.deck_name, "Physics Core");
+        assert_eq!(edited.front_prompt, "Standard Earth gravity g0?");
+
+        store
+            .delete_course("ark.course.first-aid")
+            .expect("delete course");
+        assert!(
+            store
+                .list_course_progress()
+                .expect("after delete")
+                .is_empty()
+        );
     }
 }

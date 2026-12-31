@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { pickDirectory, pickSaveFile } from "../lib/dialogs";
   import type {
     HardwareTelemetry,
     InstalledPackageRecord,
@@ -44,7 +45,7 @@
   let targetDevice = $state<TargetDeviceClass>("usb_portable");
   let limitGib = $state(32);
   let microMib = $state(32);
-  let includeInstaller = $state(false);
+  let includeIndexes = $state(true);
   let includeVault = $state(true);
   let includeLearn = $state(true);
   let selectedPkgIds = $state<string[]>([]);
@@ -117,7 +118,7 @@
           archive_source_path: null,
           index_source_dir: null,
         })),
-      include_prebuilt_indexes: !isMicro && enabledModules.includes("full_text_search"),
+      include_prebuilt_indexes: !isMicro && includeIndexes && enabledModules.includes("full_text_search"),
       include_personal_vault: includeVault,
       estimated_vault_bytes: isMicro ? 256 * 1024 : 2 * 1024 ** 2,
       include_learn_progress: !isMicro && includeLearn,
@@ -131,6 +132,26 @@
     } catch (err) {
       status = String(err);
     }
+  }
+
+  async function browseExportDir() {
+    const picked = await pickDirectory("Select Destination USB / Export Folder", exportDir);
+    if (picked) exportDir = picked;
+  }
+
+  async function browseImportDir() {
+    const picked = await pickDirectory("Select ARK Porter Backup Folder", importDir);
+    if (picked) importDir = picked;
+  }
+
+  async function browseMicroOutput() {
+    const picked = await pickSaveFile(
+      "Save ESP32 .arkmicro Knowledge Pack",
+      "ark-pack.arkmicro",
+      "ARK Micro Pack",
+      ["arkmicro"],
+    );
+    if (picked) microOut = picked;
   }
 
   async function exportUsb() {
@@ -352,8 +373,8 @@
               <span>Flashcards &amp; Course Progress</span>
             </label>
             <label class="chk-row">
-              <input type="checkbox" bind:checked={includeInstaller} onchange={refreshPreview} />
-              <span>Include Search Indexes (faster on phones)</span>
+              <input type="checkbox" bind:checked={includeIndexes} onchange={refreshPreview} />
+              <span>Include Prebuilt Search Indexes (faster instant search on phones)</span>
             </label>
           {/if}
 
@@ -388,6 +409,7 @@
           <strong>Compile Compact .arkmicro File for ESP32 / E-Ink</strong>
           <div class="row">
             <input bind:value={microOut} placeholder="Output path (e.g. D:/ark.arkmicro)" style="flex:1" />
+            <button type="button" class="ark-btn" onclick={browseMicroOutput}>Browse…</button>
             <button type="button" class="ark-btn-primary" onclick={compileMicro}>
               Compile .arkmicro
             </button>
@@ -399,6 +421,7 @@
           <strong>Export to Folder / USB Stick or Share over Local Wi-Fi</strong>
           <div class="row">
             <input bind:value={exportDir} placeholder="USB drive or destination folder path…" style="flex:1" />
+            <button type="button" class="ark-btn" onclick={browseExportDir}>Browse…</button>
             <button type="button" class="ark-btn" onclick={exportUsb}>
               <ArkIcon name="act-export" size={14} {motionTier} />
               Save to USB / Folder
@@ -439,6 +462,7 @@
       <p class="hint">Select a folder created by ARK Porter. Identical files are skipped automatically using SHA-256 checksums.</p>
       <div class="row">
         <input bind:value={importDir} placeholder="Path to USB / backup folder…" style="flex:1" />
+        <button type="button" class="ark-btn" onclick={browseImportDir}>Browse…</button>
         <button type="button" class="ark-btn-primary" onclick={receiveUsb}>
           Import from Folder
         </button>
@@ -464,13 +488,13 @@
 
 <style>
   .porter-page {
+    width: 100%;
     height: 100%;
     overflow-y: auto;
-    padding: 18px 22px;
+    padding: 18px 24px 32px;
     display: grid;
     gap: 14px;
     align-content: start;
-    max-width: 860px;
   }
   .porter-hero {
     display: flex;

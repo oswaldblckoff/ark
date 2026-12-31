@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { themeStore } from "./lib/theme.svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { matchesShortcut, themeStore } from "./lib/theme.svelte";
   import { collectLeaves, workspaceStore } from "./lib/workspace.svelte";
   import type {
     EngineSnapshot,
     HardwareTelemetry,
+    IndexProgress,
     InstalledPackageRecord,
     MotionTier,
     ResourceMode,
@@ -17,6 +19,8 @@
   import TileTree from "./components/TileTree.svelte";
   import FloatingWindowLayer from "./components/FloatingWindowLayer.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import QuickCaptureModal from "./components/QuickCaptureModal.svelte";
+  import ContextMenu from "./components/ContextMenu.svelte";
   import ArkIcon from "./components/ArkIcon.svelte";
   import ArkLottie from "./components/ArkLottie.svelte";
 
@@ -25,11 +29,18 @@
   let packages = $state<InstalledPackageRecord[]>([]);
   let notes = $state<SavedNoteSummary[]>([]);
   let omnibarOpen = $state(false);
+  let quickCaptureOpen = $state(false);
+  let bgIndexProgress = $state<IndexProgress | null>(null);
   let showSplash = $state(themeStore.config.showSplashOnBoot);
 
   const motionTier = $derived<MotionTier>(snapshot?.motion_tier ?? "essential");
   const leavesCount = $derived(collectLeaves(workspaceStore.currentDesktop.root).length);
   const visibleTree = $derived.by<TileNode>(() => {
+    // On mobile / narrow viewports, collapse split panes into the single active pane
+    // while keeping the desktop split tree intact when resizing back up.
+    if (themeStore.isMobile) {
+      return workspaceStore.activeLeaf;
+    }
     const d = workspaceStore.currentDesktop;
     if (d.zoomedLeafId) {
       const zoomed = collectLeaves(d.root).find((l) => l.id === d.zoomedLeafId);
@@ -40,10 +51,16 @@
 
   async function refreshEngine() {
     try {
-      snapshot = await invoke<EngineSnapshot>("get_engine_snapshot");
-      hardware = await invoke<HardwareTelemetry>("get_hardware_telemetry");
-      packages = await invoke<InstalledPackageRecord[]>("list_installed_packages");
-      notes = await invoke<SavedNoteSummary[]>("list_vault_notes");
+      const [snap, hw, pkgs, noteList] = await Promise.all([
+        invoke<EngineSnapshot>("get_engine_snapshot"),
+        invoke<HardwareTelemetry>("get_hardware_telemetry"),
+        invoke<InstalledPackageRecord[]>("list_installed_packages"),
+        invoke<SavedNoteSummary[]>("list_vault_notes"),
+      ]);
+      snapshot = snap;
+      hardware = hw;
+      packages = pkgs;
+      notes = noteList;
     } catch {
       // Non-Tauri browser preview fallback
     }
@@ -55,43 +72,90 @@
     } catch {}
   }
 
+  function isTypingInField(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    return (
+      target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable
+    );
+  }
+
   function handleGlobalShortcuts(e: KeyboardEvent) {
-    const key = e.key.toLowerCase();
-    if ((e.ctrlKey || e.metaKey) && key === "k") {
+    const sc = themeStore.config.shortcuts;
+    const hasModifier = e.ctrlKey || e.metaKey || e.altKey || e.key.startsWith("F");
+    if (!hasModifier && isTypingInField(e.target)) return;
+
+    if (
+      matchesShortcut(e, sc.omnibar) ||
+      ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "p")
+    ) {
       e.preventDefault();
       omnibarOpen = !omnibarOpen;
       return;
     }
-    if (e.key === "F11") {
+    if (matchesShortcut(e, sc.quickCapture)) {
+      e.preventDefault();
+      quickCaptureOpen = !quickCaptureOpen;
+      return;
+    }
+    if (matchesShortcut(e, sc.newNote)) {
+      e.preventDefault();
+      workspaceStore.openView("vault");
+      return;
+    }
+    if (matchesShortcut(e, sc.settings)) {
+      e.preventDefault();
+      workspaceStore.openView("settings");
+      return;
+    }
+    if (matchesShortcut(e, sc.toggleTheme)) {
+      e.preventDefault();
+      themeStore.toggleLightDark();
+      return;
+    }
+    if (matchesShortcut(e, sc.zenMode)) {
       e.preventDefault();
       workspaceStore.zenMode = !workspaceStore.zenMode;
       return;
     }
-    if (e.altKey) {
-      if (["1", "2", "3", "4"].includes(e.key)) {
-        e.preventDefault();
-        workspaceStore.switchWorkspace(Number(e.key) - 1);
-      } else if (e.key === "\\") {
+    if (matchesShortcut(e, sc.closeTab)) {
+      e.preventDefault();
+      const leaf = workspaceStore.activeLeaf;
+      if (leaf && workspaceStore.activeTab) {
+        workspaceStore.closeTab(leaf.id, workspaceStore.activeTab.id);
+      }
+      return;
+    }
+
+    if (!themeStore.isMobile) {
+      if (matchesShortcut(e, sc.splitRight)) {
         e.preventDefault();
         workspaceStore.splitLeaf(workspaceStore.activeLeaf.id, "row");
-      } else if (e.key === "-") {
+        return;
+      }
+      if (matchesShortcut(e, sc.splitDown)) {
         e.preventDefault();
         workspaceStore.splitLeaf(workspaceStore.activeLeaf.id, "col");
-      } else if (key === "f") {
+        return;
+      }
+      if (matchesShortcut(e, sc.zoomTile)) {
         e.preventDefault();
         workspaceStore.toggleZoomLeaf();
-      } else if (key === "w") {
-        e.preventDefault();
-        const leaf = workspaceStore.activeLeaf;
-        if (leaf && workspaceStore.activeTab) {
-          workspaceStore.closeTab(leaf.id, workspaceStore.activeTab.id);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (["1", "2", "3", "4"].includes(e.key)) {
+          e.preventDefault();
+          workspaceStore.switchWorkspace(Number(e.key) - 1);
+        } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+          e.preventDefault();
+          workspaceStore.cycleFocus(1);
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          workspaceStore.cycleFocus(-1);
         }
-      } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-        e.preventDefault();
-        workspaceStore.cycleFocus(1);
-      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-        e.preventDefault();
-        workspaceStore.cycleFocus(-1);
       }
     }
   }
@@ -102,6 +166,55 @@
     void themeStore.hydrateFromPortableConfig();
     void workspaceStore.hydrateFromPortableConfig();
 
+    let unlistenTrayAction: (() => void) | null = null;
+    let unlistenTraySnap: (() => void) | null = null;
+    void listen<string>("ark://tray-action", (ev) => {
+      if (ev.payload === "omnibar") {
+        omnibarOpen = true;
+      } else if (ev.payload === "quick_capture") {
+        quickCaptureOpen = true;
+      } else if (ev.payload === "new_note") {
+        workspaceStore.openView("vault");
+      } else if (ev.payload === "library") {
+        workspaceStore.openView("library");
+      }
+    })
+      .then((fn) => (unlistenTrayAction = fn))
+      .catch(() => {});
+
+    // Gentle non-blocking background full-text indexer (auto-pauses in Eco mode or when idle/done)
+    let bgBusy = false;
+    const bgIndexInterval = setInterval(() => {
+      if (
+        bgBusy ||
+        document.hidden ||
+        !snapshot?.budget_report.background_jobs_allowed ||
+        snapshot?.resource_mode === "eco"
+      ) {
+        return;
+      }
+      bgBusy = true;
+      void invoke<IndexProgress | null>("step_background_indexing")
+        .then((prog) => {
+          bgIndexProgress = prog;
+          if (prog) {
+            void invoke<EngineSnapshot>("get_engine_snapshot")
+              .then((s) => (snapshot = s))
+              .catch(() => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          bgBusy = false;
+        });
+    }, 2600);
+
+    void listen<EngineSnapshot>("ark://tray-snapshot", (ev) => {
+      snapshot = ev.payload;
+    })
+      .then((fn) => (unlistenTraySnap = fn))
+      .catch(() => {});
+
     const splashTimer = showSplash
       ? setTimeout(() => {
           showSplash = false;
@@ -111,8 +224,9 @@
     const syncVisibility = () => {
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
       const lifecycle = document.hidden ? "background" : "foreground";
+      const formFactor = themeStore.isMobile ? "phone" : null;
       void invoke<EngineSnapshot>("update_mobile_runtime_state", {
-        formFactor: null,
+        formFactor,
         lifecycle,
         thermal: "nominal",
         prefersReducedMotion: reduced,
@@ -122,25 +236,51 @@
     };
 
     // Ensure every <input>, <select>, and <textarea> always carries a unique `name` attribute
-    // so Chromium / WebView2 DevTools never flags unnamed form controls.
     let fieldSeq = 0;
-    const ensureNamedFormFields = () => {
-      const unnamed = document.querySelectorAll<HTMLElement>(
-        "input:not([name]):not([id]), select:not([name]):not([id]), textarea:not([name]):not([id])",
-      );
-      for (const el of unnamed) {
+    const tagElement = (el: HTMLElement) => {
+      if (!el.hasAttribute("name") && !el.hasAttribute("id")) {
         fieldSeq += 1;
         el.setAttribute("name", `ark-field-${fieldSeq}`);
       }
     };
-    ensureNamedFormFields();
-    const formObserver = new MutationObserver(ensureNamedFormFields);
+    const scanContainer = (root: ParentNode) => {
+      if (root instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA)$/.test(root.tagName)) {
+        tagElement(root);
+      }
+      root.querySelectorAll<HTMLElement>("input, select, textarea").forEach(tagElement);
+    };
+    scanContainer(document.body);
+    const pendingRoots = new Set<HTMLElement>();
+    let scanTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushPending = () => {
+      scanTimer = null;
+      for (const node of pendingRoots) {
+        if (node.isConnected) scanContainer(node);
+      }
+      pendingRoots.clear();
+    };
+    const formObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const added of m.addedNodes) {
+          if (added instanceof HTMLElement) {
+            pendingRoots.add(added);
+          }
+        }
+      }
+      if (pendingRoots.size > 0 && scanTimer === null) {
+        scanTimer = setTimeout(flushPending, 200);
+      }
+    });
     formObserver.observe(document.body, { childList: true, subtree: true });
 
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
+      clearInterval(bgIndexInterval);
       if (splashTimer) clearTimeout(splashTimer);
+      if (scanTimer) clearTimeout(scanTimer);
+      if (unlistenTrayAction) unlistenTrayAction();
+      if (unlistenTraySnap) unlistenTraySnap();
       formObserver.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("keydown", handleGlobalShortcuts);
@@ -148,61 +288,81 @@
   });
 </script>
 
-<div class="ark-window">
+<div class={["ark-window", themeStore.isMobile && "is-mobile"]}>
   {#if !workspaceStore.zenMode}
     <Waybar
       {snapshot}
       {hardware}
+      {bgIndexProgress}
       {motionTier}
       onOpenOmnibar={() => (omnibarOpen = true)}
+      onOpenQuickCapture={() => (quickCaptureOpen = true)}
       onChangeResourceMode={setResourceMode}
     />
   {/if}
 
-  {#if themeStore.config.dockPosition === "top"}
-    <NavDock {motionTier} dueCardCount={snapshot?.flashcard_due_count ?? 0} />
+  {#if !themeStore.isMobile && themeStore.config.dockPosition === "top"}
+    <NavDock
+      {motionTier}
+      dueCardCount={snapshot?.flashcard_due_count ?? 0}
+      {snapshot}
+      onChangeResourceMode={setResourceMode}
+    />
   {/if}
 
   <div class="ark-body">
-    {#if themeStore.config.dockPosition === "left"}
-      <NavDock {motionTier} dueCardCount={snapshot?.flashcard_due_count ?? 0} />
+    {#if !themeStore.isMobile && themeStore.config.dockPosition === "left"}
+      <NavDock
+        {motionTier}
+        dueCardCount={snapshot?.flashcard_due_count ?? 0}
+        {snapshot}
+        onChangeResourceMode={setResourceMode}
+      />
     {/if}
 
     <main
       class="tiling-canvas"
-      style="padding: {workspaceStore.zenMode ? '0px' : 'var(--ark-gap)'};"
+      style="padding: {workspaceStore.zenMode || themeStore.isMobile ? '0px' : 'var(--ark-gap)'};"
     >
       <TileTree
         node={visibleTree}
-        isMultiTile={leavesCount > 1}
+        isMultiTile={!themeStore.isMobile && leavesCount > 1}
         {snapshot}
         {hardware}
         {packages}
         {notes}
         {motionTier}
         onOpenOmnibar={() => (omnibarOpen = true)}
+        onOpenQuickCapture={() => (quickCaptureOpen = true)}
         onSetResourceMode={setResourceMode}
         onRefreshEngine={refreshEngine}
       />
     </main>
   </div>
 
-  {#if themeStore.config.dockPosition === "bottom"}
-    <NavDock {motionTier} dueCardCount={snapshot?.flashcard_due_count ?? 0} />
+  {#if themeStore.isMobile || themeStore.config.dockPosition === "bottom"}
+    <NavDock
+      {motionTier}
+      dueCardCount={snapshot?.flashcard_due_count ?? 0}
+      {snapshot}
+      onChangeResourceMode={setResourceMode}
+    />
   {/if}
 
-  <FloatingWindowLayer
-    {snapshot}
-    {hardware}
-    {packages}
-    {notes}
-    {motionTier}
-    onOpenOmnibar={() => (omnibarOpen = true)}
-    onSetResourceMode={setResourceMode}
-    onRefreshEngine={refreshEngine}
-  />
+  {#if !themeStore.isMobile}
+    <FloatingWindowLayer
+      {snapshot}
+      {hardware}
+      {packages}
+      {notes}
+      {motionTier}
+      onOpenOmnibar={() => (omnibarOpen = true)}
+      onSetResourceMode={setResourceMode}
+      onRefreshEngine={refreshEngine}
+    />
+  {/if}
 
-  {#if workspaceStore.pointerDrag}
+  {#if workspaceStore.pointerDrag && !themeStore.isMobile}
     <div
       class="tab-drag-ghost"
       style="left: {workspaceStore.pointerDrag.clientX + 12}px; top: {workspaceStore.pointerDrag.clientY + 12}px;"
@@ -216,8 +376,26 @@
     open={omnibarOpen}
     {motionTier}
     onClose={() => (omnibarOpen = false)}
+    onOpenQuickCapture={() => {
+      omnibarOpen = false;
+      quickCaptureOpen = true;
+    }}
     onSetResourceMode={setResourceMode}
     onRefreshEngine={() => void refreshEngine()}
+  />
+
+  <QuickCaptureModal
+    open={quickCaptureOpen}
+    {motionTier}
+    onClose={() => (quickCaptureOpen = false)}
+    onSaved={refreshEngine}
+  />
+
+  <ContextMenu
+    {motionTier}
+    onOpenOmnibar={() => (omnibarOpen = true)}
+    onOpenQuickCapture={() => (quickCaptureOpen = true)}
+    onRefreshEngine={refreshEngine}
   />
 
   {#if showSplash && motionTier !== "off"}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { themeStore } from "../lib/theme.svelte";
   import {
     createTab,
     workspaceStore,
@@ -28,6 +29,7 @@
     notes: SavedNoteSummary[];
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
+    onOpenQuickCapture?: () => void;
     onSetResourceMode: (mode: ResourceMode) => void;
     onRefreshEngine: () => Promise<void>;
   }
@@ -41,6 +43,7 @@
     notes,
     motionTier,
     onOpenOmnibar,
+    onOpenQuickCapture,
     onSetResourceMode,
     onRefreshEngine,
   }: Props = $props();
@@ -100,6 +103,13 @@
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest("button")) return;
+
+    if (themeStore.isMobile) {
+      leaf.activeTabId = tab.id;
+      workspaceStore.focusLeaf(leaf.id);
+      workspaceStore.saveSession();
+      return;
+    }
 
     e.preventDefault();
     const startX = e.clientX;
@@ -247,6 +257,7 @@
         {notes}
         {motionTier}
         {onOpenOmnibar}
+        {onOpenQuickCapture}
         {onSetResourceMode}
         {onRefreshEngine}
       />
@@ -268,6 +279,7 @@
         {notes}
         {motionTier}
         {onOpenOmnibar}
+        {onOpenQuickCapture}
         {onSetResourceMode}
         {onRefreshEngine}
       />
@@ -278,11 +290,12 @@
   <section
     class={[
       "tile-leaf",
+      themeStore.isMobile && "mobile-leaf",
       workspaceStore.currentDesktop.activeLeafId === node.id && isMultiTile && "focused",
     ]}
     onpointerdown={() => workspaceStore.focusLeaf(node.id)}
   >
-    {#if !workspaceStore.zenMode}
+    {#if !workspaceStore.zenMode && (!themeStore.isMobile || node.tabs.length > 1)}
       <div
         class={[
           "tile-tabbar",
@@ -324,20 +337,22 @@
             >
               <ArkIcon name={tab.icon} size={13} {motionTier} />
               <span class="tab-label">{tab.title}</span>
+              {#if !themeStore.isMobile}
+                <button
+                  type="button"
+                  class="tab-float"
+                  title="Detach into Inner Floating Window"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    workspaceStore.popOutTabToFloating(node.id, tab.id);
+                  }}
+                >
+                  <ArkIcon name="ui-external-link" size={11} motionTier="off" />
+                </button>
+              {/if}
               <button
                 type="button"
-                class="tab-float"
-                title="Detach into Inner Floating Window"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  workspaceStore.popOutTabToFloating(node.id, tab.id);
-                }}
-              >
-                <ArkIcon name="ui-external-link" size={11} motionTier="off" />
-              </button>
-              <button
-                type="button"
-                class="tab-close"
+                class={["tab-close", themeStore.isMobile && "mobile-visible"]}
                 title="Close Tab"
                 onclick={(e) => {
                   e.stopPropagation();
@@ -365,45 +380,47 @@
           </button>
         </div>
 
-        <div class="tile-controls">
-          <button
-            type="button"
-            title="Pop Out Active Tab as Inner Floating Window"
-            onclick={() => workspaceStore.popOutTabToFloating(node.id, node.activeTabId)}
-          >
-            <ArkIcon name="ui-external-link" size={13} {motionTier} />
-          </button>
-          <button
-            type="button"
-            title="Split Right (Alt+\)"
-            onclick={() => workspaceStore.splitLeaf(node.id, "row")}
-          >
-            <span class="split-glyph split-glyph-v"></span>
-          </button>
-          <button
-            type="button"
-            title="Split Down (Alt+-)"
-            onclick={() => workspaceStore.splitLeaf(node.id, "col")}
-          >
-            <span class="split-glyph split-glyph-h"></span>
-          </button>
-          {#if isMultiTile || workspaceStore.currentDesktop.zoomedLeafId}
+        {#if !themeStore.isMobile}
+          <div class="tile-controls">
             <button
               type="button"
-              title="Maximize / Restore Tile (Alt+F)"
-              onclick={() => workspaceStore.toggleZoomLeaf(node.id)}
+              title="Pop Out Active Tab as Inner Floating Window"
+              onclick={() => workspaceStore.popOutTabToFloating(node.id, node.activeTabId)}
             >
-              <ArkIcon name="ui-fullscreen" size={13} {motionTier} />
+              <ArkIcon name="ui-external-link" size={13} {motionTier} />
             </button>
             <button
               type="button"
-              title="Close Tile"
-              onclick={() => workspaceStore.closeLeaf(node.id)}
+              title="Split Right ({themeStore.config.shortcuts.splitRight})"
+              onclick={() => workspaceStore.splitLeaf(node.id, "row")}
             >
-              <ArkIcon name="ui-close" size={13} {motionTier} />
+              <span class="split-glyph split-glyph-v"></span>
             </button>
-          {/if}
-        </div>
+            <button
+              type="button"
+              title="Split Down ({themeStore.config.shortcuts.splitDown})"
+              onclick={() => workspaceStore.splitLeaf(node.id, "col")}
+            >
+              <span class="split-glyph split-glyph-h"></span>
+            </button>
+            {#if isMultiTile || workspaceStore.currentDesktop.zoomedLeafId}
+              <button
+                type="button"
+                title="Maximize / Restore Tile ({themeStore.config.shortcuts.zoomTile})"
+                onclick={() => workspaceStore.toggleZoomLeaf(node.id)}
+              >
+                <ArkIcon name="ui-fullscreen" size={13} {motionTier} />
+              </button>
+              <button
+                type="button"
+                title="Close Tile"
+                onclick={() => workspaceStore.closeLeaf(node.id)}
+              >
+                <ArkIcon name="ui-close" size={13} {motionTier} />
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -434,6 +451,7 @@
             {notes}
             {motionTier}
             {onOpenOmnibar}
+            {onOpenQuickCapture}
             {onSetResourceMode}
             {onRefreshEngine}
           />
@@ -493,6 +511,10 @@
     border-radius: var(--ark-radius);
     overflow: hidden;
     position: relative;
+  }
+  .tile-leaf.mobile-leaf {
+    border: none;
+    border-radius: 0;
   }
   .tile-leaf.focused {
     border-width: var(--ark-active-border);
@@ -585,8 +607,9 @@
   }
   .tab-pill:hover .tab-float,
   .tab-pill:hover .tab-close,
-  .tab-pill.active .tab-close {
-    opacity: 0.65;
+  .tab-pill.active .tab-close,
+  .tab-close.mobile-visible {
+    opacity: 0.7;
   }
   .tab-float:hover,
   .tab-close:hover {

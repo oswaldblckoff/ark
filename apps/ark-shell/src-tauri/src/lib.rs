@@ -10,13 +10,14 @@ use ark_core::{
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphNode, GraphSubgraph, PathStep};
 use ark_learn::{
-    CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest, QuizGradeReport,
-    ReviewRating,
+    CourseDetailView, CourseProgressSummary, DeckStats, FlashcardRecord, OfflineCourseManifest,
+    QuizGradeReport, ReviewRating,
 };
-use ark_maps::{GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
+use ark_maps::{DecodedMapViewport, GeoPin, NearbyGeoHit, PmTilesHeaderInfo};
 use ark_packages::{
     ActivatedPackage, DownloadProgressEvent, InstallationPlan, MirrorEndpoint, OptionalModuleId,
-    OverlayPackageManifest,
+    OverlayPackageManifest, ReleaseUpdateCheckReport, check_github_major_release,
+    fetch_remote_catalog_feed_json,
 };
 use ark_porter::{
     BundleImportReport, LocalTransferSessionInfo, LocalTransferStats, MicroCompileConfig,
@@ -31,8 +32,8 @@ use ark_toolbox::{
 };
 use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
-    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, SavedNoteSummary,
-    TrashedNoteSummary,
+    AnnotationKind, AnnotationRecord, BacklinkRecord, ClippedArticle, ReadingProgressRecord,
+    SavedNoteSummary, TrashedNoteSummary,
 };
 use ark_vfs::VirtualPath;
 use tauri::http::{Response, StatusCode};
@@ -41,11 +42,20 @@ use tauri::{Emitter, Manager, State};
 const FALLBACK_STORAGE_BUDGET_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug)]
+struct ActiveDownloadFlags {
+    cancel: Arc<AtomicBool>,
+    discard: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
 pub struct AppState {
     engine: Mutex<ArkEngine>,
-    active_downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_downloads: Mutex<HashMap<String, ActiveDownloadFlags>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
+    storage_mode: String,
+    close_to_tray: AtomicBool,
+    quitting: AtomicBool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -58,11 +68,74 @@ pub struct WorkspaceStorageInfo {
     pub current_data_dir: String,
     pub default_data_dir: String,
     pub is_custom: bool,
+    pub storage_mode: String,
     pub pointer_file_path: String,
     pub free_disk_bytes: u64,
 }
 
-fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
+fn resolve_os_user_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return Some(PathBuf::from(local_app_data).join("ARK").join("ark-data"));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA")
+            && !app_data.trim().is_empty()
+        {
+            return Some(PathBuf::from(app_data).join("ARK").join("ark-data"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ARK")
+                    .join("ark-data"),
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("ark").join("ark-data"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("ark")
+                    .join("ark-data"),
+            );
+        }
+    }
+
+    None
+}
+
+fn is_protected_system_install_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\program files")
+        || lower.starts_with("/applications")
+        || lower.starts_with("/usr/")
+        || lower.starts_with("/opt/")
+        || lower == "/"
+}
+
+fn resolve_pointer_file_path(fallback_dir: &Path) -> PathBuf {
     if let Ok(app_data) = std::env::var("APPDATA")
         && !app_data.trim().is_empty()
     {
@@ -73,12 +146,81 @@ fn resolve_pointer_file_path(base_dir: &Path) -> PathBuf {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("ark")
-            .join("workspace-pointer.json");
+        #[cfg(target_os = "macos")]
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("ARK")
+                .join("workspace-pointer.json");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("ark")
+                .join("workspace-pointer.json");
+        }
     }
-    base_dir.join("ark-workspace-pointer.json")
+    fallback_dir.join("ark-workspace-pointer.json")
+}
+
+/// Determines the safe default data directory, pointer file path, and active storage mode:
+/// 1. `portable_usb` if `ark-portable` / `ark-portable.txt` sits next to the executable (self-contained USB drive mode).
+/// 2. `dev_workspace` during `cargo tauri dev` inside the ARK Git repository.
+/// 3. `installed_os_user` in installed production builds (`%LOCALAPPDATA%\ARK\ark-data`, `~/Library/Application Support/ARK/ark-data`, `~/.local/share/ark/ark-data`), avoiding read-only `Program Files` or `/Applications`.
+fn resolve_storage_bootstrap() -> (PathBuf, PathBuf, String) {
+    // 1. Check Portable USB stick marker next to executable
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+        && !is_protected_system_install_dir(exe_dir)
+    {
+        let has_marker =
+            exe_dir.join("ark-portable").exists() || exe_dir.join("ark-portable.txt").exists();
+        if has_marker {
+            return (
+                exe_dir.join("ark-data"),
+                exe_dir.join("ark-workspace-pointer.json"),
+                "portable_usb".to_owned(),
+            );
+        }
+    }
+
+    // 2. In debug builds inside the repository, keep `<repo_root>/ark-data` convenience
+    if cfg!(debug_assertions) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let repo_candidate = if cwd.ends_with("apps/ark-shell/src-tauri")
+            || cwd.ends_with("apps\\ark-shell\\src-tauri")
+        {
+            cwd.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .unwrap_or(&cwd)
+                .to_path_buf()
+        } else if cwd.ends_with("src-tauri") {
+            cwd.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .unwrap_or(&cwd)
+                .to_path_buf()
+        } else {
+            cwd
+        };
+        if repo_candidate.join("Cargo.toml").exists() {
+            let pointer = resolve_pointer_file_path(&repo_candidate);
+            return (
+                repo_candidate.join("ark-data"),
+                pointer,
+                "dev_workspace".to_owned(),
+            );
+        }
+    }
+
+    // 3. Installed production OS user application directory
+    let fallback_tmp = std::env::temp_dir().join("ark-data");
+    let os_data_dir = resolve_os_user_data_root().unwrap_or_else(|| fallback_tmp.clone());
+    let pointer = resolve_pointer_file_path(&os_data_dir);
+    (os_data_dir, pointer, "installed_os_user".to_owned())
 }
 
 fn copy_dir_recursive_skip_existing(src: &Path, dst: &Path) -> std::io::Result<usize> {
@@ -137,6 +279,9 @@ impl Default for AppState {
             active_downloads: Mutex::new(HashMap::new()),
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
+            storage_mode: "in_memory_test".to_owned(),
+            close_to_tray: AtomicBool::new(true),
+            quitting: AtomicBool::new(false),
         }
     }
 }
@@ -145,6 +290,149 @@ impl Default for AppState {
 fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
     let guard = state.lock_engine();
     Ok(guard.snapshot())
+}
+
+#[tauri::command]
+fn set_tray_preferences(close_to_tray: bool, state: State<'_, AppState>) -> Result<bool, String> {
+    state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+    Ok(close_to_tray)
+}
+
+#[tauri::command]
+fn hide_to_system_tray(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(desktop))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_ark_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.quitting.store(true, Ordering::Relaxed);
+    app.exit(0);
+}
+
+#[cfg(desktop)]
+fn show_and_focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    const DEDICATED_TRAY_ICON: tauri::image::Image<'_> =
+        tauri::include_image!("../../../assets/logo/tray-icon.png");
+
+    let show_item = MenuItemBuilder::with_id("show", "Open ARK").build(app)?;
+    let hide_item = MenuItemBuilder::with_id("hide", "Hide to System Tray").build(app)?;
+    let omnibar_item = MenuItemBuilder::with_id("omnibar", "Quick Search & Commands").build(app)?;
+    let capture_item =
+        MenuItemBuilder::with_id("quick_capture", "Quick Capture Thought").build(app)?;
+    let note_item = MenuItemBuilder::with_id("new_note", "New Vault Note").build(app)?;
+    let library_item =
+        MenuItemBuilder::with_id("library", "Library & Knowledge Graph").build(app)?;
+    let eco_item = MenuItemBuilder::with_id("mode_eco", "Power: Battery Saver (Eco)").build(app)?;
+    let bal_item = MenuItemBuilder::with_id("mode_balanced", "Power: Balanced").build(app)?;
+    let perf_item = MenuItemBuilder::with_id("mode_perf", "Power: Maximum Speed").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit ARK Completely").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&show_item)
+        .item(&hide_item)
+        .separator()
+        .item(&omnibar_item)
+        .item(&capture_item)
+        .item(&note_item)
+        .item(&library_item)
+        .separator()
+        .item(&eco_item)
+        .item(&bal_item)
+        .item(&perf_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let tray_builder = TrayIconBuilder::with_id("ark-main-tray")
+        .icon(DEDICATED_TRAY_ICON)
+        .icon_as_template(true)
+        .menu(&menu)
+        .tooltip("ARK — Offline Knowledge Ecosystem")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_and_focus_main_window(app),
+            "hide" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            "omnibar" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "omnibar");
+            }
+            "quick_capture" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "quick_capture");
+            }
+            "new_note" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "new_note");
+            }
+            "library" => {
+                show_and_focus_main_window(app);
+                let _ = app.emit("ark://tray-action", "library");
+            }
+            "mode_eco" | "mode_balanced" | "mode_perf" => {
+                let target_mode = match event.id().as_ref() {
+                    "mode_eco" => ResourceMode::Eco,
+                    "mode_perf" => ResourceMode::Performance,
+                    _ => ResourceMode::Balanced,
+                };
+                let state = app.state::<AppState>();
+                let snap = {
+                    let mut guard = state.lock_engine();
+                    let current_storage = guard.resource_budget().storage_limit_bytes;
+                    let budget = ResourceBudget::preset(target_mode, current_storage);
+                    guard.set_resource_budget(budget);
+                    guard.snapshot()
+                };
+                let _ = app.emit("ark://tray-snapshot", snap);
+            }
+            "quit" => {
+                let state = app.state::<AppState>();
+                state.quitting.store(true, Ordering::Relaxed);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("main") {
+                    if win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false) {
+                        let _ = win.set_focus();
+                    } else {
+                        show_and_focus_main_window(app);
+                    }
+                }
+            }
+        });
+
+    let _ = tray_builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -167,9 +455,61 @@ fn get_seed_catalog(
 #[tauri::command]
 fn import_catalog_feed_json(raw_json: String, state: State<'_, AppState>) -> Result<usize, String> {
     let guard = state.lock_engine();
-    guard
+    let count = guard
         .import_catalog_feed_json(&raw_json)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(root) = guard.data_root() {
+        let cat_dir = root.join("catalogs");
+        let _ = std::fs::create_dir_all(&cat_dir);
+        let _ = std::fs::write(cat_dir.join("remote-mirrors.json"), &raw_json);
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn refresh_remote_mirror_catalog(
+    url: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_json = fetch_remote_catalog_feed_json(url.as_deref(), env!("CARGO_PKG_VERSION"))
+            .map_err(|e| e.to_string())?;
+        let state = app.state::<AppState>();
+        let guard = state.lock_engine();
+        let count = guard
+            .import_catalog_feed_json(&raw_json)
+            .map_err(|e| e.to_string())?;
+        if let Some(root) = guard.data_root() {
+            let cat_dir = root.join("catalogs");
+            let _ = std::fs::create_dir_all(&cat_dir);
+            let _ = std::fs::write(cat_dir.join("remote-mirrors.json"), &raw_json);
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("catalog update worker failed: {e}"))?
+}
+
+#[tauri::command]
+fn import_mirror_catalog_from_file(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let raw_json = std::fs::read_to_string(file_path.trim())
+        .map_err(|e| format!("Cannot read catalog JSON file: {e}"))?;
+    import_catalog_feed_json(raw_json, state)
+}
+
+#[tauri::command]
+async fn check_app_release_update(
+    repo_slug: Option<String>,
+) -> Result<ReleaseUpdateCheckReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_github_major_release(env!("CARGO_PKG_VERSION"), repo_slug.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("release check task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -231,16 +571,38 @@ fn set_custom_budget_limits(
 }
 
 #[tauri::command]
-fn cancel_overlay_download(package_id: String, state: State<'_, AppState>) -> Result<bool, String> {
-    let map = state
-        .active_downloads
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(flag) = map.get(&package_id) {
-        flag.store(true, Ordering::Relaxed);
-        return Ok(true);
+fn cancel_overlay_download(
+    package_id: String,
+    discard_partial: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let should_discard = discard_partial.unwrap_or(false);
+    let was_active = {
+        let map = state
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(flags) = map.get(&package_id) {
+            if should_discard {
+                flags.discard.store(true, Ordering::Relaxed);
+            }
+            flags.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+
+    if should_discard && !was_active {
+        let parsed = PackageId::parse(&package_id).map_err(|e| e.to_string())?;
+        let guard = state.lock_engine();
+        let removed = guard
+            .discard_package_staging(&parsed)
+            .map_err(|e| e.to_string())?;
+        return Ok(removed);
     }
-    Ok(false)
+
+    Ok(was_active)
 }
 
 #[tauri::command]
@@ -275,12 +637,19 @@ async fn install_overlay_package(
 
         let pkg_key = resolved_manifest.package_id.to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let discard_flag = Arc::new(AtomicBool::new(false));
         {
             let mut active = state
                 .active_downloads
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            active.insert(pkg_key.clone(), Arc::clone(&cancel_flag));
+            active.insert(
+                pkg_key.clone(),
+                ActiveDownloadFlags {
+                    cancel: Arc::clone(&cancel_flag),
+                    discard: Arc::clone(&discard_flag),
+                },
+            );
         }
 
         let app_for_cb = app.clone();
@@ -298,11 +667,18 @@ async fn install_overlay_package(
         let activated = match result {
             Ok(act) => act,
             Err(err) => {
-                let mut active = state
-                    .active_downloads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                active.remove(&pkg_key);
+                let should_discard = discard_flag.load(Ordering::Relaxed);
+                {
+                    let mut active = state
+                        .active_downloads
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    active.remove(&pkg_key);
+                }
+                if should_discard {
+                    let _ = installer.abort_staging_for_package(&resolved_manifest.package_id);
+                    return Err("Download cancelled and partial file removed".to_owned());
+                }
                 return Err(err.to_string());
             }
         };
@@ -375,6 +751,88 @@ fn list_mounted_maps(state: State<'_, AppState>) -> Result<Vec<PmTilesHeaderInfo
 }
 
 #[tauri::command]
+fn query_vector_map_viewport(
+    center_lat: f64,
+    center_lon: f64,
+    lat_span_deg: f64,
+    lon_span_deg: f64,
+    state: State<'_, AppState>,
+) -> Result<DecodedMapViewport, String> {
+    let guard = state.lock_engine();
+    Ok(guard.decode_vector_map_viewport(center_lat, center_lon, lat_span_deg, lon_span_deg))
+}
+
+#[tauri::command]
+async fn step_background_indexing(
+    state: State<'_, AppState>,
+) -> Result<Option<IndexProgress>, String> {
+    let res = {
+        let mut guard = state.lock_engine();
+        guard.step_background_indexing()
+    };
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn quick_capture_vault_note(
+    destination: String,
+    markdown_text: String,
+    custom_title: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SavedNoteSummary, String> {
+    let mut guard = state.lock_engine();
+    guard
+        .quick_capture_note(&destination, &markdown_text, custom_title.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_reading_progress_cmd(
+    package_id: String,
+    entry_path: String,
+    title: String,
+    scroll_ratio: f64,
+    heading_anchor: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ReadingProgressRecord, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state.lock_engine();
+    guard
+        .save_reading_progress(
+            &id,
+            &entry_path,
+            &title,
+            scroll_ratio,
+            heading_anchor.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_reading_progress_cmd(
+    package_id: String,
+    entry_path: String,
+    state: State<'_, AppState>,
+) -> Result<Option<ReadingProgressRecord>, String> {
+    let id = PackageId::parse(package_id).map_err(|e| e.to_string())?;
+    let guard = state.lock_engine();
+    guard
+        .get_reading_progress(&id, &entry_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_recent_reading_progress_cmd(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<ReadingProgressRecord>, String> {
+    let guard = state.lock_engine();
+    guard
+        .list_recent_reading_progress(limit.unwrap_or(8))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn explore_knowledge_graph(
     center_query: String,
     max_depth: Option<usize>,
@@ -383,11 +841,16 @@ fn explore_knowledge_graph(
     state: State<'_, AppState>,
 ) -> Result<GraphSubgraph, String> {
     let guard = state.lock_engine();
+    let default_max = if center_query.trim().is_empty() {
+        220
+    } else {
+        80
+    };
     guard
         .explore_graph(
             &center_query,
             max_depth.unwrap_or(2),
-            max_nodes.unwrap_or(40),
+            max_nodes.unwrap_or(default_max),
             include_candidates.unwrap_or(true),
         )
         .map_err(|e| e.to_string())
@@ -550,6 +1013,23 @@ fn submit_course_quiz(
 fn list_course_progress(state: State<'_, AppState>) -> Result<Vec<CourseProgressSummary>, String> {
     let guard = state.lock_engine();
     guard.list_course_progress().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_offline_course_detail(
+    course_id: String,
+    state: State<'_, AppState>,
+) -> Result<CourseDetailView, String> {
+    let guard = state.lock_engine();
+    guard
+        .get_course_detail(&course_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_offline_course(course_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard.delete_course(&course_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -879,10 +1359,17 @@ fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceSto
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.default_data_dir.clone());
     let hw = HardwareTelemetry::detect(Some(&current));
+    let is_custom = current != state.default_data_dir;
+    let mode_label = if is_custom {
+        "custom_external".to_owned()
+    } else {
+        state.storage_mode.clone()
+    };
     Ok(WorkspaceStorageInfo {
         current_data_dir: current.to_string_lossy().into_owned(),
         default_data_dir: state.default_data_dir.to_string_lossy().into_owned(),
-        is_custom: current != state.default_data_dir,
+        is_custom,
+        storage_mode: mode_label,
         pointer_file_path: state.pointer_file_path.to_string_lossy().into_owned(),
         free_disk_bytes: hw.free_disk_bytes,
     })
@@ -981,6 +1468,20 @@ fn delete_flashcard_cmd(card_id: i64, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
+fn update_flashcard_cmd(
+    card_id: i64,
+    deck_name: String,
+    front_prompt: String,
+    back_answer: String,
+    state: State<'_, AppState>,
+) -> Result<FlashcardRecord, String> {
+    let guard = state.lock_engine();
+    guard
+        .update_flashcard(card_id, &deck_name, &front_prompt, &back_answer)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn remove_installed_package(
     package_id: String,
     state: State<'_, AppState>,
@@ -1034,6 +1535,279 @@ fn list_document_annotations(
     guard
         .list_annotations(&id, &entry_path)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_document_annotation(
+    annotation_id: i64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.lock_engine();
+    guard
+        .delete_annotation(annotation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_all_annotations_cmd(
+    kind: Option<AnnotationKind>,
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<AnnotationRecord>, String> {
+    let guard = state.lock_engine();
+    guard
+        .list_all_annotations(kind, limit.unwrap_or(100))
+        .map_err(|e| e.to_string())
+}
+
+// --- Native OS File & Folder Dialog Commands (Zero External Crate Dependencies) ---
+
+#[cfg(target_os = "windows")]
+fn run_windows_dialog_script(
+    script: &str,
+    envs: &[(&str, &str)],
+) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Sta", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to launch native dialog: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if stdout.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(stdout))
+    }
+}
+
+#[tauri::command]
+async fn pick_directory_dialog(
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Select Folder".to_owned());
+        let init = initial_dir.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = $env:ARK_DLG_TITLE
+$dlg.ShowNewFolderButton = $true
+if ($env:ARK_DLG_INIT -and (Test-Path -LiteralPath $env:ARK_DLG_INIT)) {
+    $dlg.SelectedPath = $env:ARK_DLG_INIT
+}
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.SelectedPath)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[("ARK_DLG_TITLE", &prompt), ("ARK_DLG_INIT", &init)],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = init;
+            let osa = format!(
+                "POSIX path of (choose folder with prompt {:?})",
+                prompt.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = init;
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--directory", "--title", &prompt])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_open_file_dialog(
+    title: Option<String>,
+    filter_label: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Select File".to_owned());
+        let label = filter_label.unwrap_or_else(|| "Supported Files".to_owned());
+        let exts = extensions.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let filter_str = if exts.is_empty() {
+                "All Files (*.*)|*.*".to_owned()
+            } else {
+                let globs = exts
+                    .iter()
+                    .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!("{label} ({globs})|{globs}|All Files (*.*)|*.*")
+            };
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = $env:ARK_DLG_TITLE
+$dlg.Filter = $env:ARK_DLG_FILTER
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[("ARK_DLG_TITLE", &prompt), ("ARK_DLG_FILTER", &filter_str)],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (label, exts);
+            let osa = format!(
+                "POSIX path of (choose file with prompt {:?})",
+                prompt.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (label, exts);
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--title", &prompt])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_save_file_dialog(
+    title: Option<String>,
+    default_name: Option<String>,
+    filter_label: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prompt = title.unwrap_or_else(|| "Save File".to_owned());
+        let def_name = default_name.unwrap_or_else(|| "ark-export.arkmicro".to_owned());
+        let label = filter_label.unwrap_or_else(|| "ARK Micro Archive".to_owned());
+        let exts = extensions.unwrap_or_default();
+
+        #[cfg(target_os = "windows")]
+        {
+            let filter_str = if exts.is_empty() {
+                "All Files (*.*)|*.*".to_owned()
+            } else {
+                let globs = exts
+                    .iter()
+                    .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                format!("{label} ({globs})|{globs}|All Files (*.*)|*.*")
+            };
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = $env:ARK_DLG_TITLE
+$dlg.FileName = $env:ARK_DLG_DEFAULT
+$dlg.Filter = $env:ARK_DLG_FILTER
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+}
+$owner.Dispose()
+"#;
+            run_windows_dialog_script(
+                script,
+                &[
+                    ("ARK_DLG_TITLE", &prompt),
+                    ("ARK_DLG_DEFAULT", &def_name),
+                    ("ARK_DLG_FILTER", &filter_str),
+                ],
+            )
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (label, exts);
+            let osa = format!(
+                "POSIX path of (choose file name with prompt {:?} default name {:?})",
+                prompt.replace('"', "'"),
+                def_name.replace('"', "'")
+            );
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &osa])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (label, exts);
+            let out = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    &prompt,
+                    "--filename",
+                    &def_name,
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then_some(path))
+        }
+    })
+    .await
+    .map_err(|e| format!("dialog task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1315,22 +2089,7 @@ fn serve_ark_uri(state: &AppState, raw_path: &str) -> Response<Vec<u8>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let base_dir = if cwd.ends_with("apps/ark-shell/src-tauri")
-        || cwd.ends_with("apps\\ark-shell\\src-tauri")
-    {
-        cwd.parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .unwrap_or(&cwd)
-            .to_path_buf()
-    } else if cwd.ends_with("src-tauri") {
-        cwd.parent().unwrap_or(&cwd).to_path_buf()
-    } else {
-        cwd
-    };
-    let default_data_dir = base_dir.join("ark-data");
-    let pointer_file_path = resolve_pointer_file_path(&base_dir);
+    let (default_data_dir, pointer_file_path, storage_mode) = resolve_storage_bootstrap();
     let data_dir = std::fs::read_to_string(&pointer_file_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<WorkspacePointer>(&raw).ok())
@@ -1358,14 +2117,60 @@ pub fn run() {
         let _ = engine.save_vault_note(
             "welcome/ark-handbook",
             "Welcome to ARK Ecosystem",
-            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:40.4093,49.8671` (Caspian Observatory).",
+            "# Preserve. Connect. Explore.\n\nARK unifies offline encyclopaedias (`.zim`), books (`.epub`, `.pdf`), vector maps (`.pmtiles`), personal Markdown notes, spaced-repetition flashcards, and device-to-device transfer in one low-resource Rust workspace.\n\n## Quick Start\n- Press `Ctrl+K` anywhere to search documents, run live calculations (`sin(pi/4) * 2^8` or `150 psi to bar`), or execute `:commands` (`:split v`, `:theme graphite`, `:mode performance`).\n- Select any phrase in this reader to **Highlight**, turn into an **FSRS Flashcard**, or quote into a **Vault Note**.\n- Follow connected knowledge via [[Hybrid Tiling & Knowledge Graph]].\n- Sample spatial anchor: `geo:51.4769,0.0005` (Royal Observatory, Greenwich).",
         );
         let _ = engine.save_vault_note(
             "welcome/tiling-and-graph",
             "Hybrid Tiling & Knowledge Graph",
             "# Tiling Workspace & Atlas\n\nSplit any pane horizontally or vertically using header buttons, tab drag-to-edge snapping, or Linux tiling hotkeys (`Alt+\\`, `Alt+-`, `Alt+Arrows`, `Alt+F`).\n\nSwitch between **Everyday** and **Linux / Operator** profiles in Settings, or customize corner radius, tile gaps, and JSON color themes.\n\nBack-reference: [[Welcome to ARK Ecosystem]].",
         );
+        let _ = engine.create_flashcard(
+            "ARK Quickstart",
+            "Which shortcut opens the ARK Command & Search Palette from anywhere?",
+            "Ctrl+K (or Ctrl+P) — searches all mounted books/wikis/notes, evaluates math & unit conversions, and runs :commands.",
+            None,
+            None,
+            None,
+        );
+        let _ = engine.import_course_json(
+            r#"{
+                "course_id": "ark.course.foundations",
+                "title": "Offline Knowledge & Radio Foundations",
+                "category": "resilience",
+                "passing_score_pct": 75,
+                "lessons": [{
+                    "lesson_id": "vhf-propagation",
+                    "title": "1. VHF Line-of-Sight & Emergency Channels",
+                    "summary_markdown": "Very High Frequency (VHF, 30-300 MHz) signals travel primarily by line-of-sight. Marine VHF Channel 16 (156.800 MHz) is monitored globally for distress, safety, and calling.",
+                    "linked_package_id": "ark:pkg:user.vault",
+                    "linked_entry_path": "notes/welcome/ark-handbook.md",
+                    "quiz": [{
+                        "prompt": "Which Marine VHF channel (156.800 MHz) is designated globally for distress and calling?",
+                        "options": ["Channel 6", "Channel 16", "Channel 72"],
+                        "correct_index": 1,
+                        "explanation": "Marine VHF Channel 16 (156.800 MHz) is the international distress, safety, and calling channel."
+                    }]
+                }]
+            }"#,
+        );
     }
+
+    let (initial_close_to_tray, initial_start_minimized) =
+        std::fs::read_to_string(data_dir.join("config").join("ui-settings.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|val| {
+                let close_tray = val
+                    .get("closeToTray")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                let start_min = val
+                    .get("startMinimizedToTray")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                (close_tray, start_min)
+            })
+            .unwrap_or((true, false));
 
     let builder = tauri::Builder::default()
         .manage(AppState {
@@ -1373,6 +2178,35 @@ pub fn run() {
             active_downloads: Mutex::new(HashMap::new()),
             default_data_dir,
             pointer_file_path,
+            storage_mode,
+            close_to_tray: AtomicBool::new(initial_close_to_tray),
+            quitting: AtomicBool::new(false),
+        })
+        .setup(move |app| {
+            #[cfg(desktop)]
+            {
+                let _ = setup_system_tray(app);
+                if initial_start_minimized && let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = (app, initial_start_minimized);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if !state.quitting.load(Ordering::Relaxed)
+                    && state.close_to_tray.load(Ordering::Relaxed)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = (window, event);
         })
         .register_uri_scheme_protocol("ark", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
@@ -1380,9 +2214,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_snapshot,
+            set_tray_preferences,
+            hide_to_system_tray,
+            quit_ark_app,
             get_hardware_telemetry,
             get_seed_catalog,
             import_catalog_feed_json,
+            refresh_remote_mirror_catalog,
+            import_mirror_catalog_from_file,
+            check_app_release_update,
             add_custom_package_mirror,
             preview_resource_plan,
             set_custom_budget_limits,
@@ -1390,6 +2230,12 @@ pub fn run() {
             cancel_overlay_download,
             mount_pmtiles_map,
             list_mounted_maps,
+            query_vector_map_viewport,
+            step_background_indexing,
+            quick_capture_vault_note,
+            save_reading_progress_cmd,
+            get_reading_progress_cmd,
+            list_recent_reading_progress_cmd,
             explore_knowledge_graph,
             suggest_graph_nodes,
             explain_knowledge_path,
@@ -1403,6 +2249,8 @@ pub fn run() {
             import_offline_course,
             submit_course_quiz,
             list_course_progress,
+            get_offline_course_detail,
+            delete_offline_course,
             eval_scientific_calc,
             convert_units_tool,
             execute_cyber_tool,
@@ -1438,10 +2286,16 @@ pub fn run() {
             write_portable_config,
             list_all_flashcards_cmd,
             delete_flashcard_cmd,
+            update_flashcard_cmd,
             remove_installed_package,
             get_vault_backlinks,
             add_document_annotation,
             list_document_annotations,
+            delete_document_annotation,
+            list_all_annotations_cmd,
+            pick_directory_dialog,
+            pick_open_file_dialog,
+            pick_save_file_dialog,
             set_workspace_mode,
             set_resource_mode,
             mount_local_package,

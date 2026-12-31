@@ -62,8 +62,18 @@ button {
   transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ark-ink) 7%, transparent);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--ark-accent);
+  outline-offset: 1px;
 }
 
 button.ark-btn {
@@ -129,4 +139,20 @@ pre,
 }
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--ark-ink) 32%, transparent);
+}
+
+[data-mobile="true"] input:not([type="range"]):not([type="checkbox"]),
+[data-mobile="true"] select {
+  min-height: 36px;
+  font-size: 14px;
+}
+
+[data-mobile="true"] button.ark-btn,
+[data-mobile="true"] button.ark-btn-primary {
+  min-height: 36px;
+}
+
+[data-mobile="true"] ::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
 }
