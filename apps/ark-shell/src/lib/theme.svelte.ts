@@ -372,6 +372,7 @@ class ThemeController {
     const p = this.activePalette;
     const root = document.documentElement;
     root.style.colorScheme = p.isDark ? "dark" : "light";
+    root.dataset.scheme = p.isDark ? "dark" : "light";
     root.dataset.profile = this.config.profile;
     root.dataset.mobile = this.isMobile ? "true" : "false";
     root.style.setProperty("--ark-bg", p.bg);

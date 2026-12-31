@@ -12,7 +12,7 @@ use crate::model::{
     EntrySummary, NormalizedDocument, PackageFormat, PackageMetadata, PackageReader, RawAsset,
     SourceProvenance, derive_document_id,
 };
-use crate::sanitize::sanitize_and_rewrite_html;
+use crate::sanitize::{extract_indexable_text_and_headings, sanitize_and_rewrite_html};
 
 const ZIM_MAGIC: u32 = 0x044D_495A;
 const ZIM_HEADER_LEN: usize = 80;
@@ -792,7 +792,7 @@ impl PackageReader for ZimPackageReader {
         offset: u32,
         limit: u32,
     ) -> Result<(Vec<NormalizedDocument>, u32), ArkError> {
-        let capped = limit.min(200);
+        let capped = limit.min(2000);
         let end = offset.saturating_add(capped).min(self.header.entry_count);
         let scanned = end.saturating_sub(offset);
         if scanned == 0 {
@@ -836,8 +836,7 @@ impl PackageReader for ZimPackageReader {
             };
             let canonical_path = Self::format_entry_path(entry.namespace, &entry.url);
             let raw_text = String::from_utf8_lossy(&bytes);
-            let sanitized =
-                sanitize_and_rewrite_html(&raw_text, &self.metadata.package_id, &canonical_path);
+            let (plain_text, outline) = extract_indexable_text_and_headings(&raw_text);
             let Ok(document_id) = derive_document_id(&self.metadata.package_id, &canonical_path)
             else {
                 continue;
@@ -848,9 +847,9 @@ impl PackageReader for ZimPackageReader {
                 title: entry.title,
                 entry_path: canonical_path.clone(),
                 mime_type,
-                safe_html: sanitized.safe_html,
-                outline: sanitized.outline,
-                links: sanitized.links,
+                safe_html: plain_text,
+                outline,
+                links: Vec::new(),
                 tags: Vec::new(),
                 provenance: SourceProvenance {
                     package_id: self.metadata.package_id.clone(),

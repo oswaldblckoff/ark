@@ -15,20 +15,24 @@
     snapshot: EngineSnapshot | null;
     hardware: HardwareTelemetry | null;
     bgIndexProgress?: IndexProgress | null;
+    bgIndexPaused?: boolean;
     motionTier: MotionTier;
     onOpenOmnibar: () => void;
     onOpenQuickCapture?: () => void;
     onChangeResourceMode: (mode: ResourceMode) => void;
+    onToggleBgIndexPause?: () => void;
   }
 
   let {
     snapshot,
     hardware,
     bgIndexProgress = null,
+    bgIndexPaused = false,
     motionTier,
     onOpenOmnibar,
     onOpenQuickCapture,
     onChangeResourceMode,
+    onToggleBgIndexPause,
   }: Props = $props();
 
   let showResourcePopover = $state(false);
@@ -319,7 +323,7 @@
               {#if snapshot?.porter_lan_active}
                 Porter Wi-Fi
               {:else if bgIndexProgress}
-                Indexing {Math.min(99, Math.round((bgIndexProgress.next_resume_offset / Math.max(1, bgIndexProgress.total_entries)) * 100))}%
+                {bgIndexPaused ? "Paused" : "Indexing"} {Math.min(99, Math.round((bgIndexProgress.next_resume_offset / Math.max(1, bgIndexProgress.total_entries)) * 100))}%
               {:else}
                 {snapshot?.resource_mode ?? "balanced"}
               {/if}
@@ -381,6 +385,22 @@
                   ></div>
                 </div>
               </div>
+
+              {#if bgIndexProgress && onToggleBgIndexPause}
+                <div class="meter-block" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px">
+                  <span style="font-size:11.5px;color:var(--ark-ink-muted)">
+                    {bgIndexPaused ? "Indexing paused" : "Background indexing"} · {bgIndexProgress.indexed_doc_count} docs
+                  </span>
+                  <button
+                    type="button"
+                    class="ark-btn"
+                    style="padding:3px 9px;font-size:11.5px"
+                    onclick={onToggleBgIndexPause}
+                  >
+                    {bgIndexPaused ? "Resume" : "Pause"}
+                  </button>
+                </div>
+              {/if}
 
               <div class="pop-foot">
                 <span>{snapshot.catalog_document_count} indexed docs · {snapshot.installed_package_count} packs</span>

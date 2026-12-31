@@ -31,7 +31,16 @@
   let omnibarOpen = $state(false);
   let quickCaptureOpen = $state(false);
   let bgIndexProgress = $state<IndexProgress | null>(null);
+  let bgIndexPaused = $state(false);
   let showSplash = $state(themeStore.config.showSplashOnBoot);
+
+  async function toggleBgIndexPause() {
+    bgIndexPaused = !bgIndexPaused;
+    if (bgIndexPaused) {
+      await invoke("flush_background_indexing").catch(() => {});
+      void refreshEngine();
+    }
+  }
 
   const motionTier = $derived<MotionTier>(snapshot?.motion_tier ?? "essential");
   const leavesCount = $derived(collectLeaves(workspaceStore.currentDesktop.root).length);
@@ -182,32 +191,54 @@
       .then((fn) => (unlistenTrayAction = fn))
       .catch(() => {});
 
-    // Gentle non-blocking background full-text indexer (auto-pauses in Eco mode or when idle/done)
-    let bgBusy = false;
-    const bgIndexInterval = setInterval(() => {
+    // Adaptive non-blocking background full-text indexer with reusable writer batching
+    // (auto-pauses in Eco mode, when manually paused, when tab hidden, or when done).
+    let bgDisposed = false;
+    let bgTimer: ReturnType<typeof setTimeout> | null = null;
+    let bgBatchesSinceSnap = 0;
+
+    const scheduleBgTick = (delayMs: number) => {
+      if (bgDisposed) return;
+      if (bgTimer) clearTimeout(bgTimer);
+      bgTimer = setTimeout(() => {
+        void runBgTick();
+      }, delayMs);
+    };
+
+    const runBgTick = async () => {
+      if (bgDisposed) return;
       if (
-        bgBusy ||
+        bgIndexPaused ||
         document.hidden ||
         !snapshot?.budget_report.background_jobs_allowed ||
         snapshot?.resource_mode === "eco"
       ) {
+        scheduleBgTick(1500);
         return;
       }
-      bgBusy = true;
-      void invoke<IndexProgress | null>("step_background_indexing")
-        .then((prog) => {
-          bgIndexProgress = prog;
-          if (prog) {
-            void invoke<EngineSnapshot>("get_engine_snapshot")
-              .then((s) => (snapshot = s))
-              .catch(() => {});
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          bgBusy = false;
-        });
-    }, 2600);
+      try {
+        const prog = await invoke<IndexProgress | null>("step_background_indexing");
+        if (bgDisposed) return;
+        if (!prog) {
+          bgIndexProgress = null;
+          scheduleBgTick(4000);
+          return;
+        }
+        bgIndexProgress = prog.state === "ready" ? null : prog;
+        bgBatchesSinceSnap += 1;
+        if (prog.state === "ready" || bgBatchesSinceSnap >= 4) {
+          bgBatchesSinceSnap = 0;
+          void invoke<EngineSnapshot>("get_engine_snapshot")
+            .then((s) => (snapshot = s))
+            .catch(() => {});
+        }
+        scheduleBgTick(snapshot?.resource_mode === "performance" ? 120 : 400);
+      } catch {
+        scheduleBgTick(2500);
+      }
+    };
+
+    scheduleBgTick(1200);
 
     void listen<EngineSnapshot>("ark://tray-snapshot", (ev) => {
       snapshot = ev.payload;
@@ -276,7 +307,8 @@
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("keydown", handleGlobalShortcuts);
     return () => {
-      clearInterval(bgIndexInterval);
+      bgDisposed = true;
+      if (bgTimer) clearTimeout(bgTimer);
       if (splashTimer) clearTimeout(splashTimer);
       if (scanTimer) clearTimeout(scanTimer);
       if (unlistenTrayAction) unlistenTrayAction();
@@ -294,10 +326,12 @@
       {snapshot}
       {hardware}
       {bgIndexProgress}
+      {bgIndexPaused}
       {motionTier}
       onOpenOmnibar={() => (omnibarOpen = true)}
       onOpenQuickCapture={() => (quickCaptureOpen = true)}
       onChangeResourceMode={setResourceMode}
+      onToggleBgIndexPause={() => void toggleBgIndexPause()}
     />
   {/if}
 

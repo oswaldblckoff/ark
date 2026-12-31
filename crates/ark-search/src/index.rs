@@ -170,8 +170,22 @@ impl PackageTextIndex {
 
     /// Indexes or replaces a single `NormalizedDocument` inside the provided `IndexWriter`.
     pub fn add_normalized_document(&self, writer: &IndexWriter, doc: &NormalizedDocument) {
-        let doc_id_term = Term::from_field_text(self.fields.document_id, doc.document_id.as_str());
-        writer.delete_term(doc_id_term);
+        self.add_normalized_document_fast(writer, doc, false);
+    }
+
+    /// Indexes a single `NormalizedDocument`, optionally skipping the `delete_term` lookup
+    /// during append-only initial indexing to avoid unnecessary tombstone overhead.
+    pub fn add_normalized_document_fast(
+        &self,
+        writer: &IndexWriter,
+        doc: &NormalizedDocument,
+        skip_delete: bool,
+    ) {
+        if !skip_delete {
+            let doc_id_term =
+                Term::from_field_text(self.fields.document_id, doc.document_id.as_str());
+            writer.delete_term(doc_id_term);
+        }
 
         let plain_body = strip_html_to_plain_text(&doc.safe_html);
         let headings_joined = doc
@@ -508,6 +522,9 @@ impl PackageTextIndex {
 
 /// Extracts clean whitespace-collapsed plain text from already sanitized HTML.
 pub fn strip_html_to_plain_text(safe_html: &str) -> String {
+    if !safe_html.contains('<') {
+        return safe_html.trim().to_owned();
+    }
     let mut plain = String::with_capacity(safe_html.len());
     let mut inside_tag = false;
     let mut prev_space = true;

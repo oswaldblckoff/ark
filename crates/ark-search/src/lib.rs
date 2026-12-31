@@ -230,7 +230,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ark_formats::MarkdownPackageReader;
+    use ark_formats::{MarkdownPackageReader, PackageReader};
 
     use super::*;
 
@@ -507,6 +507,59 @@ mod tests {
             .expect("ru fuzzy");
         assert!(!ru_typo.is_empty());
         assert_eq!(ru_typo[0].title, "Гравитация планет");
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn reusable_session_accumulates_and_flushes_on_demand_and_completion() {
+        let tmp_root = std::env::temp_dir().join("ark_search_v031_session_flush_test");
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&tmp_root).expect("create dir");
+        fs::write(tmp_root.join("a.md"), "# Alpha\nFirst reusable batch doc.").expect("write a");
+        fs::write(tmp_root.join("b.md"), "# Beta\nSecond reusable batch doc.").expect("write b");
+
+        let pkg = PackageId::parse("ark.session.test").expect("pkg id");
+        let reader = MarkdownPackageReader::open_path(pkg.clone(), &tmp_root).expect("open md");
+        let mut coord = SearchCoordinator::new_in_memory().expect("coord");
+
+        let (batch1, s1) = reader.read_searchable_batch(0, 1).expect("batch1");
+        let p1 = coord
+            .commit_prepared_batch(reader.metadata(), &batch1, s1)
+            .expect("commit1");
+        assert_eq!(p1.state, IndexBuildState::Building);
+        assert_eq!(p1.indexed_doc_count, 1);
+
+        // Explicit flush commits uncommitted docs and makes them searchable immediately.
+        coord.flush_active_session().expect("manual flush");
+        let mid_hits = coord
+            .search(&SearchQuery {
+                text: "reusable".into(),
+                mode: SearchMode::Lexical,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("mid search");
+        assert_eq!(mid_hits.len(), 1);
+
+        let (batch2, s2) = reader.read_searchable_batch(1, 1).expect("batch2");
+        let p2 = coord
+            .commit_prepared_batch(reader.metadata(), &batch2, s2)
+            .expect("commit2");
+        assert_eq!(p2.state, IndexBuildState::Ready);
+        assert_eq!(p2.indexed_doc_count, 2);
+
+        let final_hits = coord
+            .search(&SearchQuery {
+                text: "reusable".into(),
+                mode: SearchMode::Lexical,
+                package_filter: Vec::new(),
+                languages: Vec::new(),
+                limit: 10,
+            })
+            .expect("final search");
+        assert_eq!(final_hits.len(), 2);
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

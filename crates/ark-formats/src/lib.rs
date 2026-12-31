@@ -12,5 +12,8 @@ pub use model::{
     PackageMetadata, PackageReader, RawAsset, SourceProvenance, derive_document_id,
 };
 pub use pdf::PdfPackageReader;
-pub use sanitize::{SanitizedHtml, resolve_relative_virtual_path, sanitize_and_rewrite_html};
+pub use sanitize::{
+    SanitizedHtml, extract_indexable_text_and_headings, resolve_relative_virtual_path,
+    sanitize_and_rewrite_html,
+};
 pub use zim::ZimPackageReader;

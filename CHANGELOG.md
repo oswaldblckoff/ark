@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+### Changed & Fixed
+- **High-Throughput Background Indexing (`ark-search`, `ark-formats`, `ark-core`, `ark-shell`)**: replaced per-batch `IndexWriter` recreation + micro-commits with a single long-lived reusable writer session flushing every `1,500` docs (or immediately on completion, pause, workspace switch, and quit), skipped redundant `delete_term` tombstones during append-only indexing, increased batch sizes (`400` Balanced / `1,000` Performance), and replaced fixed `2.6s` polling with an adaptive chained scheduler.
+- **Fast HTML Text Extraction for Indexing (`ark-formats`)**: added single-pass `extract_indexable_text_and_headings` skipping `<script>`, `<style>`, `<noscript>`, and `<svg>` subtrees without full sanitizer attribute parsing or link rewriting during batch indexing (full sanitization remains active when reading articles).
+- **1-Click Background Indexing Pause / Resume (`Waybar`, `App.svelte`)**: added `flush_background_indexing` command and a `Pause` / `Resume` control inside the Resource Governor popover showing active indexed document count and percentage.
+- **Dark-Theme MediaWiki Callout Readability (`ReaderView`)**: added `html[data-scheme="dark"]` normalization so inline-styled light wiki callout boxes (`Tip`, `Note`, `Warning`, infoboxes) render with crisp contrast while preserving links and highlights.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

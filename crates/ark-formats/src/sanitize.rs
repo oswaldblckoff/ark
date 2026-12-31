@@ -432,6 +432,168 @@ pub fn sanitize_and_rewrite_html(
     }
 }
 
+/// Fast single-pass HTML-to-text & heading extractor dedicated to full-text indexing.
+/// Skips `<script>`, `<style>`, `<noscript>`, and `<svg>` subtrees completely and avoids
+/// attribute parsing, link rewriting, and HTML output serialization.
+pub fn extract_indexable_text_and_headings(raw_html: &str) -> (String, Vec<OutlineHeading>) {
+    let mut plain = String::with_capacity(raw_html.len() / 2);
+    let mut outline = Vec::new();
+    let mut skip_tag: Option<&'static str> = None;
+    let mut active_heading: Option<(u8, String)> = None;
+    let mut prev_space = true;
+
+    let bytes = raw_html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    let push_char = |buf: &mut String, prev_ws: &mut bool, ch: char| {
+        if ch.is_whitespace() {
+            if !*prev_ws {
+                buf.push(' ');
+                *prev_ws = true;
+            }
+        } else {
+            buf.push(ch);
+            *prev_ws = false;
+        }
+    };
+
+    let push_str_collapsed = |buf: &mut String, prev_ws: &mut bool, s: &str| {
+        for ch in s.chars() {
+            push_char(buf, prev_ws, ch);
+        }
+    };
+
+    while pos < len {
+        if bytes[pos] == b'<'
+            && let Some(rel_end) = raw_html[pos..].find('>')
+        {
+            let inner = raw_html[pos + 1..pos + rel_end].trim();
+            pos += rel_end + 1;
+
+            if inner.is_empty() || inner.starts_with('!') || inner.starts_with('?') {
+                continue;
+            }
+
+            let is_closing = inner.starts_with('/');
+            let rest = if is_closing {
+                inner[1..].trim_start()
+            } else {
+                inner
+            };
+            let name_end = rest
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(rest.len());
+            let tag = rest[..name_end].to_ascii_lowercase();
+
+            if let Some(skipping) = skip_tag {
+                if is_closing && tag == skipping {
+                    skip_tag = None;
+                }
+                continue;
+            }
+
+            if !is_closing {
+                match tag.as_str() {
+                    "script" => {
+                        skip_tag = Some("script");
+                        continue;
+                    }
+                    "style" => {
+                        skip_tag = Some("style");
+                        continue;
+                    }
+                    "noscript" => {
+                        skip_tag = Some("noscript");
+                        continue;
+                    }
+                    "svg" => {
+                        skip_tag = Some("svg");
+                        continue;
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if let Ok(lvl) = tag[1..].parse::<u8>() {
+                            active_heading = Some((lvl, String::new()));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && let Some((level, h_text)) = active_heading.take()
+            {
+                let trimmed = h_text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    let anchor: String = trimmed
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                        .collect();
+                    outline.push(OutlineHeading {
+                        level,
+                        text: trimmed,
+                        anchor: anchor.trim_matches('-').to_owned(),
+                    });
+                }
+            }
+
+            if !prev_space {
+                plain.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+
+        let next_lt = raw_html[pos..].find('<').map_or(len, |r| pos + r);
+        let text_chunk = &raw_html[pos..next_lt];
+        pos = next_lt;
+
+        if skip_tag.is_some() {
+            continue;
+        }
+
+        let mut ti = 0usize;
+        let tbytes = text_chunk.as_bytes();
+        while ti < tbytes.len() {
+            if tbytes[ti] == b'&'
+                && let Some(semi_rel) = text_chunk[ti..].find(';').filter(|&s| s <= 10)
+            {
+                let entity = &text_chunk[ti..ti + semi_rel + 1];
+                let decoded = match entity {
+                    "&amp;" => Some("&"),
+                    "&lt;" => Some("<"),
+                    "&gt;" => Some(">"),
+                    "&quot;" => Some("\""),
+                    "&#39;" | "&apos;" => Some("'"),
+                    "&nbsp;" => Some(" "),
+                    _ => None,
+                };
+                if let Some(d) = decoded {
+                    push_str_collapsed(&mut plain, &mut prev_space, d);
+                    if let Some((_, ref mut hb)) = active_heading {
+                        hb.push_str(d);
+                    }
+                    ti += semi_rel + 1;
+                    continue;
+                }
+            }
+            let ch = text_chunk[ti..].chars().next().unwrap_or(' ');
+            push_char(&mut plain, &mut prev_space, ch);
+            if let Some((_, ref mut hb)) = active_heading {
+                if ch.is_whitespace() {
+                    if !hb.ends_with(' ') {
+                        hb.push(' ');
+                    }
+                } else {
+                    hb.push(ch);
+                }
+            }
+            ti += ch.len_utf8();
+        }
+    }
+
+    (plain.trim().to_owned(), outline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +624,25 @@ mod tests {
         assert_eq!(res.outline[0].text, "Water Filtration");
         assert_eq!(res.links.len(), 1);
         assert_eq!(res.links[0].target, "Boiling");
+    }
+
+    #[test]
+    fn extracts_indexable_plain_text_and_headings_fast() {
+        let raw = r#"<html><head><style>.x{color:red}</style><script>evil()</script></head>
+        <body><h1>Water &amp; Ice</h1><p>Pure   H2O&nbsp;freezes.</p>
+        <h2>Boiling</h2><svg><text>ignored</text></svg><p>At 100C.</p></body></html>"#;
+
+        let (plain, outline) = extract_indexable_text_and_headings(raw);
+        assert!(!plain.contains("evil()"));
+        assert!(!plain.contains("color:red"));
+        assert!(!plain.contains("ignored"));
+        assert!(plain.contains("Water & Ice"));
+        assert!(plain.contains("Pure H2O freezes."));
+        assert!(plain.contains("At 100C."));
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].level, 1);
+        assert_eq!(outline[0].text, "Water & Ice");
+        assert_eq!(outline[1].level, 2);
+        assert_eq!(outline[1].text, "Boiling");
     }
 }

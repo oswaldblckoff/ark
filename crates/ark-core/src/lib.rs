@@ -301,6 +301,12 @@ impl ArkEngine {
         let _ = self.learn.flush_wal();
     }
 
+    /// Commits and releases any open reusable Tantivy `IndexWriter` session so buffered docs
+    /// and checkpoint offsets are durably flushed before pause, workspace switch, or exit.
+    pub fn flush_background_indexing(&mut self) -> Result<(), ArkError> {
+        self.search.flush_active_session()
+    }
+
     fn sanitize_config_key(key: &str) -> Result<String, ArkError> {
         let safe: String = key
             .trim()
@@ -1340,8 +1346,8 @@ impl ArkEngine {
             return None;
         }
         let batch_size = match self.budget.mode {
-            ResourceMode::Performance => 120u32,
-            _ => 50u32,
+            ResourceMode::Performance => 1000u32,
+            _ => 400u32,
         };
 
         self.readers.iter().find_map(|(pkg_id, reader)| {
