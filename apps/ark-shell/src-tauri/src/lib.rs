@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use ark_core::{
-    AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
-    InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState,
+    AppLifecycleState, ArkEngine, AudioLibrarySnapshot, EngineSnapshot, FormFactor,
+    HardwareTelemetry, InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState,
     WorkspaceDiskBreakdown, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
@@ -30,6 +30,7 @@ use ark_search::{
 };
 use ark_toolbox::{
     CalcEvaluation, CyberOperation, CyberOutput, ReferenceEntry, UnitConversionResult,
+    parse_byte_range,
 };
 use ark_types::{DevicePowerState, PackageId, ResourceBudget, ResourceMode};
 use ark_vault::{
@@ -49,55 +50,9 @@ struct ActiveDownloadFlags {
 }
 
 #[derive(Debug)]
-struct AudioTrackEntry {
-    file_path: PathBuf,
-    mime_type: &'static str,
-    cover_path: Option<PathBuf>,
-    cover_mime: Option<&'static str>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AudioFolderInfo {
-    pub path: String,
-    pub label: String,
-    pub is_internal: bool,
-    pub track_count: usize,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AudioTrackInfo {
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub folder_path: String,
-    pub folder_label: String,
-    pub is_internal: bool,
-    pub ext: String,
-    pub size_bytes: u64,
-    pub has_cover: bool,
-    pub stream_url: String,
-    pub cover_url: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AudioLibrarySnapshot {
-    pub internal_media_dir: String,
-    pub folders: Vec<AudioFolderInfo>,
-    pub tracks: Vec<AudioTrackInfo>,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct AudioLibraryConfig {
-    #[serde(default)]
-    folders: Vec<String>,
-}
-
-#[derive(Debug)]
 pub struct AppState {
     engine: Arc<RwLock<ArkEngine>>,
     active_downloads: Mutex<HashMap<String, ActiveDownloadFlags>>,
-    audio_index: RwLock<HashMap<String, AudioTrackEntry>>,
     default_data_dir: PathBuf,
     pointer_file_path: PathBuf,
     storage_mode: String,
@@ -330,7 +285,6 @@ impl Default for AppState {
         Self {
             engine: Arc::new(RwLock::new(ArkEngine::new(budget))),
             active_downloads: Mutex::new(HashMap::new()),
-            audio_index: RwLock::new(HashMap::new()),
             pointer_file_path: fallback_dir.join("workspace-pointer.json"),
             default_data_dir: fallback_dir,
             storage_mode: "in_memory_test".to_owned(),
@@ -1530,7 +1484,9 @@ fn switch_workspace_data_dir(
         && let Some(src_root) = old_dir.as_ref()
         && src_root != &dst_dir
     {
-        for sub in ["vault", "packages", "indexes", "catalogs", "config"] {
+        for sub in [
+            "vault", "packages", "indexes", "catalogs", "config", "media",
+        ] {
             let _ = copy_dir_recursive_skip_existing(&src_root.join(sub), &dst_dir.join(sub));
         }
     }
@@ -2113,278 +2069,12 @@ fn strip_tile_extension(segment: &str) -> &str {
     segment
 }
 
-fn audio_mime_for_ext(ext: &str) -> Option<&'static str> {
-    match ext {
-        "flac" => Some("audio/flac"),
-        "mp3" => Some("audio/mpeg"),
-        "ogg" | "oga" => Some("audio/ogg"),
-        "opus" => Some("audio/opus"),
-        "wav" => Some("audio/wav"),
-        "m4a" | "mp4" => Some("audio/mp4"),
-        "aac" => Some("audio/aac"),
-        "webm" => Some("audio/webm"),
-        _ => None,
-    }
-}
-
-fn find_folder_cover(dir: &Path) -> Option<(PathBuf, &'static str)> {
-    const CANDIDATES: &[(&str, &str)] = &[
-        ("cover.jpg", "image/jpeg"),
-        ("cover.jpeg", "image/jpeg"),
-        ("cover.png", "image/png"),
-        ("cover.webp", "image/webp"),
-        ("folder.jpg", "image/jpeg"),
-        ("folder.png", "image/png"),
-        ("front.jpg", "image/jpeg"),
-        ("front.png", "image/png"),
-        ("album.jpg", "image/jpeg"),
-    ];
-    for &(name, mime) in CANDIDATES {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some((p, mime));
-        }
-    }
-    None
-}
-
-fn hash_audio_track_id(path: &Path) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in path.to_string_lossy().as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-fn parse_track_title_artist(stem: &str) -> (String, String) {
-    let trimmed = stem.trim();
-    // Strip leading numeric track index like "01 - ", "02. ", "03 "
-    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    let without_num = if digits_len > 0 && digits_len <= 3 {
-        let rest = trimmed[digits_len..].trim_start();
-        rest.strip_prefix('-')
-            .or_else(|| rest.strip_prefix('.'))
-            .or_else(|| rest.strip_prefix('–'))
-            .map(str::trim_start)
-            .unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    if let Some((artist, title)) = without_num
-        .split_once(" - ")
-        .or_else(|| without_num.split_once(" – "))
-    {
-        let a = artist.trim();
-        let t = title.trim();
-        if !a.is_empty() && !t.is_empty() {
-            return (t.to_owned(), a.to_owned());
-        }
-    }
-    (without_num.to_owned(), String::new())
-}
-
-struct AudioScanRoot<'a> {
-    dir: &'a Path,
-    label: &'a str,
-    is_internal: bool,
-}
-
-fn walk_audio_dir(
-    root: &AudioScanRoot<'_>,
-    cur_dir: &Path,
-    depth: usize,
-    tracks: &mut Vec<AudioTrackInfo>,
-    index: &mut HashMap<String, AudioTrackEntry>,
-    count: &mut usize,
-) {
-    const MAX_DEPTH: usize = 6;
-    const MAX_TRACKS: usize = 5_000;
-    if depth > MAX_DEPTH || tracks.len() >= MAX_TRACKS {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(cur_dir) else {
-        return;
-    };
-    let cover = find_folder_cover(cur_dir);
-    let mut subdirs = Vec::new();
-    let mut files = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            subdirs.push(path);
-        } else if path.is_file() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    subdirs.sort();
-
-    let album_name = if cur_dir == root.dir {
-        root.label.to_owned()
-    } else {
-        cur_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(root.label)
-            .to_owned()
-    };
-    let folder_str = root.dir.to_string_lossy().into_owned();
-
-    for file_path in files {
-        if tracks.len() >= MAX_TRACKS {
-            break;
-        }
-        let ext = file_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let Some(mime_type) = audio_mime_for_ext(&ext) else {
-            continue;
-        };
-        let size_bytes = file_path.metadata().map(|m| m.len()).unwrap_or(0);
-        let stem = file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Track");
-        let (title, artist) = parse_track_title_artist(stem);
-        let id = hash_audio_track_id(&file_path);
-        let has_cover = cover.is_some();
-        let stream_url = format!("http://ark.localhost/media/{id}");
-        let cover_url = has_cover.then(|| format!("http://ark.localhost/media/{id}/cover"));
-
-        index.insert(
-            id.clone(),
-            AudioTrackEntry {
-                file_path,
-                mime_type,
-                cover_path: cover.as_ref().map(|(p, _)| p.clone()),
-                cover_mime: cover.as_ref().map(|(_, m)| *m),
-            },
-        );
-        tracks.push(AudioTrackInfo {
-            id,
-            title,
-            artist,
-            album: album_name.clone(),
-            folder_path: folder_str.clone(),
-            folder_label: root.label.to_owned(),
-            is_internal: root.is_internal,
-            ext,
-            size_bytes,
-            has_cover,
-            stream_url,
-            cover_url,
-        });
-        *count += 1;
-    }
-
-    for sub in subdirs {
-        walk_audio_dir(root, &sub, depth + 1, tracks, index, count);
-    }
-}
-
-fn load_audio_config(engine: &ArkEngine) -> AudioLibraryConfig {
-    engine
-        .read_portable_config_json("audio-library")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<AudioLibraryConfig>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_audio_config(engine: &ArkEngine, cfg: &AudioLibraryConfig) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    engine
-        .write_portable_config_json("audio-library", &json)
-        .map_err(|e| e.to_string())
-}
-
-fn rescan_audio_library_inner(state: &AppState) -> Result<AudioLibrarySnapshot, String> {
-    let (internal_dir, cfg) = {
-        let guard = state.read_engine();
-        let root = guard
-            .data_root()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| state.default_data_dir.clone());
-        (root.join("media"), load_audio_config(&guard))
-    };
-    let _ = std::fs::create_dir_all(&internal_dir);
-
-    let mut folders = Vec::new();
-    let mut tracks = Vec::new();
-    let mut index = HashMap::new();
-
-    let mut internal_count = 0usize;
-    let internal_root = AudioScanRoot {
-        dir: &internal_dir,
-        label: "ARK Library",
-        is_internal: true,
-    };
-    walk_audio_dir(
-        &internal_root,
-        &internal_dir,
-        0,
-        &mut tracks,
-        &mut index,
-        &mut internal_count,
-    );
-    folders.push(AudioFolderInfo {
-        path: internal_dir.to_string_lossy().into_owned(),
-        label: "ARK Library".to_owned(),
-        is_internal: true,
-        track_count: internal_count,
-    });
-
-    for ext_str in &cfg.folders {
-        let ext_path = PathBuf::from(ext_str);
-        if !ext_path.is_dir() {
-            continue;
-        }
-        let label = ext_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ext_str)
-            .to_owned();
-        let mut ext_count = 0usize;
-        let ext_root = AudioScanRoot {
-            dir: &ext_path,
-            label: &label,
-            is_internal: false,
-        };
-        walk_audio_dir(
-            &ext_root,
-            &ext_path,
-            0,
-            &mut tracks,
-            &mut index,
-            &mut ext_count,
-        );
-        folders.push(AudioFolderInfo {
-            path: ext_path.to_string_lossy().into_owned(),
-            label,
-            is_internal: false,
-            track_count: ext_count,
-        });
-    }
-
-    if let Ok(mut guard) = state.audio_index.write() {
-        *guard = index;
-    }
-
-    Ok(AudioLibrarySnapshot {
-        internal_media_dir: internal_dir.to_string_lossy().into_owned(),
-        folders,
-        tracks,
-    })
-}
-
 #[tauri::command]
 async fn list_audio_library(state: State<'_, AppState>) -> Result<AudioLibrarySnapshot, String> {
-    rescan_audio_library_inner(&state)
+    state
+        .read_engine()
+        .list_audio_library()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2392,28 +2082,10 @@ async fn add_audio_folder(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<AudioLibrarySnapshot, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("Folder path cannot be empty.".to_owned());
-    }
-    let dir = PathBuf::from(trimmed);
-    if !dir.is_dir() {
-        return Err(format!("Folder does not exist: {}", dir.display()));
-    }
-    let canonical = dir.to_string_lossy().into_owned();
-    {
-        let guard = state.read_engine();
-        let mut cfg = load_audio_config(&guard);
-        if !cfg
-            .folders
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&canonical))
-        {
-            cfg.folders.push(canonical);
-            save_audio_config(&guard, &cfg)?;
-        }
-    }
-    rescan_audio_library_inner(&state)
+    state
+        .read_engine()
+        .add_audio_folder(path)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2421,14 +2093,10 @@ async fn remove_audio_folder(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<AudioLibrarySnapshot, String> {
-    let trimmed = path.trim();
-    {
-        let guard = state.read_engine();
-        let mut cfg = load_audio_config(&guard);
-        cfg.folders.retain(|p| !p.eq_ignore_ascii_case(trimmed));
-        save_audio_config(&guard, &cfg)?;
-    }
-    rescan_audio_library_inner(&state)
+    state
+        .read_engine()
+        .remove_audio_folder(&path)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2436,73 +2104,10 @@ async fn import_audio_file_to_internal(
     source_path: String,
     state: State<'_, AppState>,
 ) -> Result<AudioLibrarySnapshot, String> {
-    let src = PathBuf::from(source_path.trim());
-    if !src.is_file() {
-        return Err(format!("Audio file not found: {}", src.display()));
-    }
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if audio_mime_for_ext(&ext).is_none() {
-        return Err(format!("Unsupported audio format '.{ext}'."));
-    }
-
-    let internal_dir = {
-        let guard = state.read_engine();
-        guard
-            .data_root()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| state.default_data_dir.clone())
-            .join("media")
-    };
-    std::fs::create_dir_all(&internal_dir).map_err(|e| e.to_string())?;
-
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track")
-        .to_owned();
-    let mut dst = internal_dir.join(format!("{stem}.{ext}"));
-    let mut n = 1usize;
-    while dst.exists() {
-        dst = internal_dir.join(format!("{stem}-{n}.{ext}"));
-        n += 1;
-    }
-    std::fs::copy(&src, &dst).map_err(|e| format!("Failed to copy audio file: {e}"))?;
-    rescan_audio_library_inner(&state)
-}
-
-fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
-    const MAX_CHUNK: u64 = 2 * 1024 * 1024;
-    if total_len == 0 {
-        return None;
-    }
-    let spec = header.trim().strip_prefix("bytes=")?;
-    let first = spec.split(',').next()?.trim();
-    let (start_s, end_s) = first.split_once('-')?;
-    if start_s.is_empty() {
-        let suffix = end_s.parse::<u64>().ok()?.min(total_len);
-        if suffix == 0 {
-            return None;
-        }
-        return Some((total_len - suffix, total_len - 1));
-    }
-    let start = start_s.parse::<u64>().ok()?;
-    if start >= total_len {
-        return None;
-    }
-    let end = if end_s.is_empty() {
-        (start.saturating_add(MAX_CHUNK).saturating_sub(1)).min(total_len - 1)
-    } else {
-        end_s
-            .parse::<u64>()
-            .ok()?
-            .min(total_len - 1)
-            .min(start.saturating_add(MAX_CHUNK).saturating_sub(1))
-    };
-    (end >= start).then_some((start, end))
+    state
+        .read_engine()
+        .import_audio_file(source_path)
+        .map_err(|e| e.to_string())
 }
 
 fn stream_audio_file(
@@ -2537,7 +2142,7 @@ fn stream_audio_file(
     };
 
     let (status, start, end) = if let Some(rh) = range_header {
-        match parse_byte_range(rh, total_len) {
+        match parse_byte_range(rh, total_len, INITIAL_RANGE_CAP) {
             Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
             None => {
                 return Response::builder()
@@ -2632,20 +2237,8 @@ fn serve_ark_uri_with_range(
         } else {
             (after_media, false)
         };
-        let lookup = state
-            .audio_index
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(track_id)
-            .map(|e| {
-                (
-                    e.file_path.clone(),
-                    e.mime_type,
-                    e.cover_path.clone(),
-                    e.cover_mime,
-                )
-            });
-        let Some((file_path, mime_type, cover_path, cover_mime)) = lookup else {
+        let lookup = state.read_engine().resolve_audio_track(track_id);
+        let Some(handle) = lookup else {
             return plain_response(
                 StatusCode::NOT_FOUND,
                 "text/plain; charset=utf-8",
@@ -2653,7 +2246,7 @@ fn serve_ark_uri_with_range(
             );
         };
         if is_cover {
-            if let (Some(cp), Some(cm)) = (cover_path, cover_mime)
+            if let (Some(cp), Some(cm)) = (handle.cover_path, handle.cover_mime)
                 && let Ok(bytes) = std::fs::read(&cp)
             {
                 return plain_response(StatusCode::OK, cm, bytes);
@@ -2664,7 +2257,7 @@ fn serve_ark_uri_with_range(
                 b"cover art not found".to_vec(),
             );
         }
-        return stream_audio_file(&file_path, mime_type, range_header);
+        return stream_audio_file(&handle.file_path, handle.mime_type, range_header);
     }
 
     // Route `maps/<map_slug>/metadata.json` and `maps/<map_slug>/tiles/<z>/<x>/<y>[.pbf|.png]` lock-free!
@@ -2870,7 +2463,6 @@ pub fn run() {
         .manage(AppState {
             engine: Arc::new(RwLock::new(engine)),
             active_downloads: Mutex::new(HashMap::new()),
-            audio_index: RwLock::new(HashMap::new()),
             default_data_dir,
             pointer_file_path,
             storage_mode,
@@ -3098,29 +2690,31 @@ mod tests {
 
     #[test]
     fn custom_ark_protocol_streams_audio_range_206_and_blocks_unknown_ids() {
-        let state = AppState::default();
         let tmp = std::env::temp_dir().join("ark_shell_audio_range_test");
         let _ = fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("ark_data");
         fs::create_dir_all(&tmp).expect("mkdir");
         let audio_file = tmp.join("01 - Artist - Sample.flac");
         fs::write(&audio_file, b"fLaC0123456789ABCDEF").expect("write audio");
 
-        let (title, artist) = parse_track_title_artist("01 - Artist - Sample");
-        assert_eq!(title, "Sample");
-        assert_eq!(artist, "Artist");
+        let engine = ArkEngine::open_with_data_dir(
+            ResourceBudget::preset(ResourceMode::Balanced, 64 * 1024 * 1024),
+            &data_dir,
+        )
+        .expect("open persistent engine");
+        let snap = engine
+            .import_audio_file(&audio_file)
+            .expect("import via core");
+        assert_eq!(snap.tracks.len(), 1);
+        let track_id = &snap.tracks[0].id;
 
-        let id = "abcdef0123456789".to_owned();
-        state.audio_index.write().expect("write audio idx").insert(
-            id.clone(),
-            AudioTrackEntry {
-                file_path: audio_file,
-                mime_type: "audio/flac",
-                cover_path: None,
-                cover_mime: None,
-            },
-        );
+        let state = AppState {
+            engine: Arc::new(RwLock::new(engine)),
+            ..AppState::default()
+        };
 
-        let ranged = serve_ark_uri_with_range(&state, &format!("/media/{id}"), Some("bytes=4-9"));
+        let ranged =
+            serve_ark_uri_with_range(&state, &format!("/media/{track_id}"), Some("bytes=4-9"));
         assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(ranged.body(), b"012345");
         assert_eq!(
