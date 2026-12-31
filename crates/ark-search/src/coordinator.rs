@@ -85,13 +85,27 @@ impl SearchCoordinator {
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("arkidx"))
-                    && let Ok(manifest) = ArkIdxManifest::load_from_dir(&path)
-                    && let Ok(opened) =
-                        PackageTextIndex::open_or_create_dir(manifest.package_id.clone(), &path)
                 {
-                    let _ = opened.reload();
-                    package_indexes.insert(manifest.package_id.clone(), Arc::new(opened));
-                    manifests.insert(manifest.package_id.clone(), manifest);
+                    match ArkIdxManifest::load_from_dir(&path) {
+                        Ok(manifest) => {
+                            if let Ok(opened) = PackageTextIndex::open_or_create_dir(
+                                manifest.package_id.clone(),
+                                &path,
+                            ) {
+                                let _ = opened.reload();
+                                package_indexes
+                                    .insert(manifest.package_id.clone(), Arc::new(opened));
+                                manifests.insert(manifest.package_id.clone(), manifest);
+                            } else {
+                                let _ = fs::remove_dir_all(&path);
+                            }
+                        }
+                        Err(_) => {
+                            // Automatically evict obsolete schema versions (e.g. bloated v1 `.store`
+                            // indexes) so ARK rebuilds compact v2 indexes transparently.
+                            let _ = fs::remove_dir_all(&path);
+                        }
+                    }
                 }
             }
         }
@@ -136,9 +150,15 @@ impl SearchCoordinator {
         let pkg_id = &meta.package_id;
         if !self.package_indexes.contains_key(pkg_id) {
             let (idx, manifest) = if let Some(dir) = self.arkidx_path_for(pkg_id) {
-                let existing = ArkIdxManifest::load_from_dir(&dir).unwrap_or_else(|_| {
-                    ArkIdxManifest::new(pkg_id.clone(), meta.entry_count, meta.archive_bytes)
-                });
+                let existing = match ArkIdxManifest::load_from_dir(&dir) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        if dir.exists() {
+                            let _ = fs::remove_dir_all(&dir);
+                        }
+                        ArkIdxManifest::new(pkg_id.clone(), meta.entry_count, meta.archive_bytes)
+                    }
+                };
                 let opened = PackageTextIndex::open_or_create_dir(pkg_id.clone(), &dir)?;
                 (opened, existing)
             } else {
@@ -547,6 +567,58 @@ impl SearchCoordinator {
             DEFAULT_RRF_K,
             query.limit,
         ))
+    }
+
+    fn dir_bytes(path: &Path) -> u64 {
+        if !path.exists() {
+            return 0;
+        }
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    total = total.saturating_add(Self::dir_bytes(&p));
+                } else if let Ok(meta) = p.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
+
+    /// Drops and removes all `.arkidx` directories and catalog entries so ARK can rebuild
+    /// fresh compact indexes cleanly. Returns `(freed_bytes, removed_index_count)`.
+    pub fn clear_all_indexes(&mut self) -> Result<(u64, usize), ArkError> {
+        let _ = self.flush_active_session();
+        let pkg_ids: Vec<PackageId> = self.package_indexes.keys().cloned().collect();
+        self.package_indexes.clear();
+        self.manifests.clear();
+        for pkg_id in &pkg_ids {
+            let _ = self.catalog.remove_package(pkg_id);
+        }
+
+        let mut freed = 0u64;
+        let mut removed = 0usize;
+        if let Some(root) = self.index_root_dir.as_ref()
+            && root.exists()
+            && let Ok(entries) = fs::read_dir(root)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("arkidx"))
+                {
+                    freed = freed.saturating_add(Self::dir_bytes(&p));
+                    if fs::remove_dir_all(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        Ok((freed, removed))
     }
 
     /// Removes one package's index and catalog metadata without touching any other package's index.

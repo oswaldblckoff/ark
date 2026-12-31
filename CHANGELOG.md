@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-31
+
+### Added & Changed
+- **Compact `.arkidx` Schema v2 (`ark-search`)**: stopped storing duplicate full article bodies inside Tantivy `.store` files (`body` is now indexed-only with full positions for phrase/BM25/fuzzy search; a compact 240-char `preview` powers highlighted snippets), cutting search index disk usage by ~3×–4× and reducing indexing write volume.
+- **Automatic Obsolete v1 Index Cleanup (`ark-search`)**: `SearchCoordinator` automatically removes incompatible v1 `.arkidx` directories on startup and before re-indexing so existing bloated indexes migrate cleanly to compact v2.
+- **Storage Breakdown & Maintenance UI (`ark-packages`, `ark-core`, `ark-shell`, `SettingsView`)**: added live per-folder usage (`packages`, `indexes`, `staging`, `vault/catalogs`), cloud-sync folder detection warning (OneDrive/Dropbox/iCloud/Google Drive), 1-click **`Clean Staging`** button to purge leftover `.part` downloads, and **`Rebuild Compact Indexes`** button.
+
 ## [0.3.1] - 2026-12-31
 
 ### Changed & Fixed

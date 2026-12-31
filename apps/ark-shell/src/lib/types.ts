@@ -509,3 +509,19 @@ export interface UiCustomization {
     splitControls: boolean;
   };
 }
+
+export interface WorkspaceDiskBreakdown {
+  packages_bytes: number;
+  indexes_bytes: number;
+  staging_bytes: number;
+  staging_file_count: number;
+  vault_bytes: number;
+  catalogs_bytes: number;
+  total_bytes: number;
+  in_cloud_sync_folder: boolean;
+}
+
+export interface StorageCleanupResult {
+  freed_bytes: number;
+  removed_count: number;
+}

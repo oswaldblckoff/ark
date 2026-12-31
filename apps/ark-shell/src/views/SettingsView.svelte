@@ -19,6 +19,8 @@
     ReleaseUpdateCheckReport,
     ResourceMode,
     ShortcutActionId,
+    StorageCleanupResult,
+    WorkspaceDiskBreakdown,
     WorkspaceStorageInfo,
   } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
@@ -107,6 +109,12 @@
       keywords: "storage folder directory portable usb drive path папка хранилище диск переносимый путь",
     },
     {
+      section: "storage",
+      title: "Storage Breakdown & Maintenance",
+      desc: "Clean leftover download staging files and rebuild compact search indexes",
+      keywords: "staging cleanup indexes disk size cache rebuild compact кэш очистка индексы место вес пересборка",
+    },
+    {
       section: "reading",
       title: "Reader Font, Text Size & Column Width",
       desc: "Sans / Serif / Mono font family, size slider, page measure",
@@ -156,6 +164,9 @@
   });
 
   let storageInfo = $state<WorkspaceStorageInfo | null>(null);
+  let diskBreakdown = $state<WorkspaceDiskBreakdown | null>(null);
+  let cleaningStaging = $state(false);
+  let rebuildingIndexes = $state(false);
   let targetFolderInput = $state("");
   let migrateExisting = $state(true);
   let switchingFolder = $state(false);
@@ -299,11 +310,44 @@
 
   async function loadStorageInfo() {
     try {
-      storageInfo = await invoke<WorkspaceStorageInfo>("get_workspace_storage_info");
+      const [info, breakdown] = await Promise.all([
+        invoke<WorkspaceStorageInfo>("get_workspace_storage_info"),
+        invoke<WorkspaceDiskBreakdown>("get_workspace_disk_breakdown"),
+      ]);
+      storageInfo = info;
+      diskBreakdown = breakdown;
       if (!targetFolderInput) {
-        targetFolderInput = storageInfo.current_data_dir;
+        targetFolderInput = info.current_data_dir;
       }
     } catch {}
+  }
+
+  async function clearStagingCache() {
+    cleaningStaging = true;
+    try {
+      const res = await invoke<StorageCleanupResult>("clear_staging_cache_cmd");
+      feedback = `Cleaned staging folder: freed ${fmtDisk(res.freed_bytes)} (${res.removed_count} file(s)).`;
+      await loadStorageInfo();
+      if (onRefreshEngine) await onRefreshEngine();
+    } catch (err) {
+      feedback = `Could not clean staging: ${String(err)}`;
+    } finally {
+      cleaningStaging = false;
+    }
+  }
+
+  async function rebuildCompactIndexes() {
+    rebuildingIndexes = true;
+    try {
+      const res = await invoke<StorageCleanupResult>("rebuild_compact_indexes_cmd");
+      feedback = `Cleared ${res.removed_count} index(es) (${fmtDisk(res.freed_bytes)}). Compact v2 indexes will rebuild smoothly in the background.`;
+      await loadStorageInfo();
+      if (onRefreshEngine) await onRefreshEngine();
+    } catch (err) {
+      feedback = `Could not rebuild indexes: ${String(err)}`;
+    } finally {
+      rebuildingIndexes = false;
+    }
   }
 
   async function browseWorkspaceFolder() {
@@ -845,6 +889,82 @@
           Inside this folder ARK stores: <code>vault/</code> (notes &amp; nested folders), <code>packages/</code> (downloaded wikis &amp; maps), <code>indexes/</code> (search &amp; graph), <code>catalogs/</code> (mirror registry), and <code>config/</code> (themes, hotkeys &amp; tab layout).
         </div>
       </section>
+
+      <section class="group-card">
+        <div class="group-title">
+          <strong>Storage Breakdown &amp; Maintenance</strong>
+          <span>Inspect disk usage inside your workspace, purge leftover download chunks, or rebuild compact v2 search indexes without losing full-text search.</span>
+        </div>
+
+        {#if diskBreakdown}
+          <div class="about-stats">
+            <div class="stat-pill">
+              <span>Packages (.zim / .pmtiles)</span>
+              <strong class="ark-mono">{fmtDisk(diskBreakdown.packages_bytes)}</strong>
+            </div>
+            <div class="stat-pill">
+              <span>Search Indexes (Compact v2)</span>
+              <strong class="ark-mono">{fmtDisk(diskBreakdown.indexes_bytes)}</strong>
+            </div>
+            <div class="stat-pill">
+              <span>Download Staging (.part)</span>
+              <strong
+                class="ark-mono"
+                style="color: {diskBreakdown.staging_bytes > 0 ? 'var(--ark-warn)' : 'var(--ark-ink)'}"
+              >
+                {fmtDisk(diskBreakdown.staging_bytes)}
+                {#if diskBreakdown.staging_file_count > 0}
+                  <span style="font-size:11px;font-weight:400;color:var(--ark-ink-muted)">
+                    ({diskBreakdown.staging_file_count} files)
+                  </span>
+                {/if}
+              </strong>
+            </div>
+            <div class="stat-pill">
+              <span>Personal Vault &amp; Catalogs</span>
+              <strong class="ark-mono">
+                {fmtDisk(diskBreakdown.vault_bytes + diskBreakdown.catalogs_bytes)}
+              </strong>
+            </div>
+          </div>
+
+          {#if diskBreakdown.in_cloud_sync_folder}
+            <div class="stat-pill" style="border-color:var(--ark-warn)">
+              <strong style="color:var(--ark-warn);font-size:12.5px">
+                Cloud-sync folder detected (e.g. OneDrive / Dropbox)
+              </strong>
+              <span style="font-size:11.5px;color:var(--ark-ink-muted)">
+                Moving your ARK workspace outside cloud-synced folders (such as <code>C:\ARK-DATA</code>) avoids constant disk thrashing and saves cloud quota.
+              </span>
+            </div>
+          {/if}
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button
+              type="button"
+              class="ark-btn"
+              disabled={cleaningStaging || diskBreakdown.staging_bytes === 0}
+              onclick={() => void clearStagingCache()}
+            >
+              <ArkIcon name="ui-trash" size={14} {motionTier} />
+              {cleaningStaging
+                ? "Cleaning Staging…"
+                : `Clean Staging (${fmtDisk(diskBreakdown.staging_bytes)})`}
+            </button>
+            <button
+              type="button"
+              class="ark-btn"
+              disabled={rebuildingIndexes}
+              onclick={() => void rebuildCompactIndexes()}
+            >
+              <ArkIcon name="ui-refresh" size={14} {motionTier} />
+              {rebuildingIndexes ? "Clearing Indexes…" : "Rebuild Compact Indexes"}
+            </button>
+          </div>
+        {:else}
+          <div style="font-size:12px;color:var(--ark-ink-muted)">Calculating workspace disk usage…</div>
+        {/if}
+      </section>
     {:else if section === "reading"}
       <header class="sec-header">
         <h2>Reading Comfort</h2>
@@ -1148,7 +1268,7 @@
           <div class="stat-pill">
             <span>ARK Version</span>
             <strong class="ark-mono">
-              v{snapshot?.engine_version ?? "0.3.1"}
+              v{snapshot?.engine_version ?? "0.3.2"}
               {#if snapshot?.build_channel}
                 <span class="rec-tag" style="margin-left:6px;text-transform:uppercase">
                   {snapshot.build_channel}

@@ -12,7 +12,6 @@ use tantivy::query::{
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
-use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
     Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer,
 };
@@ -31,6 +30,7 @@ struct IndexFields {
     title_exact: Field,
     headings: Field,
     body: Field,
+    preview: Field,
     language: Field,
 }
 
@@ -66,10 +66,13 @@ impl PackageTextIndex {
 
         let document_id = builder.add_text_field("document_id", STRING | STORED);
         let entry_path = builder.add_text_field("entry_path", STRING | STORED);
-        let title = builder.add_text_field("title", stored_text.clone());
+        let title = builder.add_text_field("title", stored_text);
         let title_exact = builder.add_text_field("title_exact", STRING);
-        let headings = builder.add_text_field("headings", indexed_only_text);
-        let body = builder.add_text_field("body", stored_text);
+        let headings = builder.add_text_field("headings", indexed_only_text.clone());
+        // Full body is indexed with positions for phrase/BM25/fuzzy search but NOT duplicated in
+        // `.store`, shrinking `.arkidx` size by ~3-4x; a tiny 240-char `preview` serves snippets.
+        let body = builder.add_text_field("body", indexed_only_text);
+        let preview = builder.add_text_field("preview", STORED);
         let language = builder.add_text_field("language", STRING | STORED);
 
         (
@@ -81,6 +84,7 @@ impl PackageTextIndex {
                 title_exact,
                 headings,
                 body,
+                preview,
                 language,
             },
         )
@@ -188,6 +192,7 @@ impl PackageTextIndex {
         }
 
         let plain_body = strip_html_to_plain_text(&doc.safe_html);
+        let preview_text = make_compact_preview(&plain_body, 240);
         let headings_joined = doc
             .outline
             .iter()
@@ -209,6 +214,7 @@ impl PackageTextIndex {
         tdoc.add_text(self.fields.title_exact, &title_lower);
         tdoc.add_text(self.fields.headings, &headings_joined);
         tdoc.add_text(self.fields.body, &plain_body);
+        tdoc.add_text(self.fields.preview, &preview_text);
         tdoc.add_text(self.fields.language, &lang);
 
         let _ = writer.add_document(tdoc);
@@ -233,11 +239,6 @@ impl PackageTextIndex {
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(fetch_limit).order_by_score())
             .map_err(|e| ArkError::IndexFailure(format!("tantivy search failed: {e}")))?;
-
-        let mut snippet_gen = SnippetGenerator::create(&searcher, &query, self.fields.body).ok();
-        if let Some(ref mut sg) = snippet_gen {
-            sg.set_max_num_chars(180);
-        }
 
         if base_signals.is_empty() {
             base_signals.push("bm25_lexical".to_owned());
@@ -279,15 +280,9 @@ impl PackageTextIndex {
                 .unwrap_or(&entry_path)
                 .to_owned();
 
-            let mut snippet = snippet_gen
-                .as_ref()
-                .map(|sg| sg.snippet_from_doc(&retrieved).to_html())
-                .unwrap_or_default();
-            if snippet.is_empty()
-                && let Some(body_str) = Self::field_str(&retrieved, self.fields.body)
-            {
-                snippet = body_str.chars().take(160).collect();
-            }
+            let raw_preview = Self::field_str(&retrieved, self.fields.preview).unwrap_or("");
+            let snippet =
+                highlight_preview_snippet(raw_preview, &parsed.positive_terms, &parsed.phrases);
 
             let mut signals = base_signals.clone();
             if title.to_lowercase() == clean_lower && !signals.iter().any(|s| s == "exact_title") {
@@ -518,6 +513,108 @@ impl PackageTextIndex {
 
         (Box::new(BooleanQuery::new(root_clauses)), signals)
     }
+}
+
+/// Truncates plain text cleanly to `max_chars` characters, appending an ellipsis if shortened.
+pub fn make_compact_preview(plain: &str, max_chars: usize) -> String {
+    let trimmed = plain.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some((clean_cut, _)) = prefix.rsplit_once(' ')
+        && clean_cut.chars().count() >= max_chars / 2
+    {
+        format!("{clean_cut}…")
+    } else {
+        format!("{prefix}…")
+    }
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// HTML-escapes the compact stored preview and wraps matching query words/stems in `<b>...</b>`.
+pub fn highlight_preview_snippet(
+    preview: &str,
+    positive_terms: &[String],
+    phrases: &[String],
+) -> String {
+    if preview.is_empty() {
+        return String::new();
+    }
+    let mut needles: Vec<String> = Vec::new();
+    for src in positive_terms.iter().chain(phrases.iter()) {
+        for raw_w in src.split_whitespace() {
+            let clean: String = raw_w
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            let len = clean.chars().count();
+            if len >= 3 && !needles.contains(&clean) {
+                needles.push(clean.clone());
+            }
+            if len >= 5 {
+                let stem_prefix: String = clean.chars().take(len - 2).collect();
+                if stem_prefix.chars().count() >= 4 && !needles.contains(&stem_prefix) {
+                    needles.push(stem_prefix);
+                }
+            }
+        }
+    }
+
+    if needles.is_empty() {
+        return escape_html_text(preview);
+    }
+
+    let mut out = String::with_capacity(preview.len() + 32);
+    let mut chars = preview.char_indices().peekable();
+    while let Some((start, ch)) = chars.peek().copied() {
+        if ch.is_alphanumeric() {
+            let mut end = start + ch.len_utf8();
+            chars.next();
+            while let Some((idx, c)) = chars.peek().copied() {
+                if c.is_alphanumeric() {
+                    end = idx + c.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let word = &preview[start..end];
+            let word_low = word.to_lowercase();
+            let matched = needles
+                .iter()
+                .any(|n| word_low == *n || (n.chars().count() >= 4 && word_low.starts_with(n)));
+            if matched {
+                out.push_str("<b>");
+                out.push_str(&escape_html_text(word));
+                out.push_str("</b>");
+            } else {
+                out.push_str(&escape_html_text(word));
+            }
+        } else {
+            chars.next();
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
 }
 
 /// Extracts clean whitespace-collapsed plain text from already sanitized HTML.

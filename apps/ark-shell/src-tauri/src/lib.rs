@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use ark_core::{
     AppLifecycleState, ArkEngine, EngineSnapshot, FormFactor, HardwareTelemetry,
-    InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState, WorkspaceMode,
+    InstalledPackageRecord, RandomArticleHit, StorageRootProbe, ThermalState,
+    WorkspaceDiskBreakdown, WorkspaceMode,
 };
 use ark_formats::{EntrySummary, NormalizedDocument, PackageMetadata};
 use ark_graph::{GraphNode, GraphSubgraph, PathStep};
@@ -1390,6 +1391,51 @@ fn delete_vault_folder_cmd(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StorageCleanupResult {
+    pub freed_bytes: u64,
+    pub removed_count: usize,
+}
+
+#[tauri::command]
+fn get_workspace_disk_breakdown(
+    state: State<'_, AppState>,
+) -> Result<WorkspaceDiskBreakdown, String> {
+    Ok(state.read_engine().disk_breakdown())
+}
+
+#[tauri::command]
+fn clear_staging_cache_cmd(state: State<'_, AppState>) -> Result<StorageCleanupResult, String> {
+    let has_active = state
+        .active_downloads
+        .lock()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+    if has_active {
+        return Err("Pause or cancel active downloads before clearing staging.".to_owned());
+    }
+    let (freed_bytes, removed_count) = state
+        .read_engine()
+        .clear_staging_cache()
+        .map_err(|e| e.to_string())?;
+    Ok(StorageCleanupResult {
+        freed_bytes,
+        removed_count,
+    })
+}
+
+#[tauri::command]
+fn rebuild_compact_indexes_cmd(state: State<'_, AppState>) -> Result<StorageCleanupResult, String> {
+    let (freed_bytes, removed_count) = state
+        .write_engine()
+        .rebuild_compact_indexes()
+        .map_err(|e| e.to_string())?;
+    Ok(StorageCleanupResult {
+        freed_bytes,
+        removed_count,
+    })
+}
+
 #[tauri::command]
 fn get_workspace_storage_info(state: State<'_, AppState>) -> Result<WorkspaceStorageInfo, String> {
     let guard = state.read_engine();
@@ -2349,6 +2395,9 @@ pub fn run() {
             move_vault_note_cmd,
             delete_vault_folder_cmd,
             get_workspace_storage_info,
+            get_workspace_disk_breakdown,
+            clear_staging_cache_cmd,
+            rebuild_compact_indexes_cmd,
             switch_workspace_data_dir,
             read_portable_config,
             write_portable_config,
