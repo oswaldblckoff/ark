@@ -1,5 +1,7 @@
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { audioStore } from "../lib/audio.svelte";
+  import { timerStore } from "../lib/timer.svelte";
   import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type {
@@ -146,6 +148,32 @@
     </div>
 
     <div class="m-right">
+      {#if audioStore.currentTrack}
+        <button
+          type="button"
+          class="m-icon-btn"
+          title={audioStore.playing ? "Pause audio" : "Play audio"}
+          onclick={() => audioStore.togglePlay()}
+        >
+          <ArkIcon name={audioStore.playing ? "act-pause" : "act-play"} size={15} motionTier="off" />
+        </button>
+      {/if}
+
+      {#if timerStore.hasActiveIndicator}
+        <button
+          type="button"
+          class="waybar-timer-pill ark-mono"
+          onclick={() =>
+            workspaceStore.openView("toolbox", {
+              miniTool: "timer",
+              title: "Focus Timer & Stopwatch",
+              icon: "status-indexing",
+            })}
+        >
+          {timerStore.formattedTime}
+        </button>
+      {/if}
+
       {#if onOpenQuickCapture}
         <button
           type="button"
@@ -257,6 +285,53 @@
     </div>
 
     <div class="waybar-right">
+      {#if audioStore.currentTrack}
+        <div class="waybar-media-pill" title="Background Audio Player">
+          <button
+            type="button"
+            class="mp-title"
+            onclick={() =>
+              workspaceStore.openView("toolbox", {
+                miniTool: "player",
+                title: "Audio & Music Player",
+                icon: "act-play",
+              })}
+          >
+            ♪ {audioStore.currentTrack.title}
+          </button>
+          <button type="button" class="mp-btn" title="Previous" onclick={() => audioStore.prev()}>
+            ‹
+          </button>
+          <button
+            type="button"
+            class="mp-btn"
+            title={audioStore.playing ? "Pause" : "Play"}
+            onclick={() => audioStore.togglePlay()}
+          >
+            {audioStore.playing ? "❚❚" : "▶"}
+          </button>
+          <button type="button" class="mp-btn" title="Next" onclick={() => audioStore.next(false)}>
+            ›
+          </button>
+        </div>
+      {/if}
+
+      {#if timerStore.hasActiveIndicator}
+        <button
+          type="button"
+          class={["waybar-timer-pill ark-mono", timerStore.running && "is-ticking"]}
+          title="Open Focus Timer & Stopwatch"
+          onclick={() =>
+            workspaceStore.openView("toolbox", {
+              miniTool: "timer",
+              title: "Focus Timer & Stopwatch",
+              icon: "status-indexing",
+            })}
+        >
+          ⏱ {timerStore.formattedTime}
+        </button>
+      {/if}
+
       {#if showInlineTelemetry && snapshot}
         <span class="telemetry-chip ark-mono" title="Active Storage & RAM Budget">
           <ArkIcon name="res-disk" size={13} {motionTier} />
@@ -718,9 +793,52 @@
     border: 1.5px solid currentColor;
     border-radius: 2px;
   }
+  .waybar-media-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 5px 2px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--ark-line);
+    background: var(--ark-bg-elev);
+    font-size: 11.5px;
+    max-width: 210px;
+  }
+  .mp-title {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--ark-ink);
+    padding: 1px 4px;
+  }
+  .mp-btn {
+    padding: 1px 4px;
+    font-size: 11px;
+    color: var(--ark-ink-muted);
+    border-radius: 4px;
+  }
+  .mp-btn:hover {
+    color: var(--ark-accent);
+  }
+  .waybar-timer-pill {
+    padding: 3px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--ark-line);
+    background: var(--ark-bg-elev);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ark-ink-muted);
+  }
+  .waybar-timer-pill.is-ticking {
+    border-color: var(--ark-accent);
+    color: var(--ark-accent);
+  }
   @media (max-width: 920px) {
     .crumb-title,
-    .telemetry-chip {
+    .telemetry-chip,
+    .waybar-media-pill .mp-title {
       display: none;
     }
     .omnibar-trigger {

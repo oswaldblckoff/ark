@@ -1,8 +1,13 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { audioStore } from "../lib/audio.svelte";
+  import { timerStore } from "../lib/timer.svelte";
+  import { themeStore } from "../lib/theme.svelte";
   import { workspaceStore } from "../lib/workspace.svelte";
   import type { MiniToolId, MotionTier } from "../lib/types";
   import ArkIcon from "../components/ArkIcon.svelte";
+  import AudioPlayerApp from "./toolbox/AudioPlayerApp.svelte";
+  import FocusTimerApp from "./toolbox/FocusTimerApp.svelte";
 
   interface Props {
     initialMiniTool?: MiniToolId;
@@ -18,15 +23,33 @@
     subtitle: string;
     badge: string;
     icon: string;
+    category: "media" | "utility" | "dev";
   }
 
   const MINI_APPS: MiniAppDef[] = [
+    {
+      id: "player",
+      title: "Audio & Music Player",
+      subtitle: "FLAC, MP3, OGG, Opus, WAV & M4A from external folders or ARK Library with background play.",
+      badge: "AUDIO",
+      icon: "act-play",
+      category: "media",
+    },
+    {
+      id: "timer",
+      title: "Focus Timer & Stopwatch",
+      subtitle: "Background Pomodoro sessions, custom countdowns, stopwatch laps & gentle WebAudio chime.",
+      badge: "FOCUS",
+      icon: "status-indexing",
+      category: "media",
+    },
     {
       id: "calc",
       title: "Scientific Calculator",
       subtitle: "Trig, logs, constants (pi, e), hex literals & interactive keypad tape.",
       badge: "MATH",
       icon: "tool-calc",
+      category: "utility",
     },
     {
       id: "units",
@@ -34,6 +57,7 @@
       subtitle: "Pressure, length, mass, temperature, energy, speed & digital data.",
       badge: "PHYSICS",
       icon: "tool-units",
+      category: "utility",
     },
     {
       id: "cyber",
@@ -41,6 +65,7 @@
       subtitle: "Offline SHA-256, FNV-1a 64-bit, Base64, Hex, URL & JSON formatter.",
       badge: "CRYPTO",
       icon: "tool-cyber",
+      category: "dev",
     },
     {
       id: "radix",
@@ -48,6 +73,7 @@
       subtitle: "Live synchronized Decimal, Hex (0x), Binary (0b) & Octal converter.",
       badge: "DEV",
       icon: "tool-cyber",
+      category: "dev",
     },
     {
       id: "ref",
@@ -55,17 +81,28 @@
       subtitle: "Morse code, NATO phonetic alphabet, SI prefixes & emergency radio.",
       badge: "FIELD",
       icon: "tool-reference",
+      category: "utility",
     },
   ];
 
-  // null = Mini-Apps Launchpad Grid; otherwise active Mini-App
-  let activeApp = $state<MiniToolId | null>(null);
+  // Organic windowing: Toolbox Hub (`initialMiniTool` undefined) opens each mini-app
+  // as its own dedicated tab (or floating mini-window on desktop) without nested tabs!
+  const activeApp = $derived<MiniToolId | null>(initialMiniTool ?? null);
+  let hubSearch = $state("");
+  let hubCategory = $state<"all" | "media" | "utility" | "dev">("all");
   let copiedMsg = $state<string | null>(null);
 
-  $effect(() => {
-    if (initialMiniTool) {
-      activeApp = initialMiniTool;
-    }
+  const filteredHubApps = $derived.by(() => {
+    const q = hubSearch.trim().toLowerCase();
+    return MINI_APPS.filter((a) => {
+      if (hubCategory !== "all" && a.category !== hubCategory) return false;
+      if (!q) return true;
+      return (
+        a.title.toLowerCase().includes(q) ||
+        a.subtitle.toLowerCase().includes(q) ||
+        a.badge.toLowerCase().includes(q)
+      );
+    });
   });
 
   function flashCopied(label: string) {
@@ -75,6 +112,14 @@
     }, 1800);
   }
 
+  function openMiniAppTab(app: MiniAppDef) {
+    workspaceStore.openView("toolbox", {
+      miniTool: app.id,
+      title: app.title,
+      icon: app.icon,
+    });
+  }
+
   function popOutApp(app: MiniAppDef) {
     workspaceStore.openView("toolbox", {
       miniTool: app.id,
@@ -82,6 +127,13 @@
       icon: app.icon,
       inFloating: true,
     });
+  }
+
+  function liveStatusFor(id: MiniToolId): string | null {
+    if (id === "player" && audioStore.playing) return "Playing";
+    if (id === "player" && audioStore.currentTrack) return "Loaded";
+    if (id === "timer" && timerStore.running) return timerStore.formattedTime;
+    return null;
   }
 
   // --- 1. Scientific Calculator State ---
@@ -259,25 +311,55 @@
   const currentAppMeta = $derived(MINI_APPS.find((a) => a.id === activeApp) ?? null);
 </script>
 
-<div class="toolbox-shell">
+  <div class="toolbox-shell">
   {#if activeApp === null}
     <header class="hub-header">
       <div>
-        <h2>ARK Mini-Apps Toolbox</h2>
+        <h2>ARK Toolbox</h2>
         <p>
-          Self-contained offline utilities. Open any utility right here or pop it out into a floating mini-window over your notes.
+          Self-contained offline mini-apps. Click any app to open it as its own tab{themeStore.isMobile ? "" : ", or pop it out into a pinned floating window"}.
         </p>
+      </div>
+      <div class="hub-controls">
+        <input
+          id="ark-toolbox-search"
+          type="search"
+          class="hub-search"
+          placeholder="Filter mini-apps…"
+          bind:value={hubSearch}
+        />
+        <div class="hub-cats">
+          {#each [
+            { id: "all", label: "All" },
+            { id: "media", label: "Media & Focus" },
+            { id: "utility", label: "Utilities" },
+            { id: "dev", label: "Dev" },
+          ] as cat}
+            <button
+              type="button"
+              class={["cat-pill", hubCategory === cat.id && "active"]}
+              onclick={() => (hubCategory = cat.id as "all" | "media" | "utility" | "dev")}
+            >
+              {cat.label}
+            </button>
+          {/each}
+        </div>
       </div>
     </header>
 
     <div class="apps-grid">
-      {#each MINI_APPS as app}
+      {#each filteredHubApps as app (app.id)}
         <article class="app-card">
           <div class="app-card-top">
             <div class="app-icon-tile">
               <ArkIcon name={app.icon} size={22} {motionTier} />
             </div>
-            <span class="app-badge ark-mono">{app.badge}</span>
+            <div style="display:flex;gap:5px;align-items:center">
+              {#if liveStatusFor(app.id)}
+                <span class="app-live-pill ark-mono">{liveStatusFor(app.id)}</span>
+              {/if}
+              <span class="app-badge ark-mono">{app.badge}</span>
+            </div>
           </div>
 
           <div class="app-card-body">
@@ -290,66 +372,71 @@
               type="button"
               class="ark-btn-primary"
               style="flex:1;justify-content:center"
-              onclick={() => (activeApp = app.id)}
+              onclick={() => openMiniAppTab(app)}
             >
-              Open App
+              Open
             </button>
-            <button
-              type="button"
-              class="ark-btn"
-              title="Open as movable floating mini-window"
-              onclick={() => popOutApp(app)}
-            >
-              <ArkIcon name="ui-external-link" size={14} {motionTier} />
-              Window
-            </button>
+            {#if !themeStore.isMobile}
+              <button
+                type="button"
+                class="ark-btn"
+                title="Open as compact floating mini-window"
+                onclick={() => popOutApp(app)}
+              >
+                <ArkIcon name="ui-external-link" size={14} motionTier="off" />
+              </button>
+            {/if}
           </div>
         </article>
       {/each}
     </div>
   {:else}
-    <div class="miniapp-bar">
-      <div class="bar-left">
-        {#if !isFloating}
-          <button type="button" class="ark-btn" onclick={() => (activeApp = null)}>
-            ← All Mini-Apps
-          </button>
-        {/if}
-
-        <div class="mini-switcher">
-          {#each MINI_APPS as app}
-            <button
-              type="button"
-              class={["mini-pill", activeApp === app.id && "active"]}
-              title={app.title}
-              onclick={() => (activeApp = app.id)}
-            >
-              <ArkIcon name={app.icon} size={14} {motionTier} />
-              <span>{app.badge}</span>
-            </button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="bar-right">
-        {#if copiedMsg}
-          <span class="copied-chip">{copiedMsg}</span>
-        {/if}
-        {#if !isFloating && currentAppMeta}
+    {#if !isFloating}
+      <div class="miniapp-bar">
+        <div class="bar-left">
           <button
             type="button"
             class="ark-btn"
-            title="Detach this Mini-App into a floating window"
-            onclick={() => popOutApp(currentAppMeta)}
+            onclick={() => workspaceStore.openView("toolbox")}
           >
-            <ArkIcon name="ui-external-link" size={13} {motionTier} />
-            Pop Out Window
+            ← Toolbox
           </button>
-        {/if}
-      </div>
-    </div>
+          {#if currentAppMeta}
+            <strong class="miniapp-title">
+              <ArkIcon name={currentAppMeta.icon} size={15} motionTier="off" />
+              {currentAppMeta.title}
+            </strong>
+          {/if}
+        </div>
 
-    {#if activeApp === "calc"}
+        <div class="bar-right">
+          {#if copiedMsg}
+            <span class="copied-chip">{copiedMsg}</span>
+          {/if}
+          {#if !themeStore.isMobile && currentAppMeta}
+            <button
+              type="button"
+              class="ark-btn"
+              title="Detach this mini-app into a movable floating window"
+              onclick={() => popOutApp(currentAppMeta)}
+            >
+              <ArkIcon name="ui-external-link" size={13} motionTier="off" />
+              Pop Out
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if activeApp === "player"}
+      <div class="embedded-miniapp">
+        <AudioPlayerApp {isFloating} {motionTier} />
+      </div>
+    {:else if activeApp === "timer"}
+      <div class="embedded-miniapp">
+        <FocusTimerApp />
+      </div>
+    {:else if activeApp === "calc"}
       <div class="miniapp-window calc-app">
         <div class="calc-screen">
           <input
@@ -773,6 +860,44 @@
     border: 1px solid var(--ark-line);
     color: var(--ark-ink-muted);
   }
+  .app-live-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--ark-ok) 18%, transparent);
+    color: var(--ark-ok);
+    border: 1px solid color-mix(in srgb, var(--ark-ok) 40%, transparent);
+  }
+  .hub-controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 8px;
+  }
+  .hub-search {
+    min-width: 190px;
+    flex: 1;
+    max-width: 300px;
+  }
+  .hub-cats {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .miniapp-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13.5px;
+    margin-left: 4px;
+  }
+  .embedded-miniapp {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
   .app-card-body {
     flex: 1;
   }
@@ -798,14 +923,12 @@
     flex-wrap: wrap;
   }
   .bar-left,
-  .bar-right,
-  .mini-switcher {
+  .bar-right {
     display: flex;
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
   }
-  .mini-pill,
   .cat-pill {
     padding: 4px 9px;
     font-size: 11.5px;
@@ -814,7 +937,6 @@
     background: var(--ark-bg-elev);
     color: var(--ark-ink-muted);
   }
-  .mini-pill.active,
   .cat-pill.active {
     background: var(--ark-accent);
     color: var(--ark-accent-fg);

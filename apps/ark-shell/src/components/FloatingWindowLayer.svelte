@@ -80,10 +80,10 @@
   }
 </script>
 
-{#each workspaceStore.currentDesktop.floating as win (win.id)}
+{#each workspaceStore.visibleFloatingWindows as win (win.id)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="floating-win"
+    class={["floating-win", win.pinned && "is-pinned"]}
     style="left: {win.x}px; top: {win.y}px; width: {win.width}px; height: {win.height}px; z-index: {40 + win.zIndex};"
     onpointerdown={() => workspaceStore.focusFloating(win.id)}
   >
@@ -93,6 +93,14 @@
         <span>{win.tab.title}</span>
       </div>
       <div class="float-actions">
+        <button
+          type="button"
+          class={[win.pinned && "pin-active"]}
+          title={win.pinned ? "Unpin from all workspaces" : "Pin across all workspaces"}
+          onclick={() => workspaceStore.togglePinFloating(win.id)}
+        >
+          <ArkIcon name="map-pin" size={13} motionTier="off" />
+        </button>
         <button
           type="button"
           title="Dock into Active Tile Tab"
@@ -187,6 +195,14 @@
   .float-actions button {
     padding: 4px;
     color: var(--ark-ink-muted);
+  }
+  .float-actions button.pin-active {
+    color: var(--ark-accent);
+    background: color-mix(in srgb, var(--ark-accent) 16%, transparent);
+    border-radius: 5px;
+  }
+  .floating-win.is-pinned {
+    box-shadow: 0 26px 70px rgba(0, 0, 0, 0.44);
   }
   .float-content {
     flex: 1;
