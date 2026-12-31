@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added & Changed
+- **Organic Toolbox Windowing & Pinned Floating Windows (`ToolboxView`, `workspace.svelte.ts`, `FloatingWindowLayer`)**:
+  - Toolbox Hub now acts as a clean launchpad (with search, categories, and live `Playing` / timer badges) opening each mini-app as its own dedicated tab instead of a nested switcher bar.
+  - Floating mini-windows launch with tailored compact sizes per app, omit redundant inner headers, deduplicate existing floating instances, and add a **Pin across all workspaces** toggle so mini-apps stay visible when switching desktops.
+- **Offline Audio & Music Player (`AudioPlayerApp`, `audio.svelte.ts`, `ark://media/`)**:
+  - Streams `.flac`, `.mp3`, `.ogg`, `.opus`, `.wav`, `.m4a`, `.aac`, and `.webm` directly from external folders or the portable internal `<ARK-DATA>/media/` library via bounded HTTP `206 Partial Content` byte-range streaming (`ark://media/<id>`), with instant seeking, folder cover art auto-detection, shuffle/repeat, audiobook speed (`0.75×–2×`) with resume positions, and OS hardware media-key (`MediaSession`) integration.
+  - Includes 3 built-in zero-overhead pure-CSS skins (`Minimal`, `Vinyl`, and `TUI`), touch-friendly mobile controls, and persistent background playback with a live `Waybar` mini-controller.
+- **Global Focus Timer & Stopwatch (`FocusTimerApp`, `timer.svelte.ts`)**:
+  - Background Pomodoro / custom countdown timer and stopwatch with laps, optional gentle WebAudio completion chime, and live `Waybar` countdown pill.
+- **Command Palette**: added `:player` and `:timer` quick commands.
+
 ## [0.3.2] - 2026-12-31
 
 ### Added & Changed

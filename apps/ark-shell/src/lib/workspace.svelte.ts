@@ -63,6 +63,16 @@ export const VIEW_META: Record<ViewKind, { title: string; icon: string }> = {
   settings: { title: "Settings", icon: "nav-settings" },
 };
 
+const MINI_APP_FLOAT_SIZES: Record<MiniToolId, [number, number]> = {
+  player: [420, 560],
+  timer: [340, 390],
+  calc: [370, 520],
+  units: [460, 440],
+  cyber: [520, 490],
+  radix: [440, 420],
+  ref: [500, 480],
+};
+
 export function createTab(
   kind: ViewKind,
   opts: {
@@ -381,6 +391,16 @@ class WorkspaceController {
     } = {},
   ) {
     if (opts.inFloating) {
+      if (kind === "toolbox" && opts.miniTool) {
+        const existingFloat = this.findFloatingByMiniTool(opts.miniTool);
+        if (existingFloat) {
+          this.focusFloating(existingFloat.id);
+          return;
+        }
+        const [fw, fh] = MINI_APP_FLOAT_SIZES[opts.miniTool] ?? [460, 440];
+        this.spawnFloatingTab(createTab(kind, opts), undefined, undefined, fw, fh);
+        return;
+      }
       this.spawnFloatingTab(createTab(kind, opts));
       return;
     }
@@ -392,7 +412,7 @@ class WorkspaceController {
       t.kind === kind &&
       (kind !== "reader" ||
         (t.packageId === opts.packageId && t.entryPath === opts.entryPath)) &&
-      (kind !== "toolbox" || !opts.miniTool || t.miniTool === opts.miniTool);
+      (kind !== "toolbox" || (t.miniTool ?? null) === (opts.miniTool ?? null));
 
     // Deduplicate across ALL leaves on the current desktop unless user explicitly asked for a new tab
     if (!opts.inNewTab) {
@@ -566,10 +586,13 @@ class WorkspaceController {
         return;
       }
     }
-    const fl = d.floating.find((f) => f.tab.id === tabId);
-    if (fl && fl.tab.title !== title) {
-      fl.tab.title = title;
-      this.saveSession();
+    for (const d of this.desktops) {
+      const fl = d.floating.find((f) => f.tab.id === tabId);
+      if (fl && fl.tab.title !== title) {
+        fl.tab.title = title;
+        this.saveSession();
+        return;
+      }
     }
   }
 
@@ -641,19 +664,60 @@ class WorkspaceController {
     this.saveSession();
   }
 
+  get visibleFloatingWindows(): FloatingWindow[] {
+    const cur = this.currentDesktop.floating;
+    const seen = new Set(cur.map((w) => w.id));
+    const pinnedFromOthers: FloatingWindow[] = [];
+    for (const d of this.desktops) {
+      if (d === this.currentDesktop) continue;
+      for (const w of d.floating) {
+        if (w.pinned && !seen.has(w.id)) {
+          seen.add(w.id);
+          pinnedFromOthers.push(w);
+        }
+      }
+    }
+    return [...cur, ...pinnedFromOthers];
+  }
+
+  private findFloatingByMiniTool(miniTool: MiniToolId): FloatingWindow | null {
+    for (const w of this.visibleFloatingWindows) {
+      if (w.tab.kind === "toolbox" && w.tab.miniTool === miniTool) return w;
+    }
+    return null;
+  }
+
+  private findFloatingAcrossDesktops(
+    winId: string,
+  ): { desktop: WorkspaceDesktop; index: number; win: FloatingWindow } | null {
+    for (const d of this.desktops) {
+      const idx = d.floating.findIndex((f) => f.id === winId);
+      if (idx >= 0) {
+        return { desktop: d, index: idx, win: d.floating[idx] };
+      }
+    }
+    return null;
+  }
+
+  togglePinFloating(winId: string) {
+    const found = this.findFloatingAcrossDesktops(winId);
+    if (!found) return;
+    found.win.pinned = !found.win.pinned;
+    this.saveSession();
+  }
+
   focusFloating(winId: string) {
-    const win = this.currentDesktop.floating.find((f) => f.id === winId);
-    if (win) {
+    const found = this.findFloatingAcrossDesktops(winId);
+    if (found) {
       topZ += 1;
-      win.zIndex = topZ;
+      found.win.zIndex = topZ;
     }
   }
 
   dockFloatingBackToTile(winId: string, asSplit = false) {
-    const d = this.currentDesktop;
-    const idx = d.floating.findIndex((f) => f.id === winId);
-    if (idx < 0) return;
-    const [win] = d.floating.splice(idx, 1);
+    const found = this.findFloatingAcrossDesktops(winId);
+    if (!found) return;
+    const [win] = found.desktop.floating.splice(found.index, 1);
     const tab = structuredClone($state.snapshot(win.tab));
     if (asSplit) {
       this.splitLeaf(this.activeLeaf.id, "row", tab);
@@ -666,10 +730,9 @@ class WorkspaceController {
   }
 
   closeFloating(winId: string) {
-    const d = this.currentDesktop;
-    const idx = d.floating.findIndex((f) => f.id === winId);
-    if (idx >= 0) {
-      d.floating.splice(idx, 1);
+    const found = this.findFloatingAcrossDesktops(winId);
+    if (found) {
+      found.desktop.floating.splice(found.index, 1);
       this.saveSession();
     }
   }

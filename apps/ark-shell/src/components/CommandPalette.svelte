@@ -150,9 +150,35 @@
     {
       id: ":toolbox",
       label: "Open Mini-Apps Toolbox",
-      hint: "Calc, units, crypto & reference",
+      hint: "Player, timer, calc, units & crypto",
       icon: "nav-toolbox",
       run: (split) => workspaceStore.openView("toolbox", split ? { inSplit: "row" } : {}),
+    },
+    {
+      id: ":player",
+      label: "Open Audio & Music Player",
+      hint: "FLAC / MP3 / external folders",
+      icon: "act-play",
+      run: (split) =>
+        workspaceStore.openView("toolbox", {
+          miniTool: "player",
+          title: "Audio & Music Player",
+          icon: "act-play",
+          ...(split ? { inSplit: "row" as const } : {}),
+        }),
+    },
+    {
+      id: ":timer",
+      label: "Open Focus Timer & Stopwatch",
+      hint: "Pomodoro & laps",
+      icon: "status-indexing",
+      run: (split) =>
+        workspaceStore.openView("toolbox", {
+          miniTool: "timer",
+          title: "Focus Timer & Stopwatch",
+          icon: "status-indexing",
+          ...(split ? { inSplit: "row" as const } : {}),
+        }),
     },
     {
       id: ":catalog",

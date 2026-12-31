@@ -384,7 +384,37 @@ export type ViewKind =
   | "console"
   | "settings";
 
-export type MiniToolId = "calc" | "units" | "cyber" | "ref" | "radix";
+export type MiniToolId = "player" | "timer" | "calc" | "units" | "cyber" | "ref" | "radix";
+
+export type PlayerSkinId = "minimal" | "vinyl" | "terminal";
+
+export interface AudioFolderInfo {
+  path: string;
+  label: string;
+  is_internal: boolean;
+  track_count: number;
+}
+
+export interface AudioTrackInfo {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  folder_path: string;
+  folder_label: string;
+  is_internal: boolean;
+  ext: string;
+  size_bytes: number;
+  has_cover: boolean;
+  stream_url: string;
+  cover_url: string | null;
+}
+
+export interface AudioLibrarySnapshot {
+  internal_media_dir: string;
+  folders: AudioFolderInfo[];
+  tracks: AudioTrackInfo[];
+}
 
 export interface DocHistoryEntry {
   packageId: string;
@@ -415,6 +445,7 @@ export interface FloatingWindow {
   width: number;
   height: number;
   zIndex: number;
+  pinned?: boolean;
 }
 
 export interface TileLeaf {
